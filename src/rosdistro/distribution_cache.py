@@ -182,6 +182,43 @@ def _normalize_metadata_entry(name, raw_value):
     raise ValueError("Invalid metadata configuration for '%s': %r" % (name, raw_value))
 
 
+def _normalize_rosdep_config(raw_value, strict=True):
+    from .rosdep_cache import DEFAULT_ROSDEP_CONFIG
+    cfg = copy.deepcopy(DEFAULT_ROSDEP_CONFIG)
+    if raw_value is None or isinstance(raw_value, bool):
+        cfg['enabled'] = bool(raw_value)
+        return cfg
+    if not isinstance(raw_value, dict):
+        raise ValueError('Invalid rosdep configuration: %r' % (raw_value,))
+    unknown = set(raw_value) - set(cfg)
+    if strict and unknown:
+        raise ValueError('Unknown rosdep configuration keys: %s' % ', '.join(sorted(unknown)))
+    cfg['enabled'] = bool(raw_value.get('enabled', True))
+    if raw_value.get('sources') is not None:
+        cfg['sources'] = list(raw_value['sources'])
+    if raw_value.get('platforms') is not None:
+        p = raw_value['platforms']
+        if isinstance(p, dict):
+            cfg['platforms'] = {str(k): [str(v) for v in (vs or [])] for k, vs in p.items()}
+        elif p in ('all', 'release_platforms'):
+            cfg['platforms'] = p
+        elif strict:
+            raise ValueError('Invalid rosdep platforms setting: %r' % (p,))
+    for k in ('limit', 'min_update_delta', 'yaml_alias_min_length'):
+        if raw_value.get(k) is not None:
+            cfg[k] = int(raw_value[k])
+        elif k == 'limit' and k in raw_value:
+            cfg[k] = None
+    if strict and cfg['min_update_delta'] < 0:
+        raise ValueError('rosdep.min_update_delta must be >= 0, got %r' % (cfg['min_update_delta'],))
+    for k in ('debian_base_url', 'ubuntu_base_url', 'pypi_base_url', 'debian_fallback_release'):
+        if raw_value.get(k) is not None:
+            cfg[k] = str(raw_value[k])
+        elif k == 'debian_fallback_release' and k in raw_value:
+            cfg[k] = None
+    return cfg
+
+
 class CacheConfig(dict):
     """Configuration for rosdistro cache generation and self-documenting Cache Format 3."""
 
@@ -216,6 +253,7 @@ class CacheConfig(dict):
         'failure_retry_delta',
         'yaml_alias_min_length',
         'limit',
+        'rosdep',
     }
 
     @classmethod
@@ -279,6 +317,7 @@ class CacheConfig(dict):
         )
         limit_val = raw.get('limit', None)
         self['limit'] = int(limit_val) if limit_val is not None else None
+        self['rosdep'] = _normalize_rosdep_config(raw.get('rosdep'), strict=strict)
 
     @property
     def release_package_resources(self):
@@ -313,6 +352,10 @@ class CacheConfig(dict):
     @property
     def limit(self):
         return self['limit']
+
+    @property
+    def rosdep(self):
+        return self['rosdep']
 
     def to_dict(self):
         return copy.deepcopy(dict(self))
@@ -369,6 +412,7 @@ class CacheConfig(dict):
             'release_package_resources': {k: True for k in cls.DEFAULT_PACKAGE_RESOURCES},
             'source_package_resources': {k: True for k in cls.DEFAULT_SOURCE_PACKAGE_RESOURCES},
             'source_repo_metadata': {k: True for k in cls.DEFAULT_REPO_METADATA},
+            'rosdep': True,
         })
 
     @classmethod
@@ -440,6 +484,8 @@ class CacheConfig(dict):
                                 )
                     elif isinstance(v, (list, tuple)):
                         cfg['source_package_resources']['package.xml'] = {'enabled': True}
+        if data.get('rosdep_resources'):
+            cfg['rosdep']['enabled'] = True
         return cfg
 
 
@@ -570,6 +616,10 @@ class DistributionCache(object):
         self.failed_source_repos = (
             copy.deepcopy(data['failed_source_repos'])
             if data and isinstance(data.get('failed_source_repos'), dict) else {}
+        )
+        self.rosdep_resources = (
+            copy.deepcopy(data['rosdep_resources'])
+            if data and isinstance(data.get('rosdep_resources'), dict) else {}
         )
         self._session_failed_source_repos = set()
         self._lock = threading.RLock()
@@ -744,6 +794,11 @@ class DistributionCache(object):
                                 if res_key != 'package_path' and res_key not in enabled_src_res:
                                     del pkg_entry[res_key]
 
+        if not new_cfg['rosdep']['enabled'] or (
+            old_cfg['rosdep'].get('sources') != new_cfg['rosdep'].get('sources')
+        ):
+            self.rosdep_resources = {}
+
         self.distribution_file.source_packages = self.get_source_packages()
         self.config = new_cfg
 
@@ -882,6 +937,8 @@ class DistributionCache(object):
         ])
         if self.failed_source_repos:
             data['failed_source_repos'] = self.failed_source_repos
+        if self.rosdep_resources:
+            data['rosdep_resources'] = self.rosdep_resources
         return data
 
     def _validate_source_repo_entry(

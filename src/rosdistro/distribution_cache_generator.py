@@ -978,6 +978,7 @@ def generate_distribution_caches(
 
             errors = []
             caches = {}
+            session_cache = {}
             for dist_name in dist_names:
                 with active_profiler.span('distro:%s' % dist_name, kind='distro', dist_name=dist_name):
                     try:
@@ -988,7 +989,7 @@ def generate_distribution_caches(
                             neighbor_caches=neighbor_pool, cache_dir=output_dir,
                             profiler=active_profiler, strict=strict,
                             min_update_delta=min_update_delta, max_workers=effective_workers,
-                            rate_limiter=active_limiter)
+                            rate_limiter=active_limiter, session_cache=session_cache)
                     except RuntimeError as e:
                         errors.append(str(e))
                         continue
@@ -1013,6 +1014,7 @@ def generate_distribution_cache(
     include_source=False, debug=False, limit=None, config=None,
     neighbor_caches=None, cache_dir=None, profiler=None, strict=False,
     min_update_delta=None, max_workers=None, rate_limiter=None,
+    session_cache=None,
 ):
     effective_workers = _resolve_max_workers(max_workers)
     active_profiler = profiler
@@ -1038,6 +1040,7 @@ def generate_distribution_cache(
                 include_source=include_source, debug=debug, limit=limit, config=config,
                 neighbor_caches=neighbor_caches, cache_dir=cache_dir, active_profiler=active_profiler,
                 strict=strict, min_update_delta=min_update_delta, max_workers=effective_workers,
+                session_cache=session_cache,
             )
 
 
@@ -1045,7 +1048,7 @@ def _generate_distribution_cache_impl(
     index, dist_name, preclean=False, ignore_local=False,
     include_source=False, debug=False, limit=None, config=None,
     neighbor_caches=None, cache_dir=None, active_profiler=None, strict=False,
-    min_update_delta=None, max_workers=None,
+    min_update_delta=None, max_workers=None, session_cache=None,
 ):
     effective_workers = _resolve_max_workers(max_workers)
     cache_config = CacheConfig.from_input(
@@ -1210,6 +1213,14 @@ def _generate_distribution_cache_impl(
             flush=True,
         )
 
+    if cache is not None and cache_config['rosdep'].get('enabled'):
+        from .rosdep_cache import build_rosdep_cache
+        with active_profiler.span('phase:rosdep_fetch', kind='phase', dist_name=dist_name):
+            prev_rosdep = None if preclean else getattr(cache, 'rosdep_resources', None)
+            cache.rosdep_resources = build_rosdep_cache(
+                index, cache_config['rosdep'], distribution_file=getattr(cache, 'distribution_file', None),
+                previous_cache=prev_rosdep, session_cache=session_cache)
+
     if errors:
         if strict:
             raise RuntimeError('\n'.join(errors))
@@ -1233,6 +1244,7 @@ class CacheYamlDumper(yaml.SafeDumper):
     """
 
     yaml_alias_min_length = CacheConfig.DEFAULT_YAML_ALIAS_MIN_LENGTH
+    aliasable_ids = frozenset()
 
     def __init__(self, *args, **kwargs):
         kwargs['width'] = 10000
@@ -1241,6 +1253,8 @@ class CacheYamlDumper(yaml.SafeDumper):
 
     def ignore_aliases(self, content):
         """ Allow long strings that look like package XML to alias to each other in the YAML output. """
+        if content is not None and id(content) in self.aliasable_ids:
+            return False
         return not (isinstance(content, str) and len(content) > self.yaml_alias_min_length)
 
     def represent_mapping(self, tag, mapping, flow_style=False):
@@ -1251,10 +1265,14 @@ class CacheYamlDumper(yaml.SafeDumper):
         return yaml.SafeDumper.represent_mapping(self, tag, mapping, flow_style)
 
     @classmethod
-    def with_min_length(cls, min_length):
-        if min_length is None or min_length == cls.yaml_alias_min_length:
+    def with_min_length(cls, min_length, aliasable_ids=None):
+        eff_min = cls.yaml_alias_min_length if min_length is None else int(min_length)
+        if not aliasable_ids and eff_min == cls.yaml_alias_min_length:
             return cls
-        return type('ConfiguredCacheYamlDumper', (cls,), {'yaml_alias_min_length': int(min_length)})
+        return type('ConfiguredCacheYamlDumper', (cls,), {
+            'yaml_alias_min_length': eff_min,
+            'aliasable_ids': frozenset(aliasable_ids) if aliasable_ids else cls.aliasable_ids,
+        })
 
 
 def _write_cache_file(dist_name, filename, target_path, fetch_type, data_bytes, compressed=False):
@@ -1316,7 +1334,16 @@ def write_distribution_cache(
         # Write the extended Format 3 cache when requested (e.g. --config or --extended)
         if write_extended:
             with trace_operation('yaml:dump', fetch_type='extended_yaml', target=dist_name):
-                extended_data = yaml.dump(cache.get_data(version=3), Dumper=dumper).encode()
+                ext_data = cache.get_data(version=3)
+                ext_dumper = dumper
+                rosdep_res = ext_data.get('rosdep_resources')
+                if isinstance(rosdep_res, dict) and rosdep_res.get('keys'):
+                    from .rosdep_cache import intern_rosdep_data
+                    ik, ids = intern_rosdep_data(rosdep_res['keys'], cache.config['rosdep']['yaml_alias_min_length'])
+                    ext_data['rosdep_resources'] = dict(rosdep_res, keys=ik)
+                    if ids:
+                        ext_dumper = CacheYamlDumper.with_min_length(cache.config.yaml_alias_min_length, ids)
+                extended_data = yaml.dump(ext_data, Dumper=ext_dumper).encode()
             extended_yaml_name = '%s-extended-cache.yaml' % dist_name
             _write_cache_file(
                 dist_name, extended_yaml_name, _target(extended_yaml_name),
