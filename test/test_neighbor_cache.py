@@ -88,8 +88,12 @@ def _make_source_repo_cache(
     msg_files=None,
     srv_files=None,
     action_files=None,
+    msg_definitions=None,
+    srv_definitions=None,
+    action_definitions=None,
     last_update_time=None,
     include_assets=True,
+    include_definitions=True,
 ):
     rc = SourceRepositoryCache.from_ref(ref)
     if stars is not None:
@@ -114,6 +118,15 @@ def _make_source_repo_cache(
         rc.add(pkg_name, pkg_name, list(msg_files or ['msg/Foo.msg']), 'msg_files')
         rc.add(pkg_name, pkg_name, list(srv_files or []), 'srv_files')
         rc.add(pkg_name, pkg_name, list(action_files or []), 'action_files')
+        if include_definitions:
+            rc.add(
+                pkg_name,
+                pkg_name,
+                dict(msg_definitions if msg_definitions is not None else {'msg/Foo.msg': 'int32 foo'}),
+                'msg_definitions',
+            )
+            rc.add(pkg_name, pkg_name, dict(srv_definitions or {}), 'srv_definitions')
+            rc.add(pkg_name, pkg_name, dict(action_definitions or {}), 'action_definitions')
     if last_update_time is not None:
         rc.set_last_update_time(last_update_time)
     return rc
@@ -1507,6 +1520,81 @@ def test_multi_distro_update_loads_each_local_cache_file_at_most_once(tmp_path, 
     caches['distro_b'].source_repo_resources['repo_b'].tags().append('only_b')
     assert 'only_b' not in caches['distro_a'].source_repo_resources['repo_b'].tags()
     assert 'only_b' not in caches['distro_c'].source_repo_resources['repo_b'].tags()
+
+
+def test_neighbor_cache_interface_definitions_copy_isolation_and_completeness(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sha = 'f' * 40
+    repos = {'shared_repo': _shared_repo_stanza()}
+    index_path = _write_index_and_distros(tmp_path, {'distro_a': repos, 'distro_b': repos})
+    index = get_index(path_to_url(index_path))
+
+    # 1. Matching extended neighbor copies *_definitions with deep-copy isolation
+    complete_neighbor = DistributionCache(
+        'distro_a',
+        distribution_file_data={'type': 'distribution', 'version': 2, 'repositories': repos},
+        config=CacheConfig.extended(),
+    )
+    complete_neighbor.release_resources['shared_pkg'] = {
+        'version': '1.0.0-1',
+        'package.xml': _pkg_xml('shared_pkg', '1.0.0'),
+        'README.md': '# R',
+        'CHANGELOG.rst': None,
+    }
+    complete_neighbor.source_repo_resources['shared_repo'] = _make_source_repo_cache(
+        sha,
+        msg_files=['msg/Scan.msg'],
+        msg_definitions={'msg/Scan.msg': '# meters\nfloat32 range_min'},
+        srv_files=['srv/Ping.srv'],
+        srv_definitions={'srv/Ping.srv': '---\nbool ok'},
+        action_files=['action/Go.action'],
+        action_definitions={'action/Go.action': 'int32 x\n---\nbool ok\n---\nfloat32 pct'},
+        last_update_time=datetime.datetime.now(),
+    )
+
+    fake_rel, fake_src, rel_calls, src_calls = _make_fake_providers({}, {})
+    with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]), \
+         patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src]):
+        cache_b = generate_distribution_cache(
+            index, 'distro_b', preclean=False, ignore_local=True,
+            config='extended', neighbor_caches={'distro_a': complete_neighbor},
+        )
+    assert rel_calls == []
+    assert src_calls == []
+    assert cache_b.source_repo_resources['shared_repo'].msg_definitions('shared_pkg') == {
+        'msg/Scan.msg': '# meters\nfloat32 range_min',
+    }
+    assert cache_b.source_repo_resources['shared_repo'].srv_definitions('shared_pkg') == {
+        'srv/Ping.srv': '---\nbool ok',
+    }
+    assert cache_b.source_repo_resources['shared_repo'].action_definitions('shared_pkg') == {
+        'action/Go.action': 'int32 x\n---\nbool ok\n---\nfloat32 pct',
+    }
+    cache_b.source_repo_resources['shared_repo'].msg_definitions('shared_pkg')['msg/Mutated.msg'] = 'int32 m'
+    assert 'msg/Mutated.msg' not in complete_neighbor.source_repo_resources['shared_repo'].msg_definitions('shared_pkg')
+
+    # 2. Incomplete neighbor claiming extended config but omitting *_definitions MUST be rejected
+    incomplete_neighbor = copy.deepcopy(complete_neighbor)
+    incomplete_neighbor.source_repo_resources['shared_repo'] = _make_source_repo_cache(
+        sha, include_assets=True, include_definitions=False, last_update_time=datetime.datetime.now(),
+    )
+    source_map = {
+        ('git', 'https://github.com/org/shared.git', 'main'): _make_source_repo_cache(
+            sha, msg_definitions={'msg/Foo.msg': 'int32 refetched'},
+        ),
+    }
+    fake_rel2, fake_src2, _, src_calls2 = _make_fake_providers({}, source_map)
+    with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel2]), \
+         patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src2]):
+        cache_b2 = generate_distribution_cache(
+            index, 'distro_b', preclean=False, ignore_local=True,
+            config='extended', neighbor_caches={'distro_a': incomplete_neighbor},
+        )
+    assert len(src_calls2) == 1
+    assert cache_b2.source_repo_resources['shared_repo'].msg_definitions('shared_pkg') == {
+        'msg/Foo.msg': 'int32 refetched',
+    }
+
 
 
 

@@ -263,12 +263,25 @@
       ],
       "additionalProperties": false
     },
+    "file_content_map": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
     "package_resources": {
       "type": "object",
       "additionalProperties": {
         "type": [
           "string",
           "array",
+          "object",
           "null"
         ]
       },
@@ -337,6 +350,18 @@
             "type": "string"
           },
           "description": "Relative paths of .action files within the package"
+        },
+        "msg_definitions": {
+          "$ref": "#/$defs/file_content_map",
+          "description": "Mapping of relative .msg file paths within the package to their full sanitized contents"
+        },
+        "srv_definitions": {
+          "$ref": "#/$defs/file_content_map",
+          "description": "Mapping of relative .srv file paths within the package to their full sanitized contents"
+        },
+        "action_definitions": {
+          "$ref": "#/$defs/file_content_map",
+          "description": "Mapping of relative .action file paths within the package to their full sanitized contents"
         },
         "version": {
           "type": "string",

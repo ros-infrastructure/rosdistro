@@ -56,12 +56,14 @@ from rosdistro.manifest_provider.engine import (
 )
 from rosdistro.manifest_provider.sanitize import (  # noqa: F401
     sanitize_and_truncate_docs,
+    sanitize_interface_definition,
     sanitize_xml,
 )
 from rosdistro.manifest_provider.tree import (  # noqa: F401
     DEFAULT_SOURCE_FILEPATHS,
     IGNORE_MARKERS,
     PACKAGE_ASSET_LIST_RESOURCES,
+    PACKAGE_INTERFACE_DEFINITION_RESOURCES,
     ROOT_DOC_CANDIDATES,
     is_launch_file,
     list_local_repo_files,
@@ -102,6 +104,17 @@ class _CachedProviderBase(object):
             return None
         if isinstance(content, list):
             return list(content)
+        if isinstance(content, dict):
+            with trace_operation('sanitize:interface', target=filepath):
+                normalized_items = [
+                    (
+                        k.replace('\\', '/') if isinstance(k, str) else k,
+                        sanitize_interface_definition(v) if isinstance(v, str) else v,
+                    )
+                    for k, v in content.items()
+                ]
+                normalized_items.sort(key=lambda kv: str(kv[0]))
+                return dict(normalized_items)
         if filepath == 'package.xml':
             with trace_operation('sanitize:xml', target=filepath):
                 return sanitize_xml(content)
@@ -546,17 +559,32 @@ class CachedSourceManifestProvider(_CachedProviderBase):
         self._failed_source_keys = set()
         self._lock = threading.RLock()
         self._inflight_locks = {}
+        self._interned_strings = {}
 
     def __getstate__(self):
         state = super(CachedSourceManifestProvider, self).__getstate__()
         state.pop('_lock', None)
         state.pop('_inflight_locks', None)
+        state.pop('_interned_strings', None)
         return state
 
     def __setstate__(self, state):
         super(CachedSourceManifestProvider, self).__setstate__(state)
         self._lock = threading.RLock()
         self._inflight_locks = {}
+        self._interned_strings = {}
+
+    def _get_yaml_alias_min_length(self):
+        config = getattr(self._distribution_cache, 'config', None)
+        if config is not None and hasattr(config, 'yaml_alias_min_length'):
+            return config.yaml_alias_min_length
+        return 300
+
+    def _intern_long_string(self, value):
+        if isinstance(value, str) and len(value) > self._get_yaml_alias_min_length():
+            with self._lock:
+                return self._interned_strings.setdefault(value, value)
+        return value
 
     def _get_cache_lock(self):
         return getattr(self._distribution_cache, '_lock', None) or self._lock
@@ -700,6 +728,11 @@ class CachedSourceManifestProvider(_CachedProviderBase):
                                     f'Lines saved: {len(content.splitlines())}'
                                 )
                                 content = release_content
+                        elif isinstance(content, dict):
+                            content = {
+                                k: self._intern_long_string(v) if isinstance(v, str) else v
+                                for k, v in content.items()
+                            }
                         repo_cache.add(
                             package_name, pkg_entries['package_path'],
                             content, resource_type, increment_update_time=False

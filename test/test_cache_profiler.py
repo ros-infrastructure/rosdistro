@@ -357,6 +357,9 @@ def test_homogenized_console_output_and_profiling_across_fetch_types(tmp_path, m
         rc.add('shared_pkg', 'shared_pkg', ['msg/A.msg'], 'msg_files')
         rc.add('shared_pkg', 'shared_pkg', [], 'srv_files')
         rc.add('shared_pkg', 'shared_pkg', [], 'action_files')
+        rc.add('shared_pkg', 'shared_pkg', {'msg/A.msg': 'int32 a'}, 'msg_definitions')
+        rc.add('shared_pkg', 'shared_pkg', {}, 'srv_definitions')
+        rc.add('shared_pkg', 'shared_pkg', {}, 'action_definitions')
         return rc
 
     github_source_manifest_provider_fake.__name__ = 'github_source_manifest_provider'
@@ -729,6 +732,9 @@ def test_on_disk_neighbor_load_and_ls_remote_validation_traced(tmp_path, monkeyp
     rc.add('shared_pkg', '', [], 'msg_files')
     rc.add('shared_pkg', '', [], 'srv_files')
     rc.add('shared_pkg', '', [], 'action_files')
+    rc.add('shared_pkg', '', {}, 'msg_definitions')
+    rc.add('shared_pkg', '', {}, 'srv_definitions')
+    rc.add('shared_pkg', '', {}, 'action_definitions')
     rc.set_last_update_time(datetime.datetime.now() - datetime.timedelta(hours=3))
     neighbor.source_repo_resources['shared_repo'] = rc
     (tmp_path / 'distro_a-extended-cache.yaml').write_text(

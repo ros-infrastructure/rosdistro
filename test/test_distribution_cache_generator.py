@@ -585,6 +585,9 @@ def _make_source_cache_for_pkg(pkg_name, sha):
     rc.add(pkg_name, pkg_name, [], 'msg_files')
     rc.add(pkg_name, pkg_name, [], 'srv_files')
     rc.add(pkg_name, pkg_name, [], 'action_files')
+    rc.add(pkg_name, pkg_name, {}, 'msg_definitions')
+    rc.add(pkg_name, pkg_name, {}, 'srv_definitions')
+    rc.add(pkg_name, pkg_name, {}, 'action_definitions')
     return rc
 
 
@@ -1236,6 +1239,144 @@ def test_generate_distribution_caches_converts_local_index_to_file_uri_and_loads
     assert seen_urls[0].startswith('file:///')
     assert 'my%20rosdistro/index-v4.yaml' in seen_urls[0]
     assert '\\' not in seen_urls[0]
+
+
+def test_interface_definitions_schema_draft202012_and_rejections():
+    import copy
+
+    from jsonschema import Draft202012Validator, ValidationError
+    from rosdistro.distribution_cache import CacheConfig
+
+    schema = _load_schema()
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+
+    dist_file_data = _sample_dist_file_data()
+    cache = DistributionCache('rolling', distribution_file_data=dist_file_data, config=CacheConfig.extended())
+    repo_cache = SourceRepositoryCache.from_ref('deadbeef')
+    repo_cache.add('my_pkg', 'src/my_pkg', '<package format="2"><name>my_pkg</name></package>', 'package.xml')
+    repo_cache.add('my_pkg', 'src/my_pkg', ['msg/A.msg', 'msg/Broken.msg'], 'msg_files')
+    repo_cache.add('my_pkg', 'src/my_pkg', {'msg/A.msg': 'int32 a', 'msg/Broken.msg': None}, 'msg_definitions')
+    repo_cache.add('my_pkg', 'src/my_pkg', {}, 'srv_definitions')
+    repo_cache.add('my_pkg', 'src/my_pkg', None, 'action_definitions')
+    cache.source_repo_resources['my_repo'] = repo_cache
+
+    valid_data = cache.get_data(version=3)
+    validator.validate(valid_data)
+
+    # V2 export stays completely free of V3 fields
+    v2_data = cache.get_legacy_data(include_source=True)
+    assert v2_data['source_repo_package_xmls']['my_repo'] == {
+        '_ref': 'deadbeef',
+        'my_pkg': ['src/my_pkg', '<package format="2"><name>my_pkg</name></package>'],
+    }
+
+    for field in ('msg_definitions', 'srv_definitions', 'action_definitions'):
+        for bad_value in ('not-a-dict', ['msg/A.msg'], 42, {'msg/A.msg': 123}, {'msg/A.msg': ['line']}):
+            broken = copy.deepcopy(valid_data)
+            broken['source_repo_resources']['my_repo']['my_pkg'][field] = bad_value
+            with pytest.raises(ValidationError):
+                validator.validate(broken)
+
+
+def test_warm_cache_upgrade_and_yaml_aliasing_for_interface_definitions():
+    from rosdistro.distribution_cache import CacheConfig
+    from rosdistro.manifest_provider.cache import CachedSourceManifestProvider
+
+    dist_file_data = _sample_dist_file_data()
+    # Simulate an older V3 warm cache built before *_definitions existed
+    old_data = {
+        'type': 'cache',
+        'version': 3,
+        'name': 'rolling',
+        'config': {
+            'release_package_resources': {'package.xml': {'enabled': True}},
+            'source_package_resources': {
+                'package.xml': {'enabled': True},
+                'msg_files': {'enabled': True},
+            },
+            'source_repo_metadata': {},
+        },
+        'distribution_file': dist_file_data,
+        'release_resources': {
+            'my_pkg': {'version': '1.0.0-1', 'package.xml': _make_pkg_xml('my_pkg')},
+        },
+        'source_repo_resources': {
+            'my_repo': {
+                '_ref': 'deadbeef',
+                'my_pkg': {
+                    'package_path': 'src/my_pkg',
+                    'package.xml': _make_pkg_xml('my_pkg'),
+                    'msg_files': ['msg/Big.msg'],
+                },
+            },
+        },
+    }
+    cache = DistributionCache('rolling', data=old_data)
+    assert cache.is_source_resource_crawled('msg_files', pkg_name='my_pkg') is True
+    assert cache.is_source_resource_crawled('msg_definitions', pkg_name='my_pkg') is False
+
+    # Enabling msg_definitions invalidates source_repo_resources while preserving release_resources
+    cache.apply_config(CacheConfig({
+        'source_package_resources': {
+            'package.xml': True,
+            'msg_files': True,
+            'msg_definitions': True,
+        },
+        'yaml_alias_min_length': 50,
+    }))
+    assert 'my_pkg' in cache.release_resources
+    assert cache.source_repo_resources == {}
+    assert cache.is_source_resource_crawled('msg_definitions', pkg_name='my_pkg') is False
+
+    # Re-fetching populates sanitized, untruncated (>100 lines) definitions and deduplicates identical strings
+    shared_big_msg = '\n'.join(
+        ['# Header comment with units [m]  '] + [f'float64 field_{i} {i}.0  ' for i in range(115)]
+    ) + '\r\n\r\n'
+
+    def fake_source_provider(repo, filepaths=None, metadata=None):
+        assert 'msg_definitions' in filepaths
+        rc = SourceRepositoryCache.from_ref('deadbeef')
+        rc.add('pkg_one', 'pkg_one', _make_pkg_xml('pkg_one'), 'package.xml')
+        rc.add('pkg_one', 'pkg_one', ['msg/Big.msg'], 'msg_files')
+        rc.add('pkg_one', 'pkg_one', {'msg/Big.msg': str(shared_big_msg)}, 'msg_definitions')
+        rc.add('pkg_two', 'pkg_two', _make_pkg_xml('pkg_two'), 'package.xml')
+        rc.add('pkg_two', 'pkg_two', ['msg/Copy.msg'], 'msg_files')
+        rc.add('pkg_two', 'pkg_two', {'msg/Copy.msg': '' + shared_big_msg}, 'msg_definitions')
+        return rc
+
+    src_repo = cache.distribution_file.repositories['my_repo'].source_repository
+    cached_mp = CachedSourceManifestProvider(cache, [fake_source_provider])
+    fetched = cached_mp(src_repo)
+    assert fetched is not None
+    one_str = fetched.msg_definitions('pkg_one')['msg/Big.msg']
+    two_str = fetched.msg_definitions('pkg_two')['msg/Copy.msg']
+    assert len(one_str.splitlines()) == 116
+    assert 'Truncated content' not in one_str
+    assert '\r' not in one_str
+    assert not any(line.endswith(' ') for line in one_str.splitlines())
+    assert one_str is two_str
+
+    dumper = CacheYamlDumper.with_min_length(cache.config.yaml_alias_min_length)
+    dumped_yaml = yaml.dump(cache.get_data(version=3), Dumper=dumper)
+    assert '&id' in dumped_yaml
+    assert '*id' in dumped_yaml
+    reloaded = yaml.safe_load(dumped_yaml)
+    assert reloaded['source_repo_resources']['my_repo']['pkg_one']['msg_definitions']['msg/Big.msg'] == one_str
+    assert reloaded['source_repo_resources']['my_repo']['pkg_two']['msg_definitions']['msg/Copy.msg'] == one_str
+
+    # Disabling msg_definitions strips it cleanly without dropping the repo cache
+    cache.apply_config(CacheConfig({
+        'source_package_resources': {
+            'package.xml': True,
+            'msg_files': True,
+            'msg_definitions': False,
+        },
+    }))
+    assert 'my_repo' in cache.source_repo_resources
+    assert 'msg_definitions' not in cache.source_repo_resources['my_repo']['pkg_one']
+    assert cache.source_repo_resources['my_repo'].msg_files('pkg_one') == ['msg/Big.msg']
+
 
 
 

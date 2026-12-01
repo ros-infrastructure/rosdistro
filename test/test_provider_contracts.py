@@ -833,3 +833,379 @@ def test_github_commit_sha_pinned_hash_422_and_post_ttl_validation():
 
     assert 'my_repo' in dist_cache.source_repo_resources
     assert dist_cache.source_repo_resources['my_repo'].ref() == commit_sha
+
+
+def test_sanitize_interface_definition_fidelity_and_idempotence():
+    from rosdistro.manifest_provider.sanitize import sanitize_interface_definition
+
+    assert sanitize_interface_definition(None) is None
+    assert sanitize_interface_definition('') == ''
+    assert sanitize_interface_definition('   \r\n\t\r\n') == ''
+
+    raw = (
+        '# Units: meters, frame: base_link   \r\n'
+        'uint8 MODE_AUTO=1\t\r\n'
+        '  # Indented comment  \r'
+        'float32 range_min 0.1  \r\n'
+        '\r\n'
+        '---  \r\n'
+        'bool success true   \r\n'
+        '---\r\n'
+        'float32 progress\r\n\r\n'
+    )
+    cleaned = sanitize_interface_definition(raw)
+    assert cleaned == (
+        '# Units: meters, frame: base_link\n'
+        'uint8 MODE_AUTO=1\n'
+        '  # Indented comment\n'
+        'float32 range_min 0.1\n'
+        '\n'
+        '---\n'
+        'bool success true\n'
+        '---\n'
+        'float32 progress'
+    )
+    assert sanitize_interface_definition(cleaned) == cleaned
+
+
+def test_source_providers_fetch_untruncated_interface_definitions_and_respect_ignore_markers(tmp_path):
+    from rosdistro.distribution_cache import CacheConfig
+    from rosdistro.manifest_provider.cache import CachedSourceManifestProvider
+
+    commit_sha = '1' * 40
+    long_msg_raw = (
+        '# LaserScan-like message with >100 lines  \r\n'
+        'uint8 STATUS_OK=0\t\r\n'
+        + ''.join(f'float32 field_{i} {i}.0  \r\n' for i in range(115))
+        + '\r\n'
+    )
+    long_srv_raw = (
+        '# Request section  \r\n'
+        + ''.join(f'int32 req_{i}\r\n' for i in range(60))
+        + '---\r\n'
+        + '# Response section after line 60  \r\n'
+        + ''.join(f'bool resp_{i} false\r\n' for i in range(60))
+    )
+    long_action_raw = (
+        '# Goal  \r\nint32 target 42  \r\n'
+        '---\r\n'
+        '# Result  \r\nbool reached\r\n'
+        '---\r\n'
+        '# Feedback  \r\n'
+        + ''.join(f'float32 fb_{i}\r\n' for i in range(105))
+    )
+    files = {
+        'pkg_a/package.xml': _pkg_xml('pkg_a', '1.0.0'),
+        'pkg_a/msg/Long.msg': long_msg_raw,
+        'pkg_a/srv/Big.srv': long_srv_raw,
+        'pkg_a/action/Nav.action': long_action_raw,
+        'pkg_a/sub_catkin/CATKIN_IGNORE': '',
+        'pkg_a/sub_catkin/msg/Skip1.msg': 'int32 s1\n',
+        'pkg_a/sub_ament/AMENT_IGNORE': '',
+        'pkg_a/sub_ament/msg/Skip2.msg': 'int32 s2\n',
+        'pkg_a/sub_colcon/COLCON_IGNORE': '',
+        'pkg_a/sub_colcon/srv/Skip3.srv': '---\n',
+        'pkg_a/sub_rosindex/.rosindex_ignore': '',
+        'pkg_a/sub_rosindex/action/Skip4.action': '---\n---\n',
+        'pkg_a/.hidden/msg/SkipHidden.msg': 'int32 h\n',
+    }
+    expected_filepaths = (
+        'msg_files', 'srv_files', 'action_files',
+        'msg_definitions', 'srv_definitions', 'action_definitions',
+    )
+
+    def _assert_sanitized(raw_cache, provider_name, stream_text):
+        class _FakeCache:
+            def __init__(self):
+                self.config = CacheConfig.extended()
+                self.release_resources = {}
+                self.source_repo_resources = {'my_repo': raw_cache}
+
+        sanitized = CachedSourceManifestProvider(_FakeCache(), None)(
+            _src_repo('https://example.com/my_repo.git')
+        )
+        assert sanitized.msg_files('pkg_a') == ['msg/Long.msg']
+        assert sanitized.srv_files('pkg_a') == ['srv/Big.srv']
+        assert sanitized.action_files('pkg_a') == ['action/Nav.action']
+        msg_text = sanitized.msg_definitions('pkg_a')['msg/Long.msg']
+        srv_text = sanitized.srv_definitions('pkg_a')['srv/Big.srv']
+        act_text = sanitized.action_definitions('pkg_a')['action/Nav.action']
+        assert len(msg_text.splitlines()) == 117
+        assert len(srv_text.splitlines()) == 123
+        assert len(act_text.splitlines()) == 112
+        assert '# LaserScan-like message with >100 lines' in msg_text
+        assert 'uint8 STATUS_OK=0' in msg_text
+        assert '---' in srv_text and 'bool resp_59 false' in srv_text
+        assert act_text.count('---') == 2 and 'float32 fb_104' in act_text
+        assert '\r' not in msg_text and '\r' not in srv_text and '\r' not in act_text
+        assert 'Truncated content' not in msg_text
+        assert 'Truncated content' not in srv_text
+        assert 'Truncated content' not in act_text
+        pairs = _extract_sub_fetch_pairs(stream_text)
+        for key in ('source:msg_definitions', 'source:srv_definitions', 'source:action_definitions'):
+            assert (key, provider_name) in pairs
+
+    # 1. GitHub
+    def gh_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if '/commits/' in url:
+            return _mock_http_response(commit_sha)
+        if '/git/trees/' in url:
+            return _mock_http_response(json.dumps({
+                'sha': '2' * 40,
+                'truncated': False,
+                'tree': [{'path': p, 'type': 'blob'} for p in sorted(files)],
+            }))
+        raw_prefix = f'https://raw.githubusercontent.com/org/my_repo/{commit_sha}/'
+        if url.startswith(raw_prefix):
+            rel = url[len(raw_prefix):]
+            if rel in files:
+                return _mock_http_response(files[rel])
+        raise HTTPError(url, 404, 'Not Found', {}, io.BytesIO(b''))
+
+    gh_stream = io.StringIO()
+    with use_reporter(FetchReporter(debug=True, console_stream=gh_stream)), \
+            patch('rosdistro.manifest_provider.github.urlopen', side_effect=gh_urlopen):
+        gh_cache = github_source_manifest_provider(
+            _src_repo('https://github.com/org/my_repo.git'),
+            filepaths=expected_filepaths,
+            metadata=(),
+        )
+    _assert_sanitized(gh_cache, 'github', gh_stream.getvalue())
+
+    # 2. GitLab
+    def gl_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if '/repository/commits?' in url:
+            return _mock_http_response(json.dumps([{'id': commit_sha}]))
+        if '/repository/tree?' in url:
+            return _mock_http_response(json.dumps([{'path': p, 'type': 'blob'} for p in sorted(files)]))
+        for path, content in files.items():
+            encoded = path.replace('/', '%2F')
+            if f'/repository/files/{encoded}/raw?' in url:
+                return _mock_http_response(content)
+        raise HTTPError(url, 404, 'Not Found', {}, io.BytesIO(b''))
+
+    gl_stream = io.StringIO()
+    with use_reporter(FetchReporter(debug=True, console_stream=gl_stream)), \
+            patch('rosdistro.manifest_provider.gitlab.urlopen', side_effect=gl_urlopen):
+        gl_cache = gitlab_source_manifest_provider(
+            _src_repo('https://gitlab.com/org/my_repo.git'),
+            filepaths=expected_filepaths,
+            metadata=(),
+        )
+    _assert_sanitized(gl_cache, 'gitlab', gl_stream.getvalue())
+
+    # 3. Git
+    git_dir = tmp_path / 'git_ifaces'
+    for rel_path, content in files.items():
+        full = git_dir / rel_path
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_bytes(content.encode('utf-8'))
+
+    @contextmanager
+    def fake_clone(_url, _ref):
+        yield str(git_dir)
+
+    class FakeGit:
+        def __init__(self, cwd=None):
+            self.cwd = cwd
+
+        def command(self, *args):
+            if args == ('rev-parse', 'HEAD'):
+                return {'returncode': 0, 'output': commit_sha}
+            return {'returncode': 0, 'output': ''}
+
+    git_stream = io.StringIO()
+    with use_reporter(FetchReporter(debug=True, console_stream=git_stream)), \
+            patch('rosdistro.manifest_provider.git._temp_git_clone', fake_clone), \
+            patch('rosdistro.manifest_provider.git.Git', FakeGit):
+        git_cache = git_source_manifest_provider(
+            _src_repo('https://example.com/my_repo.git'),
+            filepaths=expected_filepaths,
+            metadata=(),
+        )
+    _assert_sanitized(git_cache, 'git', git_stream.getvalue())
+
+    # 4. Tar
+    tar_bytes = _build_tar_bytes(files)
+    tar_stream = io.StringIO()
+    with use_reporter(FetchReporter(debug=True, console_stream=tar_stream)), \
+            patch('rosdistro.manifest_provider.tar.urlopen', return_value=_mock_http_response(tar_bytes)):
+        tar_cache = tar_source_manifest_provider(
+            _src_repo('https://example.com/my_repo.tar.gz', repo_type='tar', version=None),
+            filepaths=expected_filepaths,
+            metadata=(),
+        )
+    _assert_sanitized(tar_cache, 'tar', tar_stream.getvalue())
+
+
+def test_github_graphql_blob_batching_and_fallback(monkeypatch):
+    commit_sha = 'a' * 40
+    msg_paths = [f'pkg_a/msg/M{i:02d}.msg' for i in range(12)]
+    tree_paths = ['pkg_a/package.xml'] + msg_paths
+    graphql_calls = []
+    raw_calls = []
+
+    def fake_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if '/commits/' in url:
+            return _mock_http_response(commit_sha)
+        if '/git/trees/' in url:
+            return _mock_http_response(json.dumps({
+                'sha': 'b' * 40,
+                'truncated': False,
+                'tree': [{'path': p, 'type': 'blob'} for p in tree_paths],
+            }))
+        if url == 'https://api.github.com/graphql':
+            body = json.loads(req.data.decode('utf-8'))
+            graphql_calls.append(body['query'])
+            repo_resp = {}
+            for i in range(12):
+                if i == 2:
+                    repo_resp[f'f{i}'] = {'text': None, 'isBinary': True}
+                elif i == 3:
+                    repo_resp[f'f{i}'] = None  # missing blob
+                elif i == 4:
+                    repo_resp[f'f{i}'] = {'text': None, 'isBinary': False}  # oversized -> fallback raw
+                elif i == 5:
+                    repo_resp[f'f{i}'] = {'text': 'should be ignored due to error', 'isBinary': False}
+                else:
+                    repo_resp[f'f{i}'] = {'text': f'int32 val_{i}\n', 'isBinary': False}
+            return _mock_http_response(json.dumps({
+                'data': {
+                    'repository': repo_resp,
+                    'rateLimit': {'remaining': 4900, 'resetAt': '2026-12-01T21:00:00Z', 'cost': 1},
+                },
+                'errors': [{'path': ['repository', 'f5'], 'message': 'field error'}],
+            }))
+        raw_prefix = f'https://raw.githubusercontent.com/org/my_repo/{commit_sha}/'
+        if url.startswith(raw_prefix):
+            rel = url[len(raw_prefix):]
+            raw_calls.append(rel)
+            if rel == 'pkg_a/package.xml':
+                return _mock_http_response(_pkg_xml('pkg_a', '1.0.0'))
+            if rel in ('pkg_a/msg/M04.msg', 'pkg_a/msg/M05.msg'):
+                return _mock_http_response(f'# raw fallback for {rel}\nint32 ok\n')
+        raise HTTPError(url, 404, 'Not Found', {}, io.BytesIO(b''))
+
+    monkeypatch.setenv('GITHUB_TOKEN', 'test-token')
+    monkeypatch.delenv('ROSDISTRO_GITHUB_GRAPHQL', raising=False)
+    stream = io.StringIO()
+    with use_reporter(FetchReporter(debug=True, console_stream=stream)), \
+            patch('rosdistro.manifest_provider.github.urlopen', side_effect=fake_urlopen):
+        cache = github_source_manifest_provider(
+            _src_repo('https://github.com/org/my_repo.git'),
+            filepaths=('msg_definitions',),
+            metadata=(),
+        )
+
+    # All 12 files prefetched in a single GraphQL request; only package.xml, M04, and M05 hit raw!
+    assert len(graphql_calls) == 1
+    assert raw_calls == ['pkg_a/package.xml', 'pkg_a/msg/M04.msg', 'pkg_a/msg/M05.msg']
+    defs = cache.msg_definitions('pkg_a')
+    assert len(defs) == 12
+    assert defs['msg/M00.msg'] == 'int32 val_0\n'
+    assert defs['msg/M02.msg'] is None  # binary blob -> None without extra raw GET
+    assert defs['msg/M03.msg'] is None  # missing blob -> None without extra raw GET
+    assert defs['msg/M04.msg'] == '# raw fallback for pkg_a/msg/M04.msg\nint32 ok\n'
+    assert defs['msg/M05.msg'] == '# raw fallback for pkg_a/msg/M05.msg\nint32 ok\n'
+    assert ('source:interface_prefetch', 'github_graphql') in _extract_sub_fetch_pairs(stream.getvalue())
+
+    # Low GraphQL rateLimit stops remaining batches and falls back to raw for remaining files
+    monkeypatch.setenv('ROSDISTRO_GITHUB_BLOB_BATCH_SIZE', '5')
+    low_rl_gql_calls = []
+    low_rl_raw_calls = []
+
+    def low_rl_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if '/commits/' in url:
+            return _mock_http_response(commit_sha)
+        if '/git/trees/' in url:
+            return _mock_http_response(json.dumps({
+                'sha': 'b' * 40,
+                'truncated': False,
+                'tree': [{'path': p, 'type': 'blob'} for p in tree_paths],
+            }))
+        if url == 'https://api.github.com/graphql':
+            low_rl_gql_calls.append(url)
+            return _mock_http_response(json.dumps({
+                'data': {
+                    'repository': {f'f{i}': {'text': f'int32 g_{i}\n', 'isBinary': False} for i in range(5)},
+                    'rateLimit': {'remaining': 10, 'resetAt': '2026-12-01T21:00:00Z', 'cost': 1},
+                },
+            }))
+        raw_prefix = f'https://raw.githubusercontent.com/org/my_repo/{commit_sha}/'
+        if url.startswith(raw_prefix):
+            rel = url[len(raw_prefix):]
+            low_rl_raw_calls.append(rel)
+            if rel == 'pkg_a/package.xml':
+                return _mock_http_response(_pkg_xml('pkg_a', '1.0.0'))
+            return _mock_http_response(f'int32 raw_{rel}\n')
+        raise HTTPError(url, 404, 'Not Found', {}, io.BytesIO(b''))
+
+    with patch('rosdistro.manifest_provider.github.urlopen', side_effect=low_rl_urlopen):
+        cache_low = github_source_manifest_provider(
+            _src_repo('https://github.com/org/my_repo.git'),
+            filepaths=('msg_definitions',),
+            metadata=(),
+        )
+    assert len(low_rl_gql_calls) == 1
+    assert len(low_rl_raw_calls) == 1 + 7  # package.xml + remaining 7 msg files
+    assert cache_low.msg_definitions('pkg_a')['msg/M00.msg'] == 'int32 g_0\n'
+    assert cache_low.msg_definitions('pkg_a')['msg/M11.msg'] == 'int32 raw_pkg_a/msg/M11.msg\n'
+
+
+def test_gitlab_graphql_blob_batching_and_fallback(monkeypatch):
+    commit_sha = 'c' * 40
+    msg_paths = [f'pkg_a/msg/M{i:02d}.msg' for i in range(11)]
+    tree_paths = ['pkg_a/package.xml'] + msg_paths
+    gql_calls = []
+    rest_calls = []
+
+    def fake_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if '/repository/commits?' in url:
+            return _mock_http_response(json.dumps([{'id': commit_sha}]))
+        if '/repository/tree?' in url:
+            return _mock_http_response(json.dumps([{'path': p, 'type': 'blob'} for p in tree_paths]))
+        if url == 'https://gitlab.com/api/v4/graphql':
+            payload = json.loads(req.data.decode('utf-8'))
+            gql_calls.append(payload)
+            nodes = []
+            for p in payload['variables']['paths']:
+                if p.endswith('M01.msg'):
+                    nodes.append({'path': p, 'rawTextBlob': None, 'binary': True})
+                elif p.endswith('M02.msg'):
+                    continue  # omitted -> falls back to REST
+                else:
+                    nodes.append({'path': p, 'rawTextBlob': f'# gl {p}\nint32 x\n', 'binary': False})
+            return _mock_http_response(json.dumps({
+                'data': {'project': {'repository': {'blobs': {'nodes': nodes}}}},
+            }))
+        rest_calls.append(url)
+        if 'pkg_a%2Fpackage.xml/raw?' in url:
+            return _mock_http_response(_pkg_xml('pkg_a', '1.0.0'))
+        if 'pkg_a%2Fmsg%2FM02.msg/raw?' in url:
+            return _mock_http_response('int32 rest_fallback\n')
+        raise HTTPError(url, 404, 'Not Found', {}, io.BytesIO(b''))
+
+    monkeypatch.delenv('ROSDISTRO_GITLAB_GRAPHQL', raising=False)
+    stream = io.StringIO()
+    with use_reporter(FetchReporter(debug=True, console_stream=stream)), \
+            patch('rosdistro.manifest_provider.gitlab.urlopen', side_effect=fake_urlopen):
+        cache = gitlab_source_manifest_provider(
+            _src_repo('https://gitlab.com/org/my_repo.git'),
+            filepaths=('msg_definitions',),
+            metadata=(),
+        )
+
+    assert len(gql_calls) == 1
+    assert len(rest_calls) == 2  # package.xml + M02.msg fallback
+    defs = cache.msg_definitions('pkg_a')
+    assert len(defs) == 11
+    assert defs['msg/M00.msg'] == '# gl pkg_a/msg/M00.msg\nint32 x\n'
+    assert defs['msg/M01.msg'] is None
+    assert defs['msg/M02.msg'] == 'int32 rest_fallback\n'
+    assert ('source:interface_prefetch', 'gitlab_graphql') in _extract_sub_fetch_pairs(stream.getvalue())
+

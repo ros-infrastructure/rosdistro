@@ -74,8 +74,23 @@ GITHUB_TOKEN = os.getenv('GITHUB_TOKEN', None)
 ROSDISTRO_RETRY_MAX = int(os.getenv('ROSDISTRO_RETRY_MAX', '30'))
 
 GITHUB_GRAPHQL_URL = 'https://api.github.com/graphql'
+# Max repositories queried per GraphQL ref-validation request in resolve_github_remote_refs()
+# (small payloads: only 40-char commit SHAs). Overridden by ROSDISTRO_GITHUB_GRAPHQL_BATCH_SIZE.
 DEFAULT_GITHUB_GRAPHQL_BATCH_SIZE = 50
+# Reserve of remaining GraphQL rate-limit points (out of 5,000/hr) below which batching stops
+# and falls back to git ls-remote / raw.githubusercontent.com rather than exhausting the token.
 DEFAULT_GITHUB_GRAPHQL_MIN_REMAINING = 50
+# Minimum interface files in a repo before switching from raw.githubusercontent.com GETs to
+# GraphQL blob prefetching. Below 10 files, CDN raw GETs avoid spending api.github.com GraphQL
+# quota; at >= 10 files (e.g. common_interfaces, nav2_msgs, px4_msgs), batching eliminates
+# dozens/hundreds of sequential TCP+TLS handshakes. Overridden by ROSDISTRO_GITHUB_BLOB_BATCH_THRESHOLD.
+DEFAULT_GITHUB_BLOB_BATCH_THRESHOLD = 10
+# Max file blobs fetched per GraphQL query in _GitHubSession.prefetch_files(). Separate from
+# DEFAULT_GITHUB_GRAPHQL_BATCH_SIZE because each entry returns full file text rather than a SHA;
+# 50 keeps responses around ~50-150 KB for typical 1-3 KB interface files (well under GitHub's
+# GraphQL payload/complexity limits) at ~1 point per batch. Overridden by ROSDISTRO_GITHUB_BLOB_BATCH_SIZE.
+DEFAULT_GITHUB_BLOB_BATCH_SIZE = 50
+_BINARY_BLOB = object()
 _GRAPHQL_TARGET_SELECTION = (
     '{ target { ... on Commit { oid } ... on Tag { target { ... on Commit { oid } } } } }'
 )
@@ -178,12 +193,40 @@ def _build_github_api_request(url):
     return req
 
 
+def _resolve_env_int(env_var, default, minimum=1):
+    raw = os.getenv(env_var)
+    if raw is not None and raw.strip() != '':
+        try:
+            return max(minimum, int(raw))
+        except ValueError:
+            logger.debug('Invalid %s=%r; using default %d.' % (env_var, raw, default))
+    return default
+
+
+def _build_graphql_blobs_query(owner, name, commit_sha, indexed_paths):
+    lines = [
+        'query {',
+        '  repository(owner: %s, name: %s) {' % (json.dumps(owner), json.dumps(name)),
+    ]
+    for idx, path in indexed_paths:
+        expr = '%s:%s' % (commit_sha, path)
+        lines.append(
+            '    f%d: object(expression: %s) { ... on Blob { text isBinary } }'
+            % (idx, json.dumps(expr))
+        )
+    lines.append('  }')
+    lines.append('  rateLimit { remaining resetAt cost }')
+    lines.append('}')
+    return '\n'.join(lines)
+
+
 class _GitHubSession(ManifestSession):
 
     def __init__(self, query):
         self._query = query
         self._server, self._path = query.repo.get_url_parts()
         self.ref = None
+        self._prefetched_files = {}
         if query.ref_is_tag and not query.repo.has_remote_tag(query.ref):
             raise PermanentManifestError('specified tag "%s" is not a git tag' % query.ref)
 
@@ -241,11 +284,182 @@ class _GitHubSession(ManifestSession):
             if obj.get('type', 'blob') not in ('tree', 'commit')
         ]
 
+    def prefetch_files(self, paths):
+        """Batch-prefetch text blobs via GitHub GraphQL when authenticated and above threshold."""
+        if os.getenv('ROSDISTRO_GITHUB_GRAPHQL', '').strip().lower() in ('0', 'false', 'no', 'off'):
+            return
+        token = _get_github_token()
+        if not token or not self.ref:
+            return
+        parts = self._path.strip('/').split('/')
+        if len(parts) != 2:
+            return
+        owner, name = parts
+        if not owner or not name or _has_control_chars(owner) or _has_control_chars(name):
+            return
+
+        eligible = []
+        seen = set()
+        for raw_path in paths:
+            if not isinstance(raw_path, str):
+                continue
+            norm = raw_path.replace('\\', '/').strip('/')
+            if not norm or norm in seen or norm in self._prefetched_files or _has_control_chars(norm):
+                continue
+            seen.add(norm)
+            eligible.append(norm)
+
+        threshold = _resolve_env_int(
+            'ROSDISTRO_GITHUB_BLOB_BATCH_THRESHOLD', DEFAULT_GITHUB_BLOB_BATCH_THRESHOLD, minimum=1
+        )
+        if len(eligible) < threshold:
+            return
+
+        batch_size = _resolve_env_int(
+            'ROSDISTRO_GITHUB_BLOB_BATCH_SIZE', DEFAULT_GITHUB_BLOB_BATCH_SIZE, minimum=1
+        )
+        batches = [
+            list(enumerate(eligible[start:start + batch_size]))
+            for start in range(0, len(eligible), batch_size)
+        ]
+        total_batches = len(batches)
+        resolved_count = 0
+        had_error = False
+
+        with report_sub_fetch(
+            '%s:interface_prefetch' % self._query.label,
+            self._query.repo.name,
+            'github_graphql',
+            detail='requested=%d' % len(eligible),
+        ) as ctx:
+            for batch_idx, indexed_chunk in enumerate(batches):
+                gql_query = _build_graphql_blobs_query(owner, name, self.ref, indexed_chunk)
+                req = Request(
+                    GITHUB_GRAPHQL_URL,
+                    data=json.dumps({'query': gql_query}).encode('utf-8'),
+                    method='POST',
+                )
+                req.add_header('Authorization', 'Bearer %s' % token)
+                req.add_header('Content-Type', 'application/json')
+                req.add_header('Accept', 'application/json')
+                batch_detail = 'batch=%d/%d, files=%d' % (
+                    batch_idx + 1, total_batches, len(indexed_chunk)
+                )
+                try:
+                    resp, slot_cm = open_url_with_backoff(
+                        req,
+                        urlopen_fn=urlopen,
+                        fetch_type='github_graphql',
+                        timeout=get_http_timeout(),
+                        retry_max=ROSDISTRO_RETRY_MAX,
+                        is_retryable_fn=_is_github_retryable,
+                        sleep_fn=time.sleep,
+                        warn_fn=_warn_rate_limit_once,
+                        rate_limit_hint='Set GITHUB_TOKEN to increase the rate limit.',
+                        provider_label='GitHub GraphQL API',
+                        protocol='http_graphql',
+                        operation='http:post',
+                        detail=batch_detail,
+                    )
+                    try:
+                        with resp:
+                            payload = json.loads(resp.read().decode('utf-8'))
+                    finally:
+                        if slot_cm is not None:
+                            slot_cm.__exit__(None, None, None)
+                except HostRateLimitError as e:
+                    had_error = True
+                    logger.debug('GitHub GraphQL blob prefetch stopped due to rate limit: %s' % e)
+                    break
+                except HTTPError as e:
+                    had_error = True
+                    logger.debug('GitHub GraphQL blob prefetch failed with HTTP %s: %s' % (e.code, e))
+                    if e.code in (401, 403, 429):
+                        break
+                    continue
+                except (URLError, TimeoutError, socket.timeout, OSError, ValueError, TypeError) as e:
+                    had_error = True
+                    logger.debug('GitHub GraphQL blob prefetch failed: %s' % e)
+                    continue
+
+                if not isinstance(payload, dict):
+                    had_error = True
+                    continue
+
+                stop_remaining = False
+                repo_errored = False
+                errored_fields = set()
+                raw_errors = payload.get('errors')
+                if isinstance(raw_errors, list):
+                    for err in raw_errors:
+                        if not isinstance(err, dict):
+                            continue
+                        if str(err.get('type') or '').upper() == 'RATE_LIMITED':
+                            stop_remaining = True
+                        err_path = err.get('path')
+                        if isinstance(err_path, list) and err_path:
+                            if len(err_path) == 1 and err_path[0] == 'repository':
+                                repo_errored = True
+                            elif len(err_path) >= 2 and err_path[0] == 'repository':
+                                errored_fields.add(err_path[1])
+
+                data = payload.get('data')
+                if isinstance(data, dict):
+                    rate_limit = data.get('rateLimit')
+                    if isinstance(rate_limit, dict):
+                        remaining = rate_limit.get('remaining')
+                        if (
+                            isinstance(remaining, (int, float))
+                            and not isinstance(remaining, bool)
+                            and remaining < DEFAULT_GITHUB_GRAPHQL_MIN_REMAINING
+                        ):
+                            stop_remaining = True
+                            logger.debug(
+                                'GitHub GraphQL rate limit low (remaining=%s); '
+                                'falling back to raw fetches for remaining blobs.' % remaining
+                            )
+
+                    repo_data = data.get('repository')
+                    if not repo_errored and isinstance(repo_data, dict):
+                        for idx, path in indexed_chunk:
+                            field_name = 'f%d' % idx
+                            if field_name in errored_fields or field_name not in repo_data:
+                                continue
+                            obj = repo_data[field_name]
+                            if obj is None:
+                                self._prefetched_files[path] = None
+                                resolved_count += 1
+                            elif isinstance(obj, dict):
+                                if obj.get('isBinary') is True:
+                                    self._prefetched_files[path] = _BINARY_BLOB
+                                    resolved_count += 1
+                                elif isinstance(obj.get('text'), str):
+                                    self._prefetched_files[path] = obj['text']
+                                    resolved_count += 1
+
+                if stop_remaining:
+                    break
+
+            ctx.detail = 'requested=%d, resolved=%d, batches=%d' % (
+                len(eligible), resolved_count, total_batches
+            )
+            if resolved_count == 0 and had_error:
+                ctx.status = 'failed'
+
     def read_file(self, path):
+        norm_path = path.replace('\\', '/').strip('/') if isinstance(path, str) else path
+        if norm_path in self._prefetched_files:
+            cached = self._prefetched_files[norm_path]
+            if cached is _BINARY_BLOB:
+                raise UnicodeDecodeError(
+                    'utf-8', b'', 0, 1, 'GitHub GraphQL reported binary blob for "%s"' % norm_path
+                )
+            return cached
         ref_segment = (
             self.ref if self.ref is not None else urlquote(str(self._query.ref), safe='/')
         )
-        url = 'https://raw.githubusercontent.com/%s/%s/%s' % (self._path, ref_segment, path)
+        quoted_path = urlquote(path, safe='/')
+        url = 'https://raw.githubusercontent.com/%s/%s/%s' % (self._path, ref_segment, quoted_path)
         try:
             return _get_url_contents(url)
         except HTTPError as e:

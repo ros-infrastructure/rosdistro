@@ -43,6 +43,12 @@ IGNORE_MARKERS = frozenset((
 
 PACKAGE_ASSET_LIST_RESOURCES = ('launch_files', 'msg_files', 'srv_files', 'action_files')
 
+PACKAGE_INTERFACE_DEFINITION_RESOURCES = {
+    'msg_definitions': 'msg_files',
+    'srv_definitions': 'srv_files',
+    'action_definitions': 'action_files',
+}
+
 DEFAULT_SOURCE_FILEPATHS = (
     'CHANGELOG.rst',
     'README.md',

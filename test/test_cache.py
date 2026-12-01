@@ -65,10 +65,35 @@ def test_cache_config_normalization_and_presets():
     assert extended.is_source_resource_enabled('msg_files') is True
     assert extended.is_source_resource_enabled('srv_files') is True
     assert extended.is_source_resource_enabled('action_files') is True
+    assert extended.is_source_resource_enabled('msg_definitions') is True
+    assert extended.is_source_resource_enabled('srv_definitions') is True
+    assert extended.is_source_resource_enabled('action_definitions') is True
     assert extended.get_source_resource_max_lines('launch_files') is None
     assert extended.get_source_resource_max_lines('msg_files') is None
     assert extended.get_source_resource_max_lines('srv_files') is None
     assert extended.get_source_resource_max_lines('action_files') is None
+    assert extended.get_source_resource_max_lines('msg_definitions') is None
+    assert extended.get_source_resource_max_lines('srv_definitions') is None
+    assert extended.get_source_resource_max_lines('action_definitions') is None
+    for def_key in ('msg_definitions', 'srv_definitions', 'action_definitions'):
+        assert minimal.is_source_resource_enabled(def_key) is False
+        assert minimal.to_dict()['source_package_resources'][def_key] == {'enabled': False}
+        assert extended.to_dict()['source_package_resources'][def_key] == {'enabled': True}
+
+    # NO_MAX_LINES_RESOURCES ignore explicit max_lines or int shorthand
+    no_trunc_cfg = CacheConfig({
+        'source_package_resources': {
+            'msg_definitions': {'enabled': True, 'max_lines': 10},
+            'srv_definitions': 25,
+            'action_definitions': {'enabled': False, 'max_lines': 5},
+        },
+    })
+    assert no_trunc_cfg.to_dict()['source_package_resources']['msg_definitions'] == {'enabled': True}
+    assert no_trunc_cfg.to_dict()['source_package_resources']['srv_definitions'] == {'enabled': True}
+    assert no_trunc_cfg.to_dict()['source_package_resources']['action_definitions'] == {'enabled': False}
+    assert no_trunc_cfg.get_source_resource_max_lines('msg_definitions') is None
+    assert no_trunc_cfg.get_source_resource_max_lines('srv_definitions') is None
+    assert no_trunc_cfg.get_source_resource_max_lines('action_definitions') is None
     assert extended.is_source_metadata_enabled('stars') is True
     assert extended.is_source_metadata_enabled('description') is True
     assert extended.is_source_metadata_enabled('tags') is True
@@ -163,6 +188,9 @@ def test_distribution_cache_dual_v2_and_v3_export():
     repo_cache.add('bar_repo', 'src/bar_repo', ['msg/Bar.msg'], 'msg_files')
     repo_cache.add('bar_repo', 'src/bar_repo', ['srv/GetBar.srv'], 'srv_files')
     repo_cache.add('bar_repo', 'src/bar_repo', ['action/DoBar.action'], 'action_files')
+    repo_cache.add('bar_repo', 'src/bar_repo', {r'msg\sub\Zed.msg': 'int32 z', 'msg/Bar.msg': 'int32 bar'}, 'msg_definitions')
+    repo_cache.add('bar_repo', 'src/bar_repo', {'srv/GetBar.srv': '---\nint32 bar'}, 'srv_definitions')
+    repo_cache.add('bar_repo', 'src/bar_repo', {'action/DoBar.action': 'int32 goal\n---\nbool ok\n---\nfloat32 pct'}, 'action_definitions')
     cache.source_repo_resources['bar_repo'] = repo_cache
 
     # Backwards compatible release_package_xmls live view and v2 tuple indexing on SourceRepositoryCache
@@ -187,6 +215,16 @@ def test_distribution_cache_dual_v2_and_v3_export():
     assert cache.source_repo_package_xmls['bar_repo'].msg_files('bar_repo') == ['msg/Bar.msg']
     assert cache.source_repo_package_xmls['bar_repo'].srv_files('bar_repo') == ['srv/GetBar.srv']
     assert cache.source_repo_package_xmls['bar_repo'].action_files('bar_repo') == ['action/DoBar.action']
+    assert list(cache.source_repo_package_xmls['bar_repo'].msg_definitions('bar_repo').items()) == [
+        ('msg/Bar.msg', 'int32 bar'),
+        ('msg/sub/Zed.msg', 'int32 z'),
+    ]
+    assert cache.source_repo_package_xmls['bar_repo'].srv_definitions('bar_repo') == {
+        'srv/GetBar.srv': '---\nint32 bar',
+    }
+    assert cache.source_repo_package_xmls['bar_repo'].action_definitions('bar_repo') == {
+        'action/DoBar.action': 'int32 goal\n---\nbool ok\n---\nfloat32 pct',
+    }
 
     # Export v3 (extended)
     v3_data = cache.get_data(version=3)
@@ -203,6 +241,16 @@ def test_distribution_cache_dual_v2_and_v3_export():
     assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['msg_files'] == ['msg/Bar.msg']
     assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['srv_files'] == ['srv/GetBar.srv']
     assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['action_files'] == ['action/DoBar.action']
+    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['msg_definitions'] == {
+        'msg/Bar.msg': 'int32 bar',
+        'msg/sub/Zed.msg': 'int32 z',
+    }
+    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['srv_definitions'] == {
+        'srv/GetBar.srv': '---\nint32 bar',
+    }
+    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['action_definitions'] == {
+        'action/DoBar.action': 'int32 goal\n---\nbool ok\n---\nfloat32 pct',
+    }
 
     # Export v2 (minimal legacy)
     v2_data = cache.get_legacy_data()
@@ -248,6 +296,12 @@ def test_not_crawled_vs_not_found():
         min_dist.get_source_package_xml('bar_repo', require_crawled=True)
     with pytest.raises(ResourceNotCrawledError):
         min_dist.get_source_repo_metadata('bar_repo', 'stars', require_crawled=True)
+    with pytest.raises(ResourceNotCrawledError):
+        min_dist.get_source_msg_definitions('bar_repo', require_crawled=True)
+    with pytest.raises(ResourceNotCrawledError):
+        min_dist.get_source_srv_definitions('bar_repo', require_crawled=True)
+    with pytest.raises(ResourceNotCrawledError):
+        min_dist.get_source_action_definitions('bar_repo', require_crawled=True)
 
     # 2. Extended cache: README.md and CHANGELOG.rst WERE crawled, but CHANGELOG.rst was not found (None)
     ext_cache = DistributionCache('foo', distribution_file_data=dist_data, config=CacheConfig.extended())

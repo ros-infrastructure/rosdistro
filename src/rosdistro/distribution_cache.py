@@ -145,7 +145,16 @@ class ResourceNotCrawledError(KeyError):
     """
 
 
-NO_MAX_LINES_RESOURCES = ('package.xml', 'launch_files', 'msg_files', 'srv_files', 'action_files')
+NO_MAX_LINES_RESOURCES = (
+    'package.xml',
+    'launch_files',
+    'msg_files',
+    'srv_files',
+    'action_files',
+    'msg_definitions',
+    'srv_definitions',
+    'action_definitions',
+)
 
 
 def _normalize_resource_entry(name, raw_value, default_max_lines=100):
@@ -161,10 +170,11 @@ def _normalize_resource_entry(name, raw_value, default_max_lines=100):
         return entry
     if isinstance(raw_value, dict):
         entry = {'enabled': bool(raw_value.get('enabled', True))}
-        if 'max_lines' in raw_value:
-            entry['max_lines'] = int(raw_value['max_lines']) if raw_value['max_lines'] is not None else None
-        elif name not in NO_MAX_LINES_RESOURCES and default_max_lines is not None:
-            entry['max_lines'] = default_max_lines
+        if name not in NO_MAX_LINES_RESOURCES:
+            if 'max_lines' in raw_value:
+                entry['max_lines'] = int(raw_value['max_lines']) if raw_value['max_lines'] is not None else None
+            elif default_max_lines is not None:
+                entry['max_lines'] = default_max_lines
         return entry
     raise ValueError("Invalid resource configuration for '%s': %r" % (name, raw_value))
 
@@ -235,6 +245,9 @@ class CacheConfig(dict):
         'msg_files',
         'srv_files',
         'action_files',
+        'msg_definitions',
+        'srv_definitions',
+        'action_definitions',
     )
     DEFAULT_REPO_METADATA = (
         'stars',
@@ -364,8 +377,10 @@ class CacheConfig(dict):
         return bool(self['release_package_resources'].get(filepath, {}).get('enabled', False))
 
     def get_release_resource_max_lines(self, filepath, default=DEFAULT_DOC_MAX_LINES):
+        if filepath in NO_MAX_LINES_RESOURCES:
+            return None
         entry = self['release_package_resources'].get(filepath, {})
-        return entry.get('max_lines', default if filepath not in NO_MAX_LINES_RESOURCES else None)
+        return entry.get('max_lines', default)
 
     def enabled_release_resources(self):
         enabled = [k for k, v in self['release_package_resources'].items() if v.get('enabled')]
@@ -377,8 +392,10 @@ class CacheConfig(dict):
         return bool(self['source_package_resources'].get(filepath, {}).get('enabled', False))
 
     def get_source_resource_max_lines(self, filepath, default=DEFAULT_DOC_MAX_LINES):
+        if filepath in NO_MAX_LINES_RESOURCES:
+            return None
         entry = self['source_package_resources'].get(filepath, {})
-        return entry.get('max_lines', default if filepath not in NO_MAX_LINES_RESOURCES else None)
+        return entry.get('max_lines', default)
 
     def enabled_source_resources(self):
         enabled = [k for k, v in self['source_package_resources'].items() if v.get('enabled')]

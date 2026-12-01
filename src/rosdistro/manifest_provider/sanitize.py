@@ -47,6 +47,22 @@ def sanitize_and_truncate_docs(doc_string, max_length=100):
     return '\n'.join(lines)
 
 
+def sanitize_interface_definition(content):
+    """Sanitize a ROS ``.msg``, ``.srv``, or ``.action`` definition without truncating lines.
+
+    Normalizes ``\\r\\n`` and ``\\r`` line endings to ``\\n``, strips trailing whitespace on
+    each line and trailing empty lines at EOF, and preserves all ``#`` comments, constants,
+    default values, indentation, and ``---`` section separators.
+    """
+    if content is None:
+        return None
+    normalized = content.replace('\r\n', '\n').replace('\r', '\n')
+    lines = [line.rstrip() for line in normalized.split('\n')]
+    while lines and not lines[-1]:
+        lines.pop()
+    return '\n'.join(lines)
+
+
 def sanitize_xml(xml_string):
     """ Returns a version of the supplied XML string with comments and all whitespace stripped,
     including runs of spaces internal to text nodes. The returned value will be a str.

@@ -56,3 +56,132 @@ def test_build_cache_e2e_rolling_schema():
     finally:
         os.chdir(original_cwd)
         rmtree(temp_dir)
+
+
+def test_build_cache_e2e_local_interface_definitions(tmp_path, monkeypatch):
+    import pkgutil
+    import subprocess
+
+    from jsonschema import Draft202012Validator
+
+    from rosdistro import (
+        CacheConfig,
+        ResourceNotCrawledError,
+        get_cached_distribution,
+        get_index,
+    )
+    from . import path_to_url
+
+    repo_dir = tmp_path / 'sample_interfaces_repo'
+    pkg_dir = repo_dir / 'sample_msgs'
+    (pkg_dir / 'msg').mkdir(parents=True)
+    (pkg_dir / 'srv').mkdir(parents=True)
+    (pkg_dir / 'action').mkdir(parents=True)
+    (pkg_dir / 'ignored_dir' / 'msg').mkdir(parents=True)
+
+    pkg_xml = (
+        '<?xml version="1.0"?>\n'
+        '<package format="3">\n'
+        '  <name>sample_msgs</name>\n'
+        '  <version>1.2.3</version>\n'
+        '  <description>Sample interfaces</description>\n'
+        '  <maintainer email="dev@example.com">Dev</maintainer>\n'
+        '  <license>BSD</license>\n'
+        '</package>\n'
+    )
+    (pkg_dir / 'package.xml').write_text(pkg_xml, encoding='utf-8')
+    long_msg = '# Units: meters  \r\n' + ''.join(f'float64 x_{i} {i}.0  \r\n' for i in range(110))
+    (pkg_dir / 'msg' / 'LongScan.msg').write_bytes(long_msg.encode('utf-8'))
+    (pkg_dir / 'srv' / 'SetMode.srv').write_bytes(b'uint8 MODE_ON=1\r\nuint8 mode\r\n---\r\nbool ok\r\n')
+    (pkg_dir / 'action' / 'Move.action').write_bytes(b'float32 dist\r\n---\r\nbool done\r\n---\r\nfloat32 rem\r\n')
+    (pkg_dir / 'ignored_dir' / 'COLCON_IGNORE').write_text('', encoding='utf-8')
+    (pkg_dir / 'ignored_dir' / 'msg' / 'Ignored.msg').write_text('int32 nope\n', encoding='utf-8')
+
+    git_env = dict(os.environ, GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.com',
+                   GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.com')
+    subprocess.run(['git', 'init', '-b', 'main'], cwd=repo_dir, check=True, env=git_env)
+    subprocess.run(['git', 'add', '.'], cwd=repo_dir, check=True, env=git_env)
+    subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo_dir, check=True, env=git_env)
+
+    dist_dir = tmp_path / 'rolling'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'sample_interfaces': {
+                'source': {
+                    'type': 'git',
+                    'url': path_to_url(str(repo_dir)),
+                    'version': 'main',
+                },
+            },
+        },
+    }), encoding='utf-8')
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': 4,
+        'distributions': {
+            'rolling': {
+                'distribution': ['rolling/distribution.yaml'],
+                'distribution_type': 'ros2',
+                'python_version': 3,
+            },
+        },
+    }), encoding='utf-8')
+
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    monkeypatch.chdir(out_dir)
+
+    # 1. Build without *_definitions first
+    no_def_cfg = CacheConfig({
+        'source_package_resources': {
+            'package.xml': True,
+            'msg_files': True,
+            'srv_files': True,
+            'action_files': True,
+        },
+    })
+    caches_no_def = generate_distribution_caches(
+        str(index_path), dist_names=['rolling'], preclean=True,
+        config=no_def_cfg, output_dir=str(out_dir),
+    )
+    index = get_index(path_to_url(str(index_path)))
+    dist_no_def = get_cached_distribution(index, 'rolling', cache=caches_no_def['rolling'], allow_lazy_load=False)
+    assert dist_no_def.get_source_msg_files('sample_msgs', require_crawled=True) == ['msg/LongScan.msg']
+    with pytest.raises(ResourceNotCrawledError):
+        dist_no_def.get_source_msg_definitions('sample_msgs', require_crawled=True)
+
+    # 2. Warm-cache upgrade to 'extended' (enables *_definitions)
+    caches_ext = generate_distribution_caches(
+        str(index_path), dist_names=['rolling'], preclean=False,
+        config='extended', output_dir=str(out_dir),
+    )
+    ext_yaml = yaml.safe_load((out_dir / 'rolling-extended-cache.yaml').read_text(encoding='utf-8'))
+    with gzip.open(out_dir / 'rolling-extended-cache.yaml.gz', 'rb') as f:
+        ext_gz_yaml = yaml.safe_load(f.read().decode('utf-8'))
+    assert ext_yaml == ext_gz_yaml
+
+    schema = json.loads(pkgutil.get_data('rosdistro', 'rosdistro_cache_3.schema.json').decode('utf-8'))
+    Draft202012Validator(schema).validate(ext_yaml)
+
+    # Legacy V2 cache stays unaffected
+    legacy_yaml = yaml.safe_load((out_dir / 'rolling-cache.yaml').read_text(encoding='utf-8'))
+    assert legacy_yaml['version'] == 2
+    assert 'source_repo_resources' not in legacy_yaml
+
+    dist_ext = get_cached_distribution(index, 'rolling', cache=caches_ext['rolling'], allow_lazy_load=False)
+    msg_defs = dist_ext.get_source_msg_definitions('sample_msgs', require_crawled=True)
+    assert list(msg_defs.keys()) == ['msg/LongScan.msg']
+    assert len(msg_defs['msg/LongScan.msg'].splitlines()) == 111
+    assert msg_defs['msg/LongScan.msg'].startswith('# Units: meters\n')
+    assert 'Truncated content' not in msg_defs['msg/LongScan.msg']
+    assert dist_ext.get_source_srv_definitions('sample_msgs', require_crawled=True) == {
+        'srv/SetMode.srv': 'uint8 MODE_ON=1\nuint8 mode\n---\nbool ok',
+    }
+    assert dist_ext.get_source_action_definitions('sample_msgs', require_crawled=True) == {
+        'action/Move.action': 'float32 dist\n---\nbool done\n---\nfloat32 rem',
+    }
+
