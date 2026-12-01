@@ -1052,6 +1052,24 @@ def generate_distribution_cache(
             )
 
 
+def _sync_distribution_metadata(cache, index, dist_name):
+    """Populate or refresh REP-153 distribution metadata on *cache* from *index*."""
+    if cache is None:
+        return
+    distributions = getattr(index, 'distributions', None)
+    if not isinstance(distributions, dict):
+        return
+    dist_info = distributions.get(dist_name)
+    if not isinstance(dist_info, dict):
+        return
+    if hasattr(cache, 'set_distribution_metadata'):
+        cache.set_distribution_metadata(
+            distribution_type=dist_info.get('distribution_type'),
+            distribution_status=dist_info.get('distribution_status'),
+            python_version=dist_info.get('python_version'),
+        )
+
+
 def _generate_distribution_cache_impl(
     index, dist_name, preclean=False, ignore_local=False,
     include_source=False, debug=False, limit=None, config=None,
@@ -1087,6 +1105,7 @@ def _generate_distribution_cache_impl(
         include_source=include_source, config=cache_config, **get_cached_kwargs)
     if cache is not None:
         cache.config = cache_config
+        _sync_distribution_metadata(cache, index, dist_name)
 
     has_release_cache_dict = isinstance(getattr(cache, 'release_resources', None), dict)
     has_source_cache_dict = isinstance(getattr(cache, 'source_repo_resources', None), dict)
@@ -1449,6 +1468,8 @@ def _get_cached_distribution(
             with trace_operation('cache:fetch_dist_file', target=dist_name):
                 distribution_file_data = _get_dist_file_data(index, dist_name, 'distribution')
             cache = DistributionCache(dist_name, distribution_file_data=distribution_file_data, config=cache_config)
+
+        _sync_distribution_metadata(cache, index, dist_name)
 
     # get distribution
     return get_cached_distribution(index, dist_name, cache=cache, allow_lazy_load=True), cache

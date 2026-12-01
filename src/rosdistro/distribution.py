@@ -32,7 +32,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 import threading
-from .distribution_cache import ResourceNotCrawledError
+from .distribution_cache import ResourceNotCrawledError, _build_package_condition_context
 from .manifest_provider.bitbucket import BITBUCKET, bitbucket_manifest_provider
 from .manifest_provider.cache import CachedManifestProvider
 from .manifest_provider.chain import call_release_provider, call_source_provider
@@ -96,6 +96,24 @@ class Distribution(object):
     @property
     def cache_config(self):
         return getattr(self._cache, 'config', None)
+
+    @property
+    def distribution_type(self):
+        return getattr(self._cache, 'distribution_type', None)
+
+    @property
+    def distribution_status(self):
+        return getattr(self._cache, 'distribution_status', None)
+
+    @property
+    def python_version(self):
+        return getattr(self._cache, 'python_version', None)
+
+    def get_package_condition_context(self):
+        """Return REP-149 ``package.xml`` condition context derived from the attached cache metadata."""
+        if self._cache is not None and hasattr(self._cache, 'get_package_condition_context'):
+            return self._cache.get_package_condition_context()
+        return _build_package_condition_context(self._distribution_file.name)
 
     def _has_lazy_release_providers(self):
         if not self._manifest_providers:

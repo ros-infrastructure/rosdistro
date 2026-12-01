@@ -49,6 +49,39 @@
       "type": "string",
       "description": "The name of the distribution being cached"
     },
+    "distribution_type": {
+      "description": "The ROS distribution type from the index (REP-153)",
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "ros1",
+        "ros2",
+        null
+      ]
+    },
+    "distribution_status": {
+      "description": "The lifecycle status of the distribution from the index (REP-153)",
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "active",
+        "end-of-life",
+        "prerelease",
+        "rolling",
+        null
+      ]
+    },
+    "python_version": {
+      "description": "The default Python major version for the distribution from the index (REP-153)",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "rosdep_resources": {
       "type": "object",
       "properties": {

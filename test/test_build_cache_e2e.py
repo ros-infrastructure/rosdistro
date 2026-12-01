@@ -166,13 +166,26 @@ def test_build_cache_e2e_local_interface_definitions(tmp_path, monkeypatch):
 
     schema = json.loads(pkgutil.get_data('rosdistro', 'rosdistro_cache_3.schema.json').decode('utf-8'))
     Draft202012Validator(schema).validate(ext_yaml)
+    assert ext_yaml['distribution_type'] == 'ros2'
+    assert ext_yaml['python_version'] == 3
+    assert 'distribution_status' not in ext_yaml
 
     # Legacy V2 cache stays unaffected
     legacy_yaml = yaml.safe_load((out_dir / 'rolling-cache.yaml').read_text(encoding='utf-8'))
     assert legacy_yaml['version'] == 2
     assert 'source_repo_resources' not in legacy_yaml
+    for meta_key in ('distribution_type', 'distribution_status', 'python_version'):
+        assert meta_key not in legacy_yaml
 
     dist_ext = get_cached_distribution(index, 'rolling', cache=caches_ext['rolling'], allow_lazy_load=False)
+    assert dist_ext.distribution_type == 'ros2'
+    assert dist_ext.distribution_status is None
+    assert dist_ext.python_version == 3
+    assert dist_ext.get_package_condition_context() == {
+        'ROS_DISTRO': 'rolling',
+        'ROS_PYTHON_VERSION': '3',
+        'ROS_VERSION': '2',
+    }
     msg_defs = dist_ext.get_source_msg_definitions('sample_msgs', require_crawled=True)
     assert list(msg_defs.keys()) == ['msg/LongScan.msg']
     assert len(msg_defs['msg/LongScan.msg'].splitlines()) == 111
@@ -184,4 +197,121 @@ def test_build_cache_e2e_local_interface_definitions(tmp_path, monkeypatch):
     assert dist_ext.get_source_action_definitions('sample_msgs', require_crawled=True) == {
         'action/Move.action': 'float32 dist\n---\nbool done\n---\nfloat32 rem',
     }
+
+
+def test_build_cache_e2e_standalone_offline_metadata_and_status_refresh(tmp_path, monkeypatch):
+    import pkgutil
+    import subprocess
+
+    from jsonschema import Draft202012Validator
+
+    from rosdistro import (
+        CachedManifestProvider,
+        CachedSourceManifestProvider,
+        Distribution,
+        DistributionCache,
+        load_cache_yaml,
+    )
+    from . import path_to_url
+
+    repo_dir = tmp_path / 'demo_repo'
+    pkg_dir = repo_dir / 'demo_pkg'
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / 'package.xml').write_text(
+        '<?xml version="1.0"?>\n'
+        '<package format="3">\n'
+        '  <name>demo_pkg</name>\n'
+        '  <version>0.1.0</version>\n'
+        '  <description>Demo</description>\n'
+        '  <maintainer email="dev@example.com">Dev</maintainer>\n'
+        '  <license>BSD</license>\n'
+        '</package>\n',
+        encoding='utf-8',
+    )
+    git_env = dict(
+        os.environ,
+        GIT_AUTHOR_NAME='Test',
+        GIT_AUTHOR_EMAIL='test@example.com',
+        GIT_COMMITTER_NAME='Test',
+        GIT_COMMITTER_EMAIL='test@example.com',
+    )
+    subprocess.run(['git', 'init', '-b', 'main'], cwd=repo_dir, check=True, env=git_env)
+    subprocess.run(['git', 'add', '.'], cwd=repo_dir, check=True, env=git_env)
+    subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo_dir, check=True, env=git_env)
+
+    dist_dir = tmp_path / 'kilted'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'demo_repo': {
+                'source': {
+                    'type': 'git',
+                    'url': path_to_url(str(repo_dir)),
+                    'version': 'main',
+                },
+            },
+        },
+    }), encoding='utf-8')
+
+    index_path = tmp_path / 'index-v4.yaml'
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    monkeypatch.chdir(out_dir)
+
+    schema = json.loads(pkgutil.get_data('rosdistro', 'rosdistro_cache_3.schema.json').decode('utf-8'))
+    validator = Draft202012Validator(schema)
+
+    for status, preclean in (('active', True), ('end-of-life', False)):
+        index_path.write_text(yaml.safe_dump({
+            'type': 'index',
+            'version': 4,
+            'distributions': {
+                'kilted': {
+                    'distribution': ['kilted/distribution.yaml'],
+                    'distribution_type': 'ros2',
+                    'distribution_status': status,
+                    'python_version': 3,
+                },
+            },
+        }), encoding='utf-8')
+
+        generate_distribution_caches(
+            str(index_path),
+            dist_names=['kilted'],
+            preclean=preclean,
+            config='extended',
+            output_dir=str(out_dir),
+        )
+
+        # Load strictly from kilted-extended-cache.yaml.gz without any Index
+        with gzip.open(out_dir / 'kilted-extended-cache.yaml.gz', 'rb') as f:
+            raw_data = load_cache_yaml(f.read().decode('utf-8'))
+        validator.validate(raw_data)
+
+        offline_cache = DistributionCache(raw_data['name'], data=raw_data)
+        assert offline_cache.distribution_type == 'ros2'
+        assert offline_cache.distribution_status == status
+        assert offline_cache.python_version == 3
+        assert offline_cache.get_package_condition_context() == {
+            'ROS_DISTRO': 'kilted',
+            'ROS_PYTHON_VERSION': '3',
+            'ROS_VERSION': '2',
+        }
+
+        offline_dist = Distribution(
+            offline_cache.distribution_file,
+            [CachedManifestProvider(offline_cache, None)],
+            [CachedSourceManifestProvider(offline_cache, None)],
+        )
+        assert offline_dist.distribution_type == 'ros2'
+        assert offline_dist.distribution_status == status
+        assert offline_dist.python_version == 3
+        assert offline_dist.get_package_condition_context() == {
+            'ROS_DISTRO': 'kilted',
+            'ROS_PYTHON_VERSION': '3',
+            'ROS_VERSION': '2',
+        }
+
 

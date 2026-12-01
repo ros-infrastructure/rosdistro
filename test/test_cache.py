@@ -590,3 +590,165 @@ def test_legacy_python2_tagged_cache_loads_in_get_cache_and_build_cache(tmp_path
     assert not rc_local
     assert fetched_package_xml == []
 
+
+def test_distribution_cache_metadata_roundtrip_pickle_apply_config_and_condition_context():
+    import pickle
+
+    from rosdistro import (
+        CachedManifestProvider,
+        CachedSourceManifestProvider,
+        Distribution,
+    )
+
+    dist_data = _load_foo_distribution_data()
+
+    # Defaults to None and omitted from V3/V2 output when unset
+    empty_cache = DistributionCache('foo', distribution_file_data=dist_data)
+    assert empty_cache.distribution_type is None
+    assert empty_cache.distribution_status is None
+    assert empty_cache.python_version is None
+    empty_v3 = empty_cache.get_data(version=3)
+    for key in ('distribution_type', 'distribution_status', 'python_version'):
+        assert key not in empty_v3
+    assert empty_cache.get_package_condition_context() == {'ROS_DISTRO': 'foo'}
+
+    # Constructor kwargs populate metadata and emit in V3 but NEVER in V2
+    cache = DistributionCache(
+        'foo',
+        distribution_file_data=dist_data,
+        config=CacheConfig.extended(),
+        distribution_type='ros2',
+        distribution_status='active',
+        python_version=3,
+    )
+    assert cache.distribution_type == 'ros2'
+    assert cache.distribution_status == 'active'
+    assert cache.python_version == 3
+
+    v3_data = cache.get_data(version=3)
+    assert v3_data['distribution_type'] == 'ros2'
+    assert v3_data['distribution_status'] == 'active'
+    assert v3_data['python_version'] == 3
+
+    for v2_data in (
+        cache.get_legacy_data(),
+        cache.get_legacy_data(include_source=True),
+        cache.get_data(version=2),
+        cache.get_data(version=2, include_source=True),
+    ):
+        for key in ('distribution_type', 'distribution_status', 'python_version'):
+            assert key not in v2_data
+
+    # V3 load -> get_data(version=3) -> reload round-trip
+    reloaded = DistributionCache('foo', data=v3_data)
+    assert reloaded.distribution_type == 'ros2'
+    assert reloaded.distribution_status == 'active'
+    assert reloaded.python_version == 3
+    reloaded_v3 = reloaded.get_data(version=3)
+    assert reloaded_v3['distribution_type'] == 'ros2'
+    assert reloaded_v3['distribution_status'] == 'active'
+    assert reloaded_v3['python_version'] == 3
+
+    # Constructor kwargs can override loaded V3 cache data
+    overridden = DistributionCache('foo', data=v3_data, distribution_status='end-of-life')
+    assert overridden.distribution_type == 'ros2'
+    assert overridden.distribution_status == 'end-of-life'
+    assert overridden.python_version == 3
+
+    # Explicit null values in V3 data load as None and are omitted on re-export
+    null_v3_data = copy.deepcopy(v3_data)
+    null_v3_data['distribution_type'] = None
+    null_v3_data['distribution_status'] = None
+    null_v3_data['python_version'] = None
+    null_loaded = DistributionCache('foo', data=null_v3_data)
+    assert null_loaded.distribution_type is None
+    assert null_loaded.distribution_status is None
+    assert null_loaded.python_version is None
+    for key in ('distribution_type', 'distribution_status', 'python_version'):
+        assert key not in null_loaded.get_data(version=3)
+
+    # V2 cache input ignores unexpected top-level REP-153 keys unless overridden via kwargs
+    v2_with_extra = cache.get_legacy_data()
+    v2_with_extra['distribution_type'] = 'ros1'
+    v2_loaded = DistributionCache('foo', data=v2_with_extra)
+    assert v2_loaded.distribution_type is None
+    assert v2_loaded.distribution_status is None
+    assert v2_loaded.python_version is None
+
+    # Pickle round-trip preserves all three fields
+    unpickled = pickle.loads(pickle.dumps(reloaded))
+    assert unpickled.distribution_type == 'ros2'
+    assert unpickled.distribution_status == 'active'
+    assert unpickled.python_version == 3
+
+    # Older pickled state missing the new attributes restores defaults of None
+    legacy_state = reloaded.__getstate__()
+    for key in ('distribution_type', 'distribution_status', 'python_version'):
+        legacy_state.pop(key, None)
+    legacy_unpickled = DistributionCache.__new__(DistributionCache)
+    legacy_unpickled.__setstate__(legacy_state)
+    assert legacy_unpickled.distribution_type is None
+    assert legacy_unpickled.distribution_status is None
+    assert legacy_unpickled.python_version is None
+
+    # apply_config preserves all three fields
+    reloaded.apply_config(CacheConfig.minimal())
+    assert reloaded.distribution_type == 'ros2'
+    assert reloaded.distribution_status == 'active'
+    assert reloaded.python_version == 3
+
+    # set_distribution_metadata supports partial updates and explicit None clearing
+    reloaded.set_distribution_metadata(distribution_status='rolling')
+    assert reloaded.distribution_type == 'ros2'
+    assert reloaded.distribution_status == 'rolling'
+    assert reloaded.python_version == 3
+    reloaded.set_distribution_metadata(distribution_type='ros1', python_version=2)
+    assert reloaded.distribution_type == 'ros1'
+    assert reloaded.distribution_status == 'rolling'
+    assert reloaded.python_version == 2
+    assert reloaded.get_package_condition_context() == {
+        'ROS_DISTRO': 'foo',
+        'ROS_PYTHON_VERSION': '2',
+        'ROS_VERSION': '1',
+    }
+    reloaded.set_distribution_metadata(distribution_status=None)
+    assert reloaded.distribution_status is None
+    assert 'distribution_status' not in reloaded.get_data(version=3)
+
+    # Standalone offline Distribution (no Index) exposes metadata & condition context
+    standalone_dist = Distribution(
+        reloaded.distribution_file,
+        [CachedManifestProvider(reloaded, None)],
+        [CachedSourceManifestProvider(reloaded, None)],
+    )
+    assert standalone_dist.distribution_type == 'ros1'
+    assert standalone_dist.distribution_status is None
+    assert standalone_dist.python_version == 2
+    assert standalone_dist.get_package_condition_context() == {
+        'ROS_DISTRO': 'foo',
+        'ROS_PYTHON_VERSION': '2',
+        'ROS_VERSION': '1',
+    }
+
+    # Distribution without an attached cache returns None metadata and minimal context
+    uncached_dist = Distribution(reloaded.distribution_file, manifest_providers=[], source_manifest_providers=[])
+    assert uncached_dist.distribution_type is None
+    assert uncached_dist.distribution_status is None
+    assert uncached_dist.python_version is None
+    assert uncached_dist.get_package_condition_context() == {'ROS_DISTRO': 'foo'}
+
+    # get_cached_distribution fallback empty cache populates metadata from index-v4
+    index_v4 = get_index(path_to_url(os.path.join(FILES_DIR, 'index_v4.yaml')))
+    index_v4.distributions['foo'].pop('distribution_cache', None)
+    index_v4.distributions['foo'].pop('extended_distribution_cache', None)
+    fallback_dist = get_cached_distribution(index_v4, 'foo', allow_lazy_load=True)
+    assert fallback_dist.distribution_type == 'ros1'
+    assert fallback_dist.distribution_status == 'active'
+    assert fallback_dist.python_version == 3
+    assert fallback_dist.get_package_condition_context() == {
+        'ROS_DISTRO': 'foo',
+        'ROS_PYTHON_VERSION': '3',
+        'ROS_VERSION': '1',
+    }
+
+
