@@ -70,6 +70,24 @@ GITLAB_PRIVATE_TOKEN = os.getenv('GITLAB_PRIVATE_TOKEN', None)
 ROSDISTRO_GITLAB_SERVER = os.getenv('ROSDISTRO_GITLAB_SERVER', None)
 ROSDISTRO_RETRY_MAX = None
 DEFAULT_GITLAB_PAGINATION_TIMEOUT = 120.0
+# Minimum interface files in a repo before switching from per-file REST raw GETs to GitLab
+# GraphQL blob prefetching; avoids GraphQL overhead on small repos while protecting REST rate
+# limits on interface-heavy repos. Overridden by ROSDISTRO_GITLAB_BLOB_BATCH_THRESHOLD.
+DEFAULT_GITLAB_BLOB_BATCH_THRESHOLD = 10
+# Max file blobs per GitLab GraphQL repository.blobs() query; 50 stays comfortably within
+# GitLab's default 100-node page limit without pagination and keeps response payloads modest.
+# Overridden by ROSDISTRO_GITLAB_BLOB_BATCH_SIZE.
+DEFAULT_GITLAB_BLOB_BATCH_SIZE = 50
+_BINARY_BLOB = object()
+
+_GITLAB_GRAPHQL_BLOBS_QUERY = (
+    'query($fullPath: ID!, $ref: String!, $paths: [String!]!) { '
+    'project(fullPath: $fullPath) { '
+    'repository { '
+    'blobs(ref: $ref, paths: $paths) { '
+    'nodes { path rawTextBlob binary } '
+    '} } } }'
+)
 
 _rate_limit_warn_lock = threading.Lock()
 _rate_limit_warned = False
@@ -215,6 +233,23 @@ def _is_definitive_gitlab_failure(err, repo_url):
     return False
 
 
+def _get_gitlab_token():
+    env_token = os.getenv('GITLAB_PRIVATE_TOKEN')
+    if env_token is not None:
+        return env_token or None
+    return GITLAB_PRIVATE_TOKEN or None
+
+
+def _resolve_env_int(env_var, default, minimum=1):
+    raw = os.getenv(env_var)
+    if raw is not None and raw.strip() != '':
+        try:
+            return max(minimum, int(raw))
+        except ValueError:
+            logger.debug('Invalid %s=%r; using default %d.' % (env_var, raw, default))
+    return default
+
+
 class _GitLabSession(ManifestSession):
 
     def __init__(self, query):
@@ -222,6 +257,7 @@ class _GitLabSession(ManifestSession):
         self._server, self._path = query.repo.get_url_parts()
         self.ref = None
         self._commit_date = None
+        self._prefetched_files = {}
 
     def list_files(self):
         repo = self._query.repo
@@ -257,7 +293,145 @@ class _GitLabSession(ManifestSession):
             if obj.get('type', 'blob') not in ('tree', 'commit')
         ]
 
+    def prefetch_files(self, paths):
+        """Batch-prefetch text blobs via GitLab GraphQL when above threshold."""
+        if os.getenv('ROSDISTRO_GITLAB_GRAPHQL', '').strip().lower() in ('0', 'false', 'no', 'off'):
+            return
+        ref = self.ref if self.ref is not None else self._query.ref
+        if not ref:
+            return
+
+        eligible = []
+        seen = set()
+        for raw_path in paths:
+            if not isinstance(raw_path, str):
+                continue
+            norm = raw_path.replace('\\', '/').strip('/')
+            if not norm or norm in seen or norm in self._prefetched_files:
+                continue
+            seen.add(norm)
+            eligible.append(norm)
+
+        threshold = _resolve_env_int(
+            'ROSDISTRO_GITLAB_BLOB_BATCH_THRESHOLD', DEFAULT_GITLAB_BLOB_BATCH_THRESHOLD, minimum=1
+        )
+        if len(eligible) < threshold:
+            return
+
+        batch_size = _resolve_env_int(
+            'ROSDISTRO_GITLAB_BLOB_BATCH_SIZE', DEFAULT_GITLAB_BLOB_BATCH_SIZE, minimum=1
+        )
+        batches = [
+            eligible[start:start + batch_size]
+            for start in range(0, len(eligible), batch_size)
+        ]
+        total_batches = len(batches)
+        graphql_url = 'https://%s/api/v4/graphql' % self._server
+        token = _get_gitlab_token()
+        resolved_count = 0
+        had_error = False
+
+        with report_sub_fetch(
+            '%s:interface_prefetch' % self._query.label,
+            self._query.repo.name,
+            'gitlab_graphql',
+            detail='requested=%d' % len(eligible),
+        ) as ctx:
+            for batch_idx, chunk in enumerate(batches):
+                body = json.dumps({
+                    'query': _GITLAB_GRAPHQL_BLOBS_QUERY,
+                    'variables': {
+                        'fullPath': self._path,
+                        'ref': str(ref),
+                        'paths': chunk,
+                    },
+                }).encode('utf-8')
+                req = Request(graphql_url, data=body, method='POST')
+                if token:
+                    req.add_header('Private-Token', token)
+                req.add_header('Content-Type', 'application/json')
+                req.add_header('Accept', 'application/json')
+                batch_detail = 'batch=%d/%d, files=%d' % (
+                    batch_idx + 1, total_batches, len(chunk)
+                )
+                try:
+                    resp, slot_cm = open_url_with_backoff(
+                        req,
+                        urlopen_fn=urlopen,
+                        fetch_type='gitlab_graphql',
+                        timeout=get_http_timeout(),
+                        retry_max=get_retry_max(ROSDISTRO_RETRY_MAX),
+                        is_retryable_fn=_is_gitlab_retryable,
+                        sleep_fn=time.sleep,
+                        remaining_header='RateLimit-Remaining',
+                        reset_header='RateLimit-Reset',
+                        warn_fn=_warn_rate_limit_once,
+                        rate_limit_hint='Set GITLAB_PRIVATE_TOKEN to increase the rate limit.',
+                        provider_label='GitLab GraphQL API',
+                        protocol='http_graphql',
+                        operation='http:post',
+                        detail=batch_detail,
+                    )
+                    try:
+                        with resp:
+                            payload = json.loads(resp.read().decode('utf-8'))
+                    finally:
+                        if slot_cm is not None:
+                            slot_cm.__exit__(None, None, None)
+                except (HostRateLimitError, HTTPError, URLError, TimeoutError, socket.timeout, OSError, ValueError, TypeError) as e:
+                    had_error = True
+                    logger.debug('GitLab GraphQL blob prefetch failed, falling back to REST: %s' % e)
+                    break
+
+                if not isinstance(payload, dict):
+                    had_error = True
+                    break
+                if payload.get('errors'):
+                    had_error = True
+                    logger.debug(
+                        'GitLab GraphQL blob prefetch returned errors, falling back to REST for unresolved files.'
+                    )
+
+                project_data = (payload.get('data') or {}).get('project')
+                repo_data = project_data.get('repository') if isinstance(project_data, dict) else None
+                blobs_data = repo_data.get('blobs') if isinstance(repo_data, dict) else None
+                nodes = blobs_data.get('nodes') if isinstance(blobs_data, dict) else None
+                if not isinstance(nodes, list):
+                    had_error = True
+                    break
+
+                chunk_set = set(chunk)
+                for node in nodes:
+                    if not isinstance(node, dict):
+                        continue
+                    node_path = node.get('path')
+                    if not isinstance(node_path, str):
+                        continue
+                    norm_node = node_path.replace('\\', '/').strip('/')
+                    if norm_node not in chunk_set:
+                        continue
+                    if node.get('binary') is True:
+                        self._prefetched_files[norm_node] = _BINARY_BLOB
+                        resolved_count += 1
+                    elif isinstance(node.get('rawTextBlob'), str):
+                        self._prefetched_files[norm_node] = node['rawTextBlob']
+                        resolved_count += 1
+
+            ctx.detail = 'requested=%d, resolved=%d, batches=%d' % (
+                len(eligible), resolved_count, total_batches
+            )
+            if resolved_count == 0 and had_error:
+                ctx.status = 'failed'
+
     def read_file(self, path):
+        norm_path = path.replace('\\', '/').strip('/') if isinstance(path, str) else path
+        if norm_path in self._prefetched_files:
+            cached = self._prefetched_files[norm_path]
+            if cached is _BINARY_BLOB:
+                raise UnicodeDecodeError(
+                    'utf-8', b'', 0, 1, 'GitLab GraphQL reported binary blob for "%s"' % norm_path
+                )
+            return cached
         ref = self.ref if self.ref is not None else self._query.ref
         resource = 'repository/files/%s/raw' % urlquote(path, safe='')
         try:

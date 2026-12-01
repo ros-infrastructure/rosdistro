@@ -38,11 +38,13 @@ from urllib.error import URLError
 
 from catkin_pkg.package import InvalidPackage, parse_package_string
 
+from rosdistro import logger
 from rosdistro.fetch_reporter import report_instant_sub_fetch, report_sub_fetch
 from rosdistro.manifest_provider import PermanentManifestError, SkipManifestProvider
 from rosdistro.manifest_provider.tree import (
     DEFAULT_SOURCE_FILEPATHS,
     PACKAGE_ASSET_LIST_RESOURCES,
+    PACKAGE_INTERFACE_DEFINITION_RESOURCES,
     ROOT_DOC_CANDIDATES,
     partition_repo_tree,
 )
@@ -111,7 +113,10 @@ class ManifestQuery(NamedTuple):
     def needs_tree(self):
         if self.discover:
             return True
-        if any(fp in PACKAGE_ASSET_LIST_RESOURCES for fp in self.filepaths):
+        if any(
+            fp in PACKAGE_ASSET_LIST_RESOURCES or fp in PACKAGE_INTERFACE_DEFINITION_RESOURCES
+            for fp in self.filepaths
+        ):
             return True
         if self.metadata is None or any(m in ROOT_DOC_CANDIDATES for m in self.metadata):
             return True
@@ -183,6 +188,10 @@ class ManifestSession(object):
 
     def read_file(self, path):
         raise NotImplementedError()
+
+    def prefetch_files(self, paths):
+        """Optionally prefetch *paths* into a session-local cache before ``read_file()`` calls."""
+        pass
 
     def fetch_metadata(self, keys):
         return {}
@@ -296,6 +305,27 @@ def _execute_tree_query(provider, session, query):
                 if not found_doc:
                     ctx.status = 'failed' if had_error else 'not_found'
 
+    requested_def_assets = [
+        PACKAGE_INTERFACE_DEFINITION_RESOURCES[fp]
+        for fp in query.filepaths
+        if fp in PACKAGE_INTERFACE_DEFINITION_RESOURCES
+    ]
+    if requested_def_assets and package_xml_paths:
+        prefetch_targets = []
+        seen_targets = set()
+        for package_path in package_xml_paths:
+            pkg_asset_map = package_assets.get(package_path, {})
+            for asset_key in requested_def_assets:
+                for rel_asset in pkg_asset_map.get(asset_key, ()):
+                    rel_target = (
+                        posixpath.join(package_path, rel_asset) if package_path else rel_asset
+                    ).replace('\\', '/').strip('/')
+                    if rel_target not in seen_targets:
+                        seen_targets.add(rel_target)
+                        prefetch_targets.append(rel_target)
+        if prefetch_targets:
+            session.prefetch_files(prefetch_targets)
+
     packages = {}
     for package_path in package_xml_paths:
         xml_rel = posixpath.join(package_path, 'package.xml') if package_path else 'package.xml'
@@ -334,6 +364,65 @@ def _execute_tree_query(provider, session, query):
                     status='ok',
                     detail='count=%d' % len(assets),
                 )
+                continue
+            if filepath in PACKAGE_INTERFACE_DEFINITION_RESOURCES:
+                asset_key = PACKAGE_INTERFACE_DEFINITION_RESOURCES[filepath]
+                assets = package_assets.get(package_path, {}).get(asset_key, [])
+                if not assets:
+                    pkg_files[filepath] = {}
+                    report_instant_sub_fetch(
+                        '%s:%s' % (label, filepath),
+                        pkg_label,
+                        provider.name,
+                        status='ok',
+                        detail='count=0',
+                    )
+                    continue
+                definitions = {}
+                failed_count = 0
+                missing_count = 0
+                with report_sub_fetch('%s:%s' % (label, filepath), pkg_label, provider.name) as ctx:
+                    for rel_asset in assets:
+                        rel_target = (
+                            posixpath.join(package_path, rel_asset) if package_path else rel_asset
+                        ).replace('\\', '/').strip('/')
+                        try:
+                            contents = session.read_file(rel_target)
+                        except (HostRateLimitError, PermanentManifestError, SkipManifestProvider):
+                            ctx.status = 'failed'
+                            raise
+                        except UnicodeDecodeError as e:
+                            logger.debug(
+                                'Skipping non-UTF-8 interface file "%s" in %s: %s'
+                                % (rel_target, repo.url, e)
+                            )
+                            definitions[rel_asset] = None
+                            failed_count += 1
+                            continue
+                        except Exception as e:
+                            logger.warning(
+                                'Unable to fetch interface file "%s" from %s: %s'
+                                % (rel_target, repo.url, e)
+                            )
+                            definitions[rel_asset] = None
+                            failed_count += 1
+                            continue
+                        if contents is None:
+                            definitions[rel_asset] = None
+                            missing_count += 1
+                        else:
+                            definitions[rel_asset] = contents
+                    detail_parts = ['count=%d' % len(assets)]
+                    if missing_count:
+                        detail_parts.append('missing=%d' % missing_count)
+                    if failed_count:
+                        detail_parts.append('failed=%d' % failed_count)
+                    ctx.detail = ', '.join(detail_parts)
+                    if failed_count == len(assets):
+                        ctx.status = 'failed'
+                    elif missing_count == len(assets):
+                        ctx.status = 'not_found'
+                pkg_files[filepath] = definitions
                 continue
             rel_target = (
                 posixpath.join(package_path, filepath) if package_path else filepath

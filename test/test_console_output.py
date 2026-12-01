@@ -176,6 +176,9 @@ def test_homogenized_console_output_across_datatypes_and_modes(tmp_path, monkeyp
         rc.add('shared_pkg', 'shared_pkg', ['msg/A.msg'], 'msg_files')
         rc.add('shared_pkg', 'shared_pkg', [], 'srv_files')
         rc.add('shared_pkg', 'shared_pkg', [], 'action_files')
+        rc.add('shared_pkg', 'shared_pkg', {'msg/A.msg': 'int32 a'}, 'msg_definitions')
+        rc.add('shared_pkg', 'shared_pkg', {}, 'srv_definitions')
+        rc.add('shared_pkg', 'shared_pkg', {}, 'action_definitions')
         return rc
 
     gh_src.__name__ = 'github_source_manifest_provider'

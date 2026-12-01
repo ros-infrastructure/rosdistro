@@ -63,7 +63,11 @@ from .distribution_cache import (
     resolve_git_remote_ref,
 )
 from .fetch_reporter import format_phase_summary, report_fetch
-from .manifest_provider.cache import PACKAGE_ASSET_LIST_RESOURCES, sanitize_and_truncate_docs
+from .manifest_provider.cache import (
+    PACKAGE_ASSET_LIST_RESOURCES,
+    PACKAGE_INTERFACE_DEFINITION_RESOURCES,
+    sanitize_and_truncate_docs,
+)
 from .rate_limiter import RateLimiter, get_active_rate_limiter, use_rate_limiter
 from .source_repository_cache import SourceRepositoryCache
 from .vcs import ref_is_hash
@@ -185,6 +189,7 @@ def _is_source_config_compatible(source_config, target_config):
 def _is_source_entry_complete(repo_cache, target_config):
     enabled_resources = target_config.enabled_source_resources()
     required_assets = [r for r in enabled_resources if r in PACKAGE_ASSET_LIST_RESOURCES]
+    required_defs = [r for r in enabled_resources if r in PACKAGE_INTERFACE_DEFINITION_RESOURCES]
     require_pkg_xml = target_config.is_source_resource_enabled('package.xml')
     for pkg_name in repo_cache:
         pkg_data = repo_cache[pkg_name]
@@ -194,6 +199,9 @@ def _is_source_entry_complete(repo_cache, target_config):
             return False
         for asset_key in required_assets:
             if asset_key not in pkg_data or not isinstance(pkg_data[asset_key], list):
+                return False
+        for def_key in required_defs:
+            if def_key not in pkg_data or not isinstance(pkg_data[def_key], dict):
                 return False
     return True
 

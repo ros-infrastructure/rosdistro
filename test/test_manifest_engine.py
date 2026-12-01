@@ -417,3 +417,87 @@ def test_single_provider_list_serves_both_release_and_source_queries(tmp_path):
     msg = records[0].getMessage()
     assert 'git():' in msg
     assert 'bitbucket():' not in msg
+
+
+def test_engine_interface_definitions_reuse_tree_paths_and_handle_errors():
+    from rosdistro.rate_limiter import HostRateLimitError
+
+    files = {
+        'pkg_a/package.xml': _pkg_xml('pkg_a', '1.0.0'),
+        'pkg_a/msg/Alpha.msg': '# Alpha comment\r\nint32 a  \r\n',
+        'pkg_a/msg/BadUtf8.msg': 'placeholder',
+        'pkg_a/msg/Missing.msg': None,
+        'pkg_a/msg/Flaky.msg': 'placeholder',
+        'pkg_a/srv/Query.srv': 'string req\n---\nbool ok\n',
+        'pkg_a/test/nested/package.xml': _pkg_xml('nested'),
+        'pkg_a/test/nested/msg/Nested.msg': 'int32 n\n',
+        'pkg_a/ignored_sub/AMENT_IGNORE': '',
+        'pkg_a/ignored_sub/msg/Ignored.msg': 'int32 ig\n',
+    }
+    provider = DictProvider(
+        files=files,
+        resolved_ref='e' * 40,
+        file_errors={
+            'pkg_a/msg/BadUtf8.msg': UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte'),
+            'pkg_a/msg/Flaky.msg': RuntimeError('transient read failure'),
+        },
+    )
+
+    # 1. Requesting only *_definitions (without *_files) still discovers paths via partition_repo_tree
+    stream = io.StringIO()
+    with use_reporter(FetchReporter(debug=True, console_stream=stream)):
+        cache = fetch_source_cache(
+            provider,
+            _src_repo(),
+            filepaths=('msg_definitions', 'srv_definitions', 'action_definitions'),
+            metadata=(),
+        )
+
+    assert 'msg_files' not in cache['pkg_a']
+    assert 'srv_files' not in cache['pkg_a']
+    assert 'action_files' not in cache['pkg_a']
+    assert list(cache.msg_definitions('pkg_a').keys()) == [
+        'msg/Alpha.msg', 'msg/BadUtf8.msg', 'msg/Flaky.msg', 'msg/Missing.msg',
+    ]
+    assert cache.msg_definitions('pkg_a')['msg/Alpha.msg'] == '# Alpha comment\r\nint32 a  \r\n'
+    assert cache.msg_definitions('pkg_a')['msg/BadUtf8.msg'] is None
+    assert cache.msg_definitions('pkg_a')['msg/Flaky.msg'] is None
+    assert cache.msg_definitions('pkg_a')['msg/Missing.msg'] is None
+    assert cache.srv_definitions('pkg_a') == {'srv/Query.srv': 'string req\n---\nbool ok\n'}
+    assert cache.action_definitions('pkg_a') == {}
+    output = stream.getvalue()
+    assert 'source:msg_definitions' in output
+    assert 'source:srv_definitions' in output
+    assert 'source:action_definitions' in output
+
+    # 2. When *_definitions are NOT requested, zero read_file calls happen for .msg/.srv/.action
+    no_def_provider = DictProvider(files={
+        'pkg_a/package.xml': _pkg_xml('pkg_a'),
+        'pkg_a/msg/Alpha.msg': 'int32 a\n',
+        'pkg_a/srv/Query.srv': '---\nbool ok\n',
+        'pkg_a/action/Go.action': '---\n---\n',
+    })
+    fetch_source_cache(
+        no_def_provider,
+        _src_repo(),
+        filepaths=('msg_files', 'srv_files', 'action_files'),
+        metadata=(),
+    )
+    read_paths = [e[2] for e in no_def_provider.events if e[0] == 'read_file']
+    assert read_paths == ['pkg_a/package.xml']
+
+    # 3. HostRateLimitError MUST propagate instead of being swallowed as None
+    rl_provider = DictProvider(
+        files={
+            'pkg_a/package.xml': _pkg_xml('pkg_a'),
+            'pkg_a/msg/Alpha.msg': 'int32 a\n',
+        },
+        file_errors={'pkg_a/msg/Alpha.msg': HostRateLimitError('example.com', 5.0, reason='429')},
+    )
+    with pytest.raises(HostRateLimitError):
+        fetch_source_cache(rl_provider, _src_repo(), filepaths=('msg_definitions',), metadata=())
+
+    # 4. ManifestQuery.needs_tree recognizes *_definitions even on direct queries
+    q_direct = ManifestQuery.for_release(_rel_repo(), 'pkg_a', ('msg_definitions',))
+    assert q_direct.needs_tree is True
+
