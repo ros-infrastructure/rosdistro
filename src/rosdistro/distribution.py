@@ -439,3 +439,44 @@ class Distribution(object):
         with self._lock:
             self._source_repo_resources[repo_name] = None
         return None
+
+    def _rosdep_entry(self, key, require_crawled=False):
+        res = getattr(self._cache, 'rosdep_resources', None) if self._cache is not None else None
+        keys = res.get('keys') if isinstance(res, dict) else None
+        if not res or not isinstance(keys, dict):
+            if require_crawled:
+                raise ResourceNotCrawledError("rosdep_resources was not crawled for '%s'" % self._distribution_file.name)
+            return None
+        return keys.get(key)
+
+    def get_rosdep_raw(self, key, require_crawled=False):
+        entry = self._rosdep_entry(key, require_crawled=require_crawled)
+        return entry.get('raw') if isinstance(entry, dict) else None
+
+    def get_rosdep_resolved(self, key, os_name=None, os_version=None, require_crawled=False):
+        entry = self._rosdep_entry(key, require_crawled=require_crawled)
+        resolved = entry.get('resolved') if isinstance(entry, dict) else None
+        if not isinstance(resolved, dict) or os_name is None:
+            return resolved
+        os_entry = resolved[os_name] if os_name in resolved else resolved.get('*')
+        if not isinstance(os_entry, dict) or os_version is None:
+            return os_entry
+        if os_version in os_entry or '*' in os_entry:
+            return os_entry[os_version] if os_version in os_entry else os_entry['*']
+        wild = resolved.get('*') if os_name != '*' else None
+        return (wild[os_version] if os_version in wild else wild.get('*')) if isinstance(wild, dict) else None
+
+    def get_rosdep_description(self, key, preferred_platforms=('debian', 'ubuntu'), require_crawled=False):
+        resolved = self.get_rosdep_resolved(key, require_crawled=require_crawled)
+        if not isinstance(resolved, dict):
+            return None
+        for os_name in list(preferred_platforms) + [p for p in resolved if p not in preferred_platforms]:
+            vers = resolved.get(os_name)
+            for insts in (vers.values() if isinstance(vers, dict) else ()):
+                for inst in (insts.values() if isinstance(insts, dict) else ()):
+                    pkgs = inst.get('packages') if isinstance(inst, dict) else None
+                    for meta in (pkgs.values() if isinstance(pkgs, dict) else ()):
+                        desc = meta.get('description') if isinstance(meta, dict) else None
+                        if isinstance(desc, str) and desc.strip():
+                            return desc
+        return None

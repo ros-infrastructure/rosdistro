@@ -48,6 +48,17 @@
     "name": {
       "type": "string",
       "description": "The name of the distribution being cached"
+    },
+    "rosdep_resources": {
+      "type": "object",
+      "properties": {
+        "_last_update_time": {"type": "string"},
+        "sources": {"type": "array", "items": {"type": "string"}},
+        "provider_state": {"type": "object", "properties": {"pip": {"type": "object", "additionalProperties": {"$ref": "#/$defs/rosdep_state"}}}, "additionalProperties": {"$ref": "#/$defs/rosdep_state"}},
+        "keys": {"type": "object", "additionalProperties": {"type": "object", "properties": {"raw": {"type": ["object", "null"]}, "resolved": {"type": "object"}}, "required": ["raw", "resolved"], "additionalProperties": false}}
+      },
+      "required": ["_last_update_time", "sources", "keys"],
+      "additionalProperties": false
     }
   },
   "additionalProperties": false,
@@ -138,8 +149,25 @@
             "integer",
             "null"
           ]
+        },
+        "rosdep": {
+          "type": ["boolean", "object"],
+          "properties": {
+            "enabled": {"type": "boolean"}, "sources": {"type": "array", "items": {"type": "string"}},
+            "platforms": {"type": ["string", "object"]}, "limit": {"type": ["integer", "null"]},
+            "min_update_delta": {"type": "integer"}, "yaml_alias_min_length": {"type": "integer"},
+            "debian_base_url": {"type": "string"}, "ubuntu_base_url": {"type": "string"},
+            "pypi_base_url": {"type": "string"}, "debian_fallback_release": {"type": ["string", "null"]}
+          },
+          "additionalProperties": true
         }
       },
+      "additionalProperties": true
+    },
+    "rosdep_state": {
+      "type": "object",
+      "properties": {"last_update_time": {"type": "string"}, "status": {"type": "string"}},
+      "required": ["last_update_time", "status"],
       "additionalProperties": true
     },
     "repository_resources": {

@@ -69,6 +69,8 @@ class Index(object):
             from . import FormatVersionError
             raise FormatVersionError(Index._type, data['version'], [2, 3, 4])
         self.version = int(data['version'])
+        self.base_url = base_url
+        self.url_query = url_query
 
         self.distributions = {}
         if 'distributions' in data and data['distributions']:

@@ -1,0 +1,235 @@
+import copy
+import datetime
+import gzip
+import io
+import json
+import logging
+import os
+from urllib.error import HTTPError, URLError
+from unittest.mock import patch
+
+from jsonschema import validate
+import pytest
+import yaml
+
+from rosdistro import CacheConfig, DistributionCache, Index, ResourceNotCrawledError, get_cached_distribution
+from rosdistro.distribution_cache_generator import CacheYamlDumper, generate_distribution_caches, write_distribution_cache
+from rosdistro.distribution_file import DistributionFile
+from rosdistro.rosdep_cache import (
+    build_rosdep_cache, deep_merge_rosdep, intern_rosdep_data,
+    parse_apt_allpackages, parse_pypi_metadata, resolve_rosdep_rule, resolve_source_url,
+)
+
+SCHEMA_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'src', 'rosdistro', 'rosdistro_cache_3.schema.json'
+)
+_NOW = datetime.datetime(2026, 11, 24, 12, 0, tzinfo=datetime.timezone.utc)
+def _resp(d):
+    return io.BytesIO(d if isinstance(d, bytes) else d.encode('utf-8'))
+
+
+def _err(u, c):
+    return HTTPError(u, c, 'err', {}, io.BytesIO(b''))
+
+
+def _idx(base='https://example.org/rosdistro', q=''):
+    return Index({'type': 'index', 'version': 4, 'distributions': {}}, base, url_query=q)
+
+
+def _dist(p=None):
+    return {'type': 'distribution', 'version': 2, 'repositories': {}, 'release_platforms': {'debian': ['bookworm'], 'ubuntu': ['noble']} if p is None else p}
+
+
+def test_source_url_and_deep_merge_precedence():
+    i = _idx('https://example.org/fork', 'raw&at=master')
+    assert (i.base_url, i.url_query) == ('https://example.org/fork', 'raw&at=master')
+    assert resolve_source_url('rosdep/base.yaml', i.base_url, i.url_query) == 'https://example.org/fork/rosdep/base.yaml?raw&at=master'
+    assert resolve_source_url('https://other.org/r.yaml', i.base_url, i.url_query) == 'https://other.org/r.yaml'
+    osx_hb = {'libdc1394-dev': {'osx': {'homebrew': {'packages': ['libdc1394']}}}, 'mercurial': {'ubuntu': ['hg-override'], 'debian': None}}
+    base = {'libdc1394-dev': {'debian': ['libdc1394-dev'], 'osx': {'homebrew': {'packages': ['old']}, 'macports': {'packages': ['libdc1394']}}}, 'mercurial': {'debian': ['mercurial'], 'ubuntu': ['mercurial']}}
+    merged = deep_merge_rosdep(deep_merge_rosdep(osx_hb, base), {'mercurial': {'ubuntu': ['py']}, 'numpy': {'*': {'pip': ['numpy']}}})
+    assert merged['libdc1394-dev']['osx']['homebrew']['packages'] == ['libdc1394']
+    assert merged['libdc1394-dev']['osx']['macports']['packages'] == ['libdc1394']
+    assert merged['libdc1394-dev']['debian'] == ['libdc1394-dev']
+    assert merged['mercurial'] == {'ubuntu': ['hg-override'], 'debian': None}
+    assert merged['numpy'] == {'*': {'pip': ['numpy']}}
+
+
+def test_resolve_rosdep_rule_rep111():
+    assert resolve_rosdep_rule({'debian': ['a'], 'fedora': ['b'], 'arch': ['c'], 'gentoo': ['d'], 'osx': ['e'], 'alpine': ['f']}) == {
+        'debian': {'*': {'apt': {'packages': {'a': {}}}}}, 'fedora': {'*': {'dnf': {'packages': {'b': {}}}}},
+        'arch': {'*': {'pacman': {'packages': {'c': {}}}}}, 'gentoo': {'*': {'portage': {'packages': {'d': {}}}}},
+        'osx': {'*': {'homebrew': {'packages': {'e': {}}}}}, 'alpine': {'*': {'alpine': {'packages': {'f': {}}}}},
+    }
+    rule = {'*': {'pip': {'packages': ['a', 'b'], 'depends': ['python3-pip']}}, 'ubuntu': {'*': ['foo'], 'jammy': ['bar'], 'focal': None, 'ok': []}}
+    res = resolve_rosdep_rule(rule, platforms={'ubuntu': ['focal', 'jammy', 'noble', 'ok'], 'debian': []})
+    assert res['ubuntu']['focal'] is None  # null overrides '*'
+    assert res['ubuntu']['jammy'] == {'apt': {'packages': {'bar': {}}}}  # version override
+    assert res['ubuntu']['noble'] == {'apt': {'packages': {'foo': {}}}}  # '*' fallback
+    assert res['ubuntu']['ok'] == {'apt': {'packages': {}}}  # [] != null
+    assert res['debian']['*'] == {'pip': {'packages': {'a': {}, 'b': {}}, 'depends': ['python3-pip']}}
+    ruby = {'osx': {'homebrew': {'packages': ['x']}, 'macports': ['y']}, 'ubuntu': {'gem': ['bundler'], 'noble': {'source': {'uri': 'https://example.org/p.tgz', 'md5sum': 'abc'}}}}
+    rr = resolve_rosdep_rule(ruby)
+    assert rr['osx']['*'] == {'homebrew': {'packages': {'x': {}}}, 'macports': {'packages': {'y': {}}}}
+    assert rr['ubuntu']['*'] == {'gem': {'packages': {'bundler': {}}}}
+    assert rr['ubuntu']['noble']['source'] == {'uri': 'https://example.org/p.tgz', 'md5sum': 'abc'}
+
+
+def test_apt_and_pypi_parsers():
+    raw = (
+        'All Debian Packages\nlibace-dev (7.0.8-2) [universe] C++ network framework\n'
+        'ignored-pkg (1.0-1) Skip me\nmulti (2.0-1 [amd64], 1.9-1 [arm64]) Desc \xff end\n'
+    ).encode('latin-1')
+    p_txt = parse_apt_allpackages(raw, 'https://packages.debian.org', 'bookworm', {'libace-dev', 'multi'})
+    assert set(p_txt) == {'libace-dev', 'multi'}
+    assert p_txt['libace-dev'] == {'description': 'C++ network framework', 'version': '7.0.8-2', 'url': 'https://packages.debian.org/bookworm/libace-dev'}
+    assert p_txt['multi']['version'] == '2.0-1' and '\ufffd' in p_txt['multi']['description']
+    assert parse_apt_allpackages(gzip.compress(raw), 'https://packages.debian.org', 'bookworm', {'libace-dev'}) == {'libace-dev': p_txt['libace-dev']}
+
+    ok = json.dumps({'info': {'summary': 'DM env', 'version': '1.6', 'package_url': 'https://pypi.org/project/dm-env/', 'project_urls': {'Homepage': 'https://github.com/dm/env'}, 'license_expression': 'Apache-2.0', 'license': 'Full\nmultiline'}}).encode()
+    assert parse_pypi_metadata(ok, 'dm-env') == {'description': 'DM env', 'version': '1.6', 'url': 'https://pypi.org/project/dm-env/', 'homepage': 'https://github.com/dm/env', 'license': 'Apache-2.0'}
+    assert 'license' not in parse_pypi_metadata(json.dumps({'info': {'summary': 'S', 'version': '1', 'license': 'a\nb'}}).encode(), 'p')
+    assert 'license' not in parse_pypi_metadata(json.dumps({'info': {'summary': 'S', 'version': '1', 'license': 'X' * 121}}).encode(), 'p')
+
+
+def test_build_cache_fallback_ttl_and_transient_errors(caplog):
+    base_yaml = 'ace:\n  debian:\n    bullseye: [libace-dev]\n    "*": [libace-dev]\n  ubuntu:\n    trusty: [libace-dev]\nbase-pip:\n  debian:\n    pip: [pkg-from-base, missing-py]\npython3-apt-only:\n  debian: [python3-apt-only]\n'
+    deb_all = gzip.compress(b'libace-dev (7.0-1) ACE dev package description\npython3-apt-only (3.1-1) Apt python pkg\n')
+    pypi_hit = json.dumps({'info': {'summary': 'Base pip tool', 'version': '2.0', 'home_page': 'https://example.org'}}).encode()
+    calls, fail_mode = [], [None]
+
+    def fake_open(url, timeout=30):
+        calls.append(url)
+        if url.endswith('osx-homebrew.yaml'):
+            return _resp('')
+        if url.endswith('base.yaml'):
+            return _resp(base_yaml)
+        if 'bullseye/allpackages' in url or 'trusty/allpackages' in url or url.endswith('/missing-py/json'):
+            raise _err(url, 404)
+        if fail_mode[0] == '503' and 'allpackages' in url:
+            raise _err(url, 503)
+        if fail_mode[0] == '503' and 'pypi.org' in url:
+            raise URLError('timeout')
+        if 'bookworm/allpackages' in url or 'stable/allpackages' in url:
+            return _resp(deb_all)
+        if url.endswith('/pkg-from-base/json'):
+            return _resp(pypi_hit)
+        raise AssertionError('unexpected URL: %s' % url)
+
+    cfg = {'sources': ['rosdep/osx-homebrew.yaml', 'rosdep/base.yaml'], 'min_update_delta': 86400}
+    df = DistributionFile('rolling', _dist({'debian': ['bookworm']}))
+    with patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        r1 = build_rosdep_cache(_idx(), cfg, distribution_file=df, now=_NOW)
+        assert not any('apt-only' in u for u in calls)  # never hit PyPI for apt-only python3-*
+        ace_deb = r1['keys']['ace']['resolved']['debian']
+        assert ace_deb['bullseye']['apt']['packages']['libace-dev']['url'].endswith('/stable/libace-dev')
+        assert 'last_update_time' not in ace_deb['*']['apt']['packages']['libace-dev']
+        assert r1['provider_state']['apt:ubuntu:trusty']['status'] == 'not_found'
+        assert r1['provider_state']['pip']['missing-py']['status'] == 'not_found'
+
+        # Disabling debian_fallback_release records not_found without falling back to stable
+        r_nofb = build_rosdep_cache(_idx(), dict(cfg, debian_fallback_release=None), distribution_file=df, now=_NOW)
+        assert r_nofb['provider_state']['apt:debian:bullseye']['status'] == 'not_found'
+
+        # Warm rebuild within TTL skips all apt/PyPI fetches (including negative 404 entries)
+        calls.clear()
+        r2 = build_rosdep_cache(_idx(), cfg, distribution_file=df, previous_cache=r1, now=_NOW + datetime.timedelta(hours=1))
+        assert all(u.endswith('.yaml') for u in calls)
+        assert r2['keys']['ace']['resolved']['debian']['*']['apt']['packages']['libace-dev']['description'] == 'ACE dev package description'
+
+        # Expired TTL + transient 503/timeout keeps previous cached metadata and logs warnings
+        fail_mode[0], calls[:] = '503', []
+        with caplog.at_level(logging.WARNING, logger='rosdistro'):
+            r3 = build_rosdep_cache(_idx(), cfg, distribution_file=df, previous_cache=r1, now=_NOW + datetime.timedelta(days=2))
+        assert r3['keys']['ace']['resolved']['debian']['*']['apt']['packages']['libace-dev']['description'] == 'ACE dev package description'
+        assert r3['keys']['base-pip']['resolved']['debian']['*']['pip']['packages']['pkg-from-base']['description'] == 'Base pip tool'
+        assert any('HTTP 503' in rec.message for rec in caplog.records)
+
+
+def test_session_cache_deduplicates_across_distros(tmp_path):
+    (tmp_path / 'rosdep').mkdir()
+    (tmp_path / 'rosdep' / 'base.yaml').write_text('ace:\n  debian: [libace-dev]\n  ubuntu: [libace-dev]\nmytool:\n  "*":\n    pip: [dm-env]\n')
+    for d in ('a', 'b'):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / 'distribution.yaml').write_text(yaml.safe_dump(_dist()))
+    idx_path = tmp_path / 'index.yaml'
+    idx_path.write_text(yaml.safe_dump({'type': 'index', 'version': 4, 'distributions': {d: {'distribution': ['%s/distribution.yaml' % d]} for d in ('a', 'b')}}))
+    real_open, seen = __import__('urllib.request', fromlist=['urlopen']).urlopen, []
+
+    def mock_open(url, timeout=30):
+        seen.append(url)
+        if url.startswith('file://'):
+            return real_open(url, timeout=timeout)
+        if 'allpackages' in url:
+            return _resp(gzip.compress(b'libace-dev (7.0-1) Shared apt description text\n'))
+        if url.endswith('/dm-env/json'):
+            return _resp(json.dumps({'info': {'summary': 'Shared pip description text', 'version': '1.6'}}))
+        raise _err(url, 404)
+
+    with patch('rosdistro.rosdep_cache.urlopen', side_effect=mock_open):
+        caches = generate_distribution_caches(str(idx_path), ['a', 'b'], preclean=True, config={'rosdep': {'sources': ['rosdep/base.yaml'], 'platforms': 'release_platforms'}})
+    for pat in ('base.yaml', 'packages.debian.org', 'packages.ubuntu.com', 'pypi.org'):
+        assert len([u for u in seen if pat in u]) == 1
+    assert 'ace' in caches['a'].rosdep_resources['keys'] and 'ace' in caches['b'].rosdep_resources['keys']
+
+
+def test_aliases_schema_config_limit_and_distribution_helpers(tmp_path):
+    meta = {'description': 'Shared description longer than twenty', 'version': '1.0-1', 'url': 'https://packages.debian.org/bookworm/libfoo-dev'}
+    rosdep = {
+        '_last_update_time': '2026-11-24T12:00:00+00:00', 'sources': ['https://example.org/rosdep/base.yaml'],
+        'provider_state': {'apt:debian:bookworm': {'last_update_time': '2026-11-24T12:00:00+00:00', 'status': 'ok'}, 'pip': {'dm-env': {'last_update_time': '2026-11-24T12:00:00+00:00', 'status': 'ok'}}},
+        'keys': {
+            'foo': {'raw': {'debian': ['libfoo-dev'], 'ubuntu': ['libfoo-dev']}, 'resolved': {
+                'debian': {'*': {'apt': {'packages': {'libfoo-dev': copy.deepcopy(meta)}}}},
+                'ubuntu': {'*': {'apt': {'packages': {'libfoo-dev': dict(meta, description='Ubuntu specific long description')}}}, 'focal': None},
+            }},
+            'bar': {'raw': {'debian': ['libfoo-dev']}, 'resolved': {'debian': {'*': {'apt': {'packages': {'libfoo-dev': copy.deepcopy(meta)}}}}}},
+            'src': {'raw': {'ubuntu': {'source': {'uri': 'https://example.org/p.tgz', 'md5sum': 'abc'}}}, 'resolved': {'ubuntu': {'*': {'source': {'uri': 'https://example.org/p.tgz', 'md5sum': 'abc'}}}}},
+            'py': {'raw': {'*': {'pip': ['dm-env']}}, 'resolved': {'*': {'*': {'pip': {'packages': {'dm-env': {'description': 'PyPI env pkg', 'version': '1.6', 'url': 'https://pypi.org/project/dm-env/'}}}}}}},
+        },
+    }
+    snap = copy.deepcopy(rosdep)
+    interned, ids = intern_rosdep_data(rosdep['keys'], min_str_length=20)
+    assert ids and rosdep == snap and rosdep['keys']['foo']['resolved']['debian'] is not rosdep['keys']['bar']['resolved']['debian']
+    dumped = yaml.dump(interned, Dumper=CacheYamlDumper.with_min_length(300, ids))
+    assert '&' in dumped and '*' in dumped and yaml.safe_load(dumped) == snap['keys']
+
+    assert CacheConfig.minimal()['rosdep']['enabled'] is False and CacheConfig.extended()['rosdep']['enabled'] is True
+    cfg = CacheConfig.from_input({'limit': 2, 'rosdep': {'limit': 1}})
+    assert cfg.limit == 2 and cfg['rosdep']['limit'] == 1
+    assert CacheConfig.from_input('extended', limit=3)['rosdep']['limit'] is None
+
+    with open(SCHEMA_PATH, encoding='utf-8') as sf:
+        schema = json.load(sf)
+    cache = DistributionCache('rolling', distribution_file_data=_dist(), config=CacheConfig.extended())
+    short_readme = 'Short repeated release note 35 chars'
+    cache.release_resources = {'p1': {'README.md': short_readme}, 'p2': {'README.md': str(short_readme)}}
+    cache.rosdep_resources = copy.deepcopy(rosdep)
+    assert 'rosdep_resources' not in cache.get_legacy_data()
+    validate(cache.get_data(version=3), schema)
+    write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(tmp_path))
+    ext_txt = (tmp_path / 'rolling-extended-cache.yaml').read_text(encoding='utf-8')
+    assert '&' in ext_txt and '*' in ext_txt and yaml.safe_load(ext_txt)['rosdep_resources'] == snap
+    assert ext_txt.count(short_readme) == 2  # non-rosdep strings < 300 chars stay un-aliased
+    assert 'rosdep_resources' not in yaml.safe_load((tmp_path / 'rolling-cache.yaml').read_text(encoding='utf-8'))
+
+    dist = get_cached_distribution(_idx(), 'rolling', cache=cache)
+    assert dist.get_rosdep_raw('foo') == {'debian': ['libfoo-dev'], 'ubuntu': ['libfoo-dev']}
+    assert dist.get_rosdep_resolved('foo', 'ubuntu', 'focal') is None
+    assert 'libfoo-dev' in dist.get_rosdep_resolved('foo', 'ubuntu', 'noble')['apt']['packages']
+    assert dist.get_rosdep_description('foo') == 'Shared description longer than twenty'
+    assert dist.get_rosdep_description('foo', preferred_platforms=('ubuntu', 'debian')) == 'Ubuntu specific long description'
+    assert dist.get_rosdep_description('py') == 'PyPI env pkg'
+
+    cache.apply_config({'rosdep': False})
+    assert cache.rosdep_resources == {}
+    validate(cache.get_data(version=3), schema)  # pre-existing caches without rosdep_resources stay valid
+    for fn in (dist.get_rosdep_raw, dist.get_rosdep_resolved, dist.get_rosdep_description):
+        with pytest.raises(ResourceNotCrawledError):
+            fn('foo', require_crawled=True)
+    cache.rosdep_resources = copy.deepcopy(rosdep)
+    cache.apply_config({'rosdep': {'sources': ['other.yaml']}})
+    assert cache.rosdep_resources == {}
+
+    with patch('rosdistro.rosdep_cache.urlopen', return_value=_resp('b:\n  arch: [b]\na:\n  arch: [a]\nc:\n  arch: [c]\n')):
+        assert list(build_rosdep_cache(_idx(), {'sources': ['rosdep/base.yaml'], 'limit': 2})['keys']) == ['a', 'b']
