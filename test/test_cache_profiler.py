@@ -262,7 +262,10 @@ def test_missing_opentelemetry_graceful_fallback_and_clear_error(tmp_path, monke
     with use_profiler(reporter_only):
         with reporter_only.span('build_cache', kind='root') as sp:
             with trace_operation('http:get', fetch_type='github', target='https://example.com'):
-                time.sleep(0.002)
+                # On Windows with Python < 3.11, time.sleep() can wake early on a timer tick.
+                deadline = time.perf_counter() + 0.002
+                while time.perf_counter() < deadline:
+                    time.sleep(0.001)
             assert sp.duration_s == 0.0
         assert sp.duration_s >= 0.001
 
