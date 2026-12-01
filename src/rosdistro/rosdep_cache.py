@@ -44,22 +44,58 @@ def resolve_source_url(source, base_url=None, url_query=''):
     return url + (('&' if '?' in url else '?') + url_query if url_query else '')
 
 
+def _stringify_key(key):
+    if type(key) is str:
+        return key
+    if isinstance(key, bool):
+        return 'true' if key else 'false'
+    return str(key)
+
+
+def _merge_normalized(base, overlay):
+    """Merge already-normalized *overlay* into *base* in place; *base* wins on leaf collision."""
+    for k, v in overlay.items():
+        if k not in base:
+            base[k] = v
+        elif isinstance(base[k], dict) and isinstance(v, dict):
+            _merge_normalized(base[k], v)
+    return base
+
+
+def _stringify_dict_keys(obj):
+    """Recursively convert all dictionary keys to JSON-compatible strings.
+
+    Boolean keys become ``'true'`` / ``'false'``; existing ``str`` keys are
+    preserved unchanged. On key collision within the same dict, the first-seen
+    entry wins (deep-merging when both values are dicts).
+    """
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            sk = _stringify_key(k)
+            nv = _stringify_dict_keys(v)
+            if sk not in out:
+                out[sk] = nv
+            elif isinstance(out[sk], dict) and isinstance(nv, dict):
+                _merge_normalized(out[sk], nv)
+        return out
+    if isinstance(obj, list):
+        return [_stringify_dict_keys(item) for item in obj]
+    if obj is None or type(obj) in (str, int, float, bool):
+        return obj
+    return copy.deepcopy(obj)
+
+
 def deep_merge_rosdep(base, overlay):
     """Deep-merge *overlay* into *base*; earlier source (*base*) wins on leaf collision."""
-    merged = copy.deepcopy(base)
-    for k, v in overlay.items():
-        if k not in merged:
-            merged[k] = copy.deepcopy(v)
-        elif isinstance(merged[k], dict) and isinstance(v, dict):
-            merged[k] = deep_merge_rosdep(merged[k], v)
-    return merged
+    return _merge_normalized(_stringify_dict_keys(base), _stringify_dict_keys(overlay))
 
 
 def _norm_inst(installer, spec):
     if spec is None:
         return None
     if installer == 'source':
-        return copy.deepcopy(spec) if isinstance(spec, dict) else {'uri': str(spec)}
+        return _stringify_dict_keys(spec) if isinstance(spec, dict) else {'uri': str(spec)}
     raw_pkgs = spec.get('packages') if isinstance(spec, dict) else spec
     pkgs = raw_pkgs if isinstance(raw_pkgs, list) else ([raw_pkgs] if isinstance(raw_pkgs, str) else [])
     entry = {'packages': {str(p): {} for p in pkgs}}
@@ -79,7 +115,7 @@ def _norm_os_rule(os_name, os_spec):
         return {}
     versions, inst_block = {}, {}
     for k, v in os_spec.items():
-        ks = str(k)
+        ks = _stringify_key(k)
         if ks in KNOWN_INSTALLERS:
             inst_block[ks] = _norm_inst(ks, v)
         elif v is None:
@@ -87,7 +123,7 @@ def _norm_os_rule(os_name, os_spec):
         elif isinstance(v, (list, str)) or (isinstance(v, dict) and 'packages' in v):
             versions[ks] = {default_inst: _norm_inst(default_inst, v)}
         elif isinstance(v, dict):
-            versions[ks] = {str(ik): _norm_inst(str(ik), iv) for ik, iv in v.items()}
+            versions[ks] = {_stringify_key(ik): _norm_inst(_stringify_key(ik), iv) for ik, iv in v.items()}
     if inst_block:
         versions['*'] = dict(versions['*'], **inst_block) if isinstance(versions.get('*'), dict) else inst_block
     return versions
@@ -97,18 +133,19 @@ def resolve_rosdep_rule(rule, platforms='all'):
     """Resolve a REP-111 rosdep rule into ``{os: {ver: {installer: ...} | None}}``."""
     if not isinstance(rule, dict):
         return {}
-    norm = {str(k): _norm_os_rule(str(k), v) for k, v in rule.items()}
+    rule = _stringify_dict_keys(rule)
+    norm = {k: _norm_os_rule(k, v) for k, v in rule.items()}
     if platforms == 'all':
         return {k: v for k, v in norm.items() if v}
     if not isinstance(platforms, dict):
         return {}
     resolved = {}
     for os_name, req_vers in platforms.items():
-        os_key = str(os_name)
+        os_key = _stringify_key(os_name)
         os_rules = norm.get(os_key)
         wild = _norm_os_rule(os_key, rule['*']) if '*' in rule else None
         out = {}
-        for ver in (['*'] if not req_vers else [str(v) for v in req_vers]):
+        for ver in (['*'] if not req_vers else [_stringify_key(v) for v in req_vers]):
             src = os_rules if (os_rules is not None and (ver in os_rules or '*' in os_rules)) else wild
             if src is not None and (ver in src or '*' in src):
                 out[ver] = copy.deepcopy(src[ver] if ver in src else src['*'])
@@ -253,15 +290,15 @@ def build_rosdep_cache(index, rosdep_config, distribution_file=None, previous_ca
             if st == 'ok':
                 try:
                     parsed = yaml.safe_load(raw.decode('utf-8', errors='replace'))
-                    src_cache[url] = parsed if isinstance(parsed, dict) else {}
+                    src_cache[url] = _stringify_dict_keys(parsed) if isinstance(parsed, dict) else {}
                 except yaml.YAMLError as e:
                     logger.warning('Invalid YAML in rosdep source %s: %s', url, e)
         if src_cache[url] is not None:
             merged, loaded_any = deep_merge_rosdep(merged, src_cache[url]), True
 
-    prev = previous_cache if isinstance(previous_cache, dict) else {}
+    prev = _stringify_dict_keys(previous_cache) if isinstance(previous_cache, dict) else {}
     if not loaded_any:
-        return copy.deepcopy(prev) if prev else {}
+        return prev if prev else {}
 
     rp = getattr(distribution_file, 'release_platforms', None)
     rel_plats = rp if isinstance(rp, dict) else {}
@@ -277,7 +314,13 @@ def build_rosdep_cache(index, rosdep_config, distribution_file=None, previous_ca
                 bucket[p] = copy.deepcopy(m)
 
     names = sorted(merged)[:int(cfg['limit'])] if cfg['limit'] is not None else sorted(merged)
-    keys_out = {str(k): {'raw': merged[k], 'resolved': resolve_rosdep_rule(merged[k], target_plats)} for k in names}
+    keys_out = {
+        _stringify_key(k): {
+            'raw': _stringify_dict_keys(merged[k]),
+            'resolved': resolve_rosdep_rule(merged[k], target_plats),
+        }
+        for k in names
+    }
     needed_apt, needed_pip = {}, set()
     for kind, os_n, code, pkgs in _iter_pkgs(keys_out, rel_plats, deb_fb):
         (needed_apt.setdefault((os_n, code), set()) if kind == 'apt' else needed_pip).update(pkgs)

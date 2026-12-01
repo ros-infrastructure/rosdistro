@@ -233,3 +233,149 @@ def test_aliases_schema_config_limit_and_distribution_helpers(tmp_path):
 
     with patch('rosdistro.rosdep_cache.urlopen', return_value=_resp('b:\n  arch: [b]\na:\n  arch: [a]\nc:\n  arch: [c]\n')):
         assert list(build_rosdep_cache(_idx(), {'sources': ['rosdep/base.yaml'], 'limit': 2})['keys']) == ['a', 'b']
+
+
+def _assert_all_dict_keys_are_str(obj, path='$'):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            assert isinstance(k, str), 'non-str dict key %r (%s) at %s' % (k, type(k).__name__, path)
+            _assert_all_dict_keys_are_str(v, '%s.%s' % (path, k))
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            _assert_all_dict_keys_are_str(item, '%s[%d]' % (path, i))
+
+
+def test_rosdep_numeric_and_bool_keys_stringified_and_yaml_quoted(tmp_path):
+    from jsonschema import Draft202012Validator
+    from rosdistro import load_cache_yaml
+    from rosdistro.rosdep_cache import _stringify_dict_keys
+
+    # Direct helper checks: bools -> 'true'/'false', nested lists/dicts, same-dict collisions
+    assert _stringify_dict_keys({True: ['a'], False: ['b'], 'keep': [{15.5: 'v'}]}) == {
+        'true': ['a'],
+        'false': ['b'],
+        'keep': [{'15.5': 'v'}],
+    }
+    assert _stringify_dict_keys({8: ['winner'], '8': ['loser']}) == {'8': ['winner']}
+    assert _stringify_dict_keys({8: {'dnf': ['winner']}, '8': {'dnf': ['loser'], 'pip': ['extra']}}) == {
+        '8': {'dnf': ['winner'], 'pip': ['extra']},
+    }
+    # Direct resolve_rosdep_rule normalizes nested source installer dicts and bool keys
+    resolved_src = resolve_rosdep_rule({'ubuntu': {24.04: {'source': {'uri': 'https://example.org/p.tgz', 2: 'two', True: 'yes'}}}})
+    _assert_all_dict_keys_are_str(resolved_src)
+    assert resolved_src['ubuntu']['24.04']['source'] == {'uri': 'https://example.org/p.tgz', '2': 'two', 'true': 'yes'}
+
+    # End-to-end rosdep YAML with unquoted int/float OS version keys (like real rosdep/base.yaml)
+    rosdep_yaml = (
+        'my-dep:\n'
+        '  rhel:\n'
+        '    8: [pkg-a]\n'
+        '    9: [pkg-b]\n'
+        '  fedora:\n'
+        '    40: [pkg-c]\n'
+        '  opensuse:\n'
+        '    15.5: [pkg-d]\n'
+    )
+    with patch('rosdistro.rosdep_cache.urlopen', return_value=_resp(rosdep_yaml)):
+        rosdep_res = build_rosdep_cache(_idx(), {'sources': ['rosdep/base.yaml']}, now=_NOW)
+
+    dep_entry = rosdep_res['keys']['my-dep']
+    _assert_all_dict_keys_are_str(dep_entry['raw'])
+    _assert_all_dict_keys_are_str(dep_entry['resolved'])
+    assert dep_entry['raw'] == {
+        'rhel': {'8': ['pkg-a'], '9': ['pkg-b']},
+        'fedora': {'40': ['pkg-c']},
+        'opensuse': {'15.5': ['pkg-d']},
+    }
+    assert dep_entry['resolved']['rhel']['8'] == {'dnf': {'packages': {'pkg-a': {}}}}
+    assert dep_entry['resolved']['rhel']['9'] == {'dnf': {'packages': {'pkg-b': {}}}}
+    assert dep_entry['resolved']['fedora']['40'] == {'dnf': {'packages': {'pkg-c': {}}}}
+    assert dep_entry['resolved']['opensuse']['15.5'] == {'opensuse': {'packages': {'pkg-d': {}}}}
+
+    # Dump full Format 3 cache via CacheYamlDumper and reload via both loaders
+    cache = DistributionCache(
+        'rolling',
+        distribution_file_data=_dist(),
+        config=CacheConfig.extended(),
+        distribution_type='ros2',
+        distribution_status='rolling',
+        python_version=3,
+    )
+    cache.rosdep_resources = rosdep_res
+    dumped_yaml = yaml.dump(cache.get_data(version=3), Dumper=CacheYamlDumper)
+    for quoted_key in ("'8':", "'9':", "'15.5':", "'40':"):
+        assert quoted_key in dumped_yaml
+
+    write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(tmp_path))
+    disk_yaml = (tmp_path / 'rolling-extended-cache.yaml').read_text(encoding='utf-8')
+    for quoted_key in ("'8':", "'9':", "'15.5':", "'40':"):
+        assert quoted_key in disk_yaml
+
+    with open(SCHEMA_PATH, encoding='utf-8') as sf:
+        validator = Draft202012Validator(json.load(sf))
+
+    for reloaded in (
+        load_cache_yaml(dumped_yaml),
+        yaml.safe_load(dumped_yaml),
+        load_cache_yaml(disk_yaml),
+    ):
+        _assert_all_dict_keys_are_str(reloaded)
+        json_str = json.dumps(reloaded, allow_nan=False)
+        assert json.loads(json_str) == reloaded
+        validator.validate(reloaded)
+
+
+def test_rosdep_overlay_numeric_vs_quoted_key_collision_and_previous_cache_normalization():
+    # Direct deep_merge_rosdep: earlier unquoted int key wins over later quoted str key
+    base = {'my-dep': {'rhel': {8: ['winner'], 9: {'dnf': ['winner-9']}}}}
+    overlay = {'my-dep': {'rhel': {'8': ['loser'], '9': {'dnf': ['loser-9'], 'pip': ['extra-9']}}}}
+    base_snap, overlay_snap = copy.deepcopy(base), copy.deepcopy(overlay)
+    merged = deep_merge_rosdep(base, overlay)
+    assert base == base_snap and overlay == overlay_snap
+    _assert_all_dict_keys_are_str(merged)
+    assert merged == {
+        'my-dep': {
+            'rhel': {
+                '8': ['winner'],
+                '9': {'dnf': ['winner-9'], 'pip': ['extra-9']},
+            },
+        },
+    }
+    assert list(merged['my-dep']['rhel'].keys()) == ['8', '9']
+
+    # Across YAML overlay files in build_rosdep_cache
+    first_yaml = 'my-dep:\n  rhel:\n    8: [winner]\n'
+    second_yaml = 'my-dep:\n  rhel:\n    "8": [loser]\n'
+
+    def fake_open(url, timeout=30):
+        if url.endswith('first.yaml'):
+            return _resp(first_yaml)
+        if url.endswith('second.yaml'):
+            return _resp(second_yaml)
+        raise _err(url, 404)
+
+    with patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        built = build_rosdep_cache(_idx(), {'sources': ['rosdep/first.yaml', 'rosdep/second.yaml']}, now=_NOW)
+    _assert_all_dict_keys_are_str(built)
+    assert built['keys']['my-dep']['raw'] == {'rhel': {'8': ['winner']}}
+    assert list(built['keys']['my-dep']['raw']['rhel'].keys()) == ['8']
+    assert built['keys']['my-dep']['resolved']['rhel'] == {'8': {'dnf': {'packages': {'winner': {}}}}}
+
+    # Fallback to an older previous_cache with non-string keys also normalizes keys to str
+    legacy_prev = {
+        '_last_update_time': '2026-11-24T12:00:00+00:00',
+        'sources': ['https://example.org/rosdep/base.yaml'],
+        'provider_state': {},
+        'keys': {
+            'my-dep': {
+                'raw': {'rhel': {8: ['pkg-a']}, 'opensuse': {15.5: ['pkg-d']}},
+                'resolved': {'rhel': {8: {'dnf': {'packages': {'pkg-a': {}}}}}},
+            },
+        },
+    }
+    with patch('rosdistro.rosdep_cache.urlopen', side_effect=URLError('offline')):
+        fallback = build_rosdep_cache(_idx(), {'sources': ['rosdep/base.yaml']}, previous_cache=legacy_prev, now=_NOW)
+    _assert_all_dict_keys_are_str(fallback)
+    assert fallback['keys']['my-dep']['raw'] == {'rhel': {'8': ['pkg-a']}, 'opensuse': {'15.5': ['pkg-d']}}
+    assert fallback['keys']['my-dep']['resolved'] == {'rhel': {'8': {'dnf': {'packages': {'pkg-a': {}}}}}}
+
