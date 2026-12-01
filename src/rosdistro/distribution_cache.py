@@ -572,11 +572,39 @@ class _ReleasePackageXmlsView(dict):
 yaml.SafeDumper.add_representer(_ReleasePackageXmlsView, yaml.SafeDumper.represent_dict)
 
 
+_UNSET = object()
+
+
+def _build_package_condition_context(dist_name, distribution_type=None, python_version=None):
+    """Build a REP-149 ``package.xml`` condition context dict from distribution metadata."""
+    condition_context = {
+        'ROS_DISTRO': dist_name,
+    }
+    if python_version and not isinstance(python_version, bool):
+        condition_context['ROS_PYTHON_VERSION'] = str(python_version)
+    ros_version = {
+        'ros1': '1',
+        'ros2': '2',
+    }.get(distribution_type)
+    if ros_version:
+        condition_context['ROS_VERSION'] = ros_version
+    return condition_context
+
+
 class DistributionCache(object):
 
     _type = 'cache'
 
-    def __init__(self, name, data=None, distribution_file_data=None, config=None):
+    def __init__(
+        self,
+        name,
+        data=None,
+        distribution_file_data=None,
+        config=None,
+        distribution_type=None,
+        distribution_status=None,
+        python_version=None,
+    ):
         assert data or distribution_file_data
 
         inbound_version = 0
@@ -596,6 +624,19 @@ class DistributionCache(object):
 
         # All data will be migrated forward on import, any re-export defaults to version 3
         self.version = 3
+
+        raw_dist_type = data.get('distribution_type') if data and inbound_version >= 3 else None
+        raw_dist_status = data.get('distribution_status') if data and inbound_version >= 3 else None
+        raw_py_version = data.get('python_version') if data and inbound_version >= 3 else None
+        self.distribution_type = (
+            distribution_type if distribution_type is not None else raw_dist_type
+        )
+        self.distribution_status = (
+            distribution_status if distribution_status is not None else raw_dist_status
+        )
+        self.python_version = (
+            python_version if python_version is not None else raw_py_version
+        )
 
         self._distribution_file_data = data['distribution_file'] if data else distribution_file_data
         self.distribution_file = create_distribution_file(name, self._distribution_file_data)
@@ -656,7 +697,36 @@ class DistributionCache(object):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self.__dict__.setdefault('distribution_type', None)
+        self.__dict__.setdefault('distribution_status', None)
+        self.__dict__.setdefault('python_version', None)
         self._lock = threading.RLock()
+
+    def set_distribution_metadata(
+        self,
+        distribution_type=_UNSET,
+        distribution_status=_UNSET,
+        python_version=_UNSET,
+    ):
+        """Update REP-153 distribution metadata stored on this cache.
+
+        Only arguments that are explicitly passed (including ``None`` to clear a
+        field) are modified.
+        """
+        if distribution_type is not _UNSET:
+            self.distribution_type = distribution_type
+        if distribution_status is not _UNSET:
+            self.distribution_status = distribution_status
+        if python_version is not _UNSET:
+            self.python_version = python_version
+
+    def get_package_condition_context(self):
+        """Return REP-149 ``package.xml`` condition context derived from this cache's metadata."""
+        return _build_package_condition_context(
+            self.distribution_file.name,
+            distribution_type=self.distribution_type,
+            python_version=self.python_version,
+        )
 
     @staticmethod
     def _parse_timestamp(value):
@@ -945,6 +1015,12 @@ class DistributionCache(object):
         data['type'] = 'cache'
         data['version'] = 3
         data['name'] = self.distribution_file.name
+        if self.distribution_type is not None:
+            data['distribution_type'] = self.distribution_type
+        if self.distribution_status is not None:
+            data['distribution_status'] = self.distribution_status
+        if self.python_version is not None:
+            data['python_version'] = self.python_version
         data['config'] = self.config.to_dict()
         data['distribution_file'] = self._distribution_file_data
         data['release_resources'] = self.release_resources

@@ -79,6 +79,7 @@ from .distribution_cache import (  # noqa
     DistributionCache,
     MINIMAL_CACHE_CONFIG,
     ResourceNotCrawledError,
+    _build_package_condition_context,
     load_cache_yaml,
 )
 from .distribution_file import DistributionFile  # noqa
@@ -180,10 +181,17 @@ def get_cached_distribution(
                 raise
             # create empty cache instance
             dist_file_data = _get_dist_file_data(index, dist_name, 'distribution')
+            dist_info = (
+                index.distributions.get(dist_name, {})
+                if isinstance(getattr(index, 'distributions', None), dict) else {}
+            )
             cache = DistributionCache(
                 dist_name,
                 distribution_file_data=dist_file_data,
                 config=CacheConfig.extended() if extended else CacheConfig.minimal(),
+                distribution_type=dist_info.get('distribution_type'),
+                distribution_status=dist_info.get('distribution_status'),
+                python_version=dist_info.get('python_version'),
             )
     release_providers = providers if providers is not None else Distribution.default_manifest_providers
     source_providers = providers if providers is not None else Distribution.default_source_manifest_providers
@@ -252,23 +260,12 @@ def get_package_condition_context(index, dist_name):
     if dist_name not in index.distributions.keys():
         raise RuntimeError("Unknown distribution: '{0}'. Valid distribution names are: {1}".format(dist_name, ', '.join(sorted(index.distributions.keys()))))
 
-    condition_context = {
-        'ROS_DISTRO': dist_name,
-    }
-
     dist = index.distributions[dist_name]
-    python_version = dist.get('python_version')
-    if python_version:
-        condition_context['ROS_PYTHON_VERSION'] = str(python_version)
-
-    ros_version = {
-        'ros1': '1',
-        'ros2': '2',
-    }.get(dist.get('distribution_type'))
-    if ros_version:
-        condition_context['ROS_VERSION'] = ros_version
-
-    return condition_context
+    return _build_package_condition_context(
+        dist_name,
+        distribution_type=dist.get('distribution_type'),
+        python_version=dist.get('python_version'),
+    )
 
 
 # internal

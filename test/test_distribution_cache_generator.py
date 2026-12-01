@@ -1378,6 +1378,380 @@ def test_warm_cache_upgrade_and_yaml_aliasing_for_interface_definitions():
     assert cache.source_repo_resources['my_repo'].msg_files('pkg_one') == ['msg/Big.msg']
 
 
+def test_distribution_metadata_schema_draft202012_and_rejections():
+    import copy
+
+    from jsonschema import Draft202012Validator, ValidationError
+    from rosdistro.distribution_cache import CacheConfig
+
+    schema = _load_schema()
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+
+    base = DistributionCache(
+        'rolling', distribution_file_data=_sample_dist_file_data(), config=CacheConfig.extended()
+    ).get_data(version=3)
+
+    # 1. All three omitted (backward compatibility with older V3 caches)
+    for key in ('distribution_type', 'distribution_status', 'python_version'):
+        assert key not in base
+    validator.validate(base)
+
+    # 2. All valid combinations populated
+    for dist_type in ('ros1', 'ros2'):
+        for dist_status in ('active', 'end-of-life', 'prerelease', 'rolling'):
+            for py_ver in (2, 3):
+                populated = copy.deepcopy(base)
+                populated['distribution_type'] = dist_type
+                populated['distribution_status'] = dist_status
+                populated['python_version'] = py_ver
+                validator.validate(populated)
+
+    # 3. Partially populated
+    for partial_fields in (
+        {'distribution_type': 'ros2'},
+        {'distribution_status': 'active'},
+        {'python_version': 3},
+        {'distribution_type': 'ros2', 'python_version': 3},
+    ):
+        partial = copy.deepcopy(base)
+        partial.update(partial_fields)
+        validator.validate(partial)
+
+    # 4. Explicit null values
+    with_nulls = copy.deepcopy(base)
+    with_nulls['distribution_type'] = None
+    with_nulls['distribution_status'] = None
+    with_nulls['python_version'] = None
+    validator.validate(with_nulls)
+
+    # 5. Invalid values rejected
+    invalid_cases = [
+        ('distribution_type', 'ros3'),
+        ('distribution_type', ''),
+        ('distribution_type', 2),
+        ('distribution_type', True),
+        ('distribution_status', 'unknown'),
+        ('distribution_status', 'eol'),
+        ('distribution_status', 1),
+        ('python_version', '3'),
+        ('python_version', 3.5),
+        ('python_version', True),
+        ('python_version', [3]),
+        ('unexpected_top_level_key', 'nope'),
+    ]
+    for field, bad_value in invalid_cases:
+        broken = copy.deepcopy(base)
+        broken[field] = bad_value
+        with pytest.raises(ValidationError):
+            validator.validate(broken)
+
+
+def test_generate_distribution_cache_populates_and_refreshes_metadata(tmp_path):
+    from jsonschema import Draft202012Validator
+
+    schema = _load_schema()
+    validator = Draft202012Validator(schema)
+
+    dist_dir = tmp_path / 'jazzy'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'pkg_a_repo': {
+                'source': {
+                    'type': 'git',
+                    'url': 'https://github.com/org/pkg_a.git',
+                    'version': 'main',
+                },
+                'release': {
+                    'packages': ['pkg_a'],
+                    'tags': {'release': 'release/jazzy/{package}/{version}'},
+                    'url': 'https://github.com/org/pkg_a-release.git',
+                    'version': '1.0.0-1',
+                },
+            },
+        },
+    }))
+
+    def fake_rel(dist_name, repo, pkg_name, filepath='package.xml'):
+        if filepath == 'package.xml':
+            return _make_pkg_xml(pkg_name)
+        return f'# {pkg_name} {filepath}'
+
+    def fake_src(repo, filepaths=None, metadata=None):
+        return _make_source_cache_for_pkg('pkg_a', 'a' * 40)
+
+    index_path = tmp_path / 'index-v4.yaml'
+    out_dir = tmp_path / 'out'
+
+    def _write_v4_index(dist_entry):
+        index_path.write_text(yaml.safe_dump({
+            'type': 'index',
+            'version': 4,
+            'distributions': {'jazzy': dist_entry},
+        }))
+
+    # 1. Cold build from v4 index with prerelease status
+    _write_v4_index({
+        'distribution': ['jazzy/distribution.yaml'],
+        'distribution_type': 'ros2',
+        'distribution_status': 'prerelease',
+        'python_version': 3,
+    })
+    with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]), \
+         patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src]):
+        caches = generate_distribution_caches(
+            str(index_path), dist_names=['jazzy'], preclean=True,
+            config='extended', output_dir=str(out_dir),
+        )
+
+    assert caches['jazzy'].distribution_type == 'ros2'
+    assert caches['jazzy'].distribution_status == 'prerelease'
+    assert caches['jazzy'].python_version == 3
+
+    ext_data = yaml.safe_load((out_dir / 'jazzy-extended-cache.yaml').read_text())
+    with gzip.open(out_dir / 'jazzy-extended-cache.yaml.gz', 'rb') as f:
+        ext_gz_data = yaml.safe_load(f.read())
+    assert ext_data == ext_gz_data
+    validator.validate(ext_data)
+    assert ext_data['distribution_type'] == 'ros2'
+    assert ext_data['distribution_status'] == 'prerelease'
+    assert ext_data['python_version'] == 3
+
+    legacy_data = yaml.safe_load((out_dir / 'jazzy-cache.yaml').read_text())
+    with gzip.open(out_dir / 'jazzy-cache.yaml.gz', 'rb') as f:
+        legacy_gz_data = yaml.safe_load(f.read())
+    for v2 in (legacy_data, legacy_gz_data):
+        for key in ('distribution_type', 'distribution_status', 'python_version'):
+            assert key not in v2
+
+    # 2. Warm-cache transitions: prerelease -> active -> end-of-life (with zero remote fetches)
+    for next_status in ('active', 'end-of-life'):
+        _write_v4_index({
+            'distribution': ['jazzy/distribution.yaml'],
+            'distribution_type': 'ros2',
+            'distribution_status': next_status,
+            'python_version': 3,
+        })
+        rel_calls = []
+        src_calls = []
+        with patch('rosdistro.Distribution.default_manifest_providers', [lambda *a, **kw: rel_calls.append(a)]), \
+             patch('rosdistro.Distribution.default_source_manifest_providers', [lambda *a, **kw: src_calls.append(a)]), \
+             patch('rosdistro.distribution_cache.Git') as mock_git:
+            warm_caches = generate_distribution_caches(
+                str(index_path), dist_names=['jazzy'], preclean=False,
+                config='extended', output_dir=str(out_dir),
+            )
+        assert rel_calls == []
+        assert src_calls == []
+        mock_git.return_value.command.assert_not_called()
+        assert warm_caches['jazzy'].distribution_status == next_status
+        refreshed = yaml.safe_load((out_dir / 'jazzy-extended-cache.yaml').read_text())
+        with gzip.open(out_dir / 'jazzy-extended-cache.yaml.gz', 'rb') as f:
+            refreshed_gz = yaml.safe_load(f.read())
+        assert refreshed == refreshed_gz
+        validator.validate(refreshed)
+        assert refreshed['distribution_status'] == next_status
+
+    # 3. Older warm V3 cache lacking metadata gets populated from index-v4.yaml
+    stripped = yaml.safe_load((out_dir / 'jazzy-extended-cache.yaml').read_text())
+    for key in ('distribution_type', 'distribution_status', 'python_version'):
+        stripped.pop(key, None)
+    (out_dir / 'jazzy-extended-cache.yaml').write_text(yaml.safe_dump(stripped))
+    with gzip.open(out_dir / 'jazzy-extended-cache.yaml.gz', 'wb') as f:
+        f.write(yaml.safe_dump(stripped).encode('utf-8'))
+
+    with patch('rosdistro.distribution_cache.Git'):
+        repopulated = generate_distribution_caches(
+            str(index_path), dist_names=['jazzy'], preclean=False,
+            config='extended', output_dir=str(out_dir),
+        )
+    assert repopulated['jazzy'].distribution_type == 'ros2'
+    assert repopulated['jazzy'].distribution_status == 'end-of-life'
+    assert repopulated['jazzy'].python_version == 3
+
+    # 4. Removing a metadata key from index-v4.yaml clears the stale field from the warm cache
+    _write_v4_index({
+        'distribution': ['jazzy/distribution.yaml'],
+        'distribution_type': 'ros2',
+    })
+    with patch('rosdistro.distribution_cache.Git'):
+        cleared = generate_distribution_caches(
+            str(index_path), dist_names=['jazzy'], preclean=False,
+            config='extended', output_dir=str(out_dir),
+        )
+    assert cleared['jazzy'].distribution_type == 'ros2'
+    assert cleared['jazzy'].distribution_status is None
+    assert cleared['jazzy'].python_version is None
+    cleared_yaml = yaml.safe_load((out_dir / 'jazzy-extended-cache.yaml').read_text())
+    validator.validate(cleared_yaml)
+    assert cleared_yaml['distribution_type'] == 'ros2'
+    assert 'distribution_status' not in cleared_yaml
+    assert 'python_version' not in cleared_yaml
+
+
+@pytest.mark.parametrize('index_version', [2, 3])
+def test_generate_distribution_cache_from_legacy_index_versions(tmp_path, index_version):
+    from jsonschema import Draft202012Validator
+
+    schema = _load_schema()
+    validator = Draft202012Validator(schema)
+
+    dist_dir = tmp_path / 'indigo'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'pkg_a_repo': {
+                'release': {
+                    'packages': ['pkg_a'],
+                    'tags': {'release': 'release/indigo/{package}/{version}'},
+                    'url': 'https://github.com/org/pkg_a-release.git',
+                    'version': '1.0.0-1',
+                },
+            },
+        },
+    }))
+
+    dist_entry = (
+        'indigo/distribution.yaml' if index_version == 2 else ['indigo/distribution.yaml']
+    )
+    index_path = tmp_path / f'index-v{index_version}.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': index_version,
+        'distributions': {
+            'indigo': {'distribution': dist_entry},
+        },
+    }))
+
+    def fake_rel(dist_name, repo, pkg_name, filepath='package.xml'):
+        if filepath == 'package.xml':
+            return _make_pkg_xml(pkg_name)
+        return None
+
+    out_dir = tmp_path / f'out_v{index_version}'
+    with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]):
+        caches = generate_distribution_caches(
+            str(index_path), dist_names=['indigo'], preclean=True,
+            config='extended', output_dir=str(out_dir),
+        )
+
+    cache = caches['indigo']
+    assert cache.distribution_type is None
+    assert cache.distribution_status is None
+    assert cache.python_version is None
+    ext_data = yaml.safe_load((out_dir / 'indigo-extended-cache.yaml').read_text())
+    validator.validate(ext_data)
+    for key in ('distribution_type', 'distribution_status', 'python_version'):
+        assert key not in ext_data
+
+
+def test_neighbor_cache_pool_preserves_distinct_distribution_metadata(tmp_path):
+    from jsonschema import Draft202012Validator
+
+    schema = _load_schema()
+    validator = Draft202012Validator(schema)
+
+    distro_specs = {
+        'humble': {'distribution_type': 'ros2', 'distribution_status': 'active', 'python_version': 3},
+        'rolling': {'distribution_type': 'ros2', 'distribution_status': 'rolling', 'python_version': 3},
+        'noetic': {'distribution_type': 'ros1', 'distribution_status': 'end-of-life', 'python_version': 3},
+        'melodic': {'distribution_type': 'ros1', 'distribution_status': 'end-of-life', 'python_version': 2},
+    }
+    shared_repos = {
+        'shared_repo': {
+            'source': {
+                'type': 'git',
+                'url': 'https://github.com/org/shared_pkg.git',
+                'version': 'main',
+            },
+            'release': {
+                'packages': ['shared_pkg'],
+                'tags': {'release': 'release/shared/{package}/{version}'},
+                'url': 'https://github.com/org/shared_pkg-release.git',
+                'version': '1.0.0-1',
+            },
+        },
+    }
+
+    index_data = {'type': 'index', 'version': 4, 'distributions': {}}
+    for dist_name, meta in distro_specs.items():
+        dist_dir = tmp_path / dist_name
+        dist_dir.mkdir()
+        (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+            'type': 'distribution',
+            'version': 2,
+            'repositories': shared_repos,
+        }))
+        index_data['distributions'][dist_name] = {
+            'distribution': [f'{dist_name}/distribution.yaml'],
+            **meta,
+        }
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump(index_data))
+
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    # Seed a stale local cache for melodic so _NeighborCachePool lazily preloads and hands it over
+    stale_melodic = DistributionCache(
+        'melodic',
+        distribution_file_data={'type': 'distribution', 'version': 2, 'repositories': shared_repos},
+        config='extended',
+        distribution_type='ros1',
+        distribution_status='active',
+        python_version=2,
+    )
+    (out_dir / 'melodic-extended-cache.yaml').write_text(
+        yaml.safe_dump(stale_melodic.get_data(version=3))
+    )
+
+    rel_calls = []
+    src_calls = []
+
+    def fake_rel(dist_name, repo, pkg_name, filepath='package.xml'):
+        rel_calls.append((dist_name, pkg_name, filepath))
+        if filepath == 'package.xml':
+            return _make_pkg_xml(pkg_name)
+        return f'# {pkg_name} {filepath}'
+
+    def fake_src(repo, filepaths=None, metadata=None):
+        src_calls.append(repo.name)
+        return _make_source_cache_for_pkg('shared_pkg', 'c' * 40)
+
+    with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]), \
+         patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src]):
+        caches = generate_distribution_caches(
+            str(index_path),
+            dist_names=['humble', 'rolling', 'noetic', 'melodic'],
+            preclean=False,
+            config='extended',
+            output_dir=str(out_dir),
+        )
+
+    # Neighbor pool actually reused humble's release and source entries for the other distros
+    assert {c[0] for c in rel_calls} == {'humble'}
+    assert src_calls == ['shared_repo']
+
+    for dist_name, expected in distro_specs.items():
+        cache = caches[dist_name]
+        assert cache.distribution_type == expected['distribution_type']
+        assert cache.distribution_status == expected['distribution_status']
+        assert cache.python_version == expected['python_version']
+        written = yaml.safe_load((out_dir / f'{dist_name}-extended-cache.yaml').read_text())
+        validator.validate(written)
+        assert written['distribution_type'] == expected['distribution_type']
+        assert written['distribution_status'] == expected['distribution_status']
+        assert written['python_version'] == expected['python_version']
+        legacy = yaml.safe_load((out_dir / f'{dist_name}-cache.yaml').read_text())
+        for key in ('distribution_type', 'distribution_status', 'python_version'):
+            assert key not in legacy
+
+
+
 
 
 
