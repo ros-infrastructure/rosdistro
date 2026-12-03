@@ -1985,6 +1985,260 @@ def test_yaml_aliasing_identical_truncated_docs_with_different_total_lines():
     assert reloaded['source_repo_resources']['my_repo']['my_pkg']['_truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 200}
 
 
+def test_format3_schema_package_keys_package_path_and_distribution_file():
+    import copy
+    from jsonschema import Draft202012Validator, ValidationError
+
+    schema = _load_schema()
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+
+    def _base_doc():
+        return {
+            'type': 'cache',
+            'version': 3,
+            'name': 'rolling',
+            'config': {},
+            'distribution_file': {
+                'type': 'distribution',
+                'version': 2,
+                'repositories': {
+                    'my_repo': {
+                        'release': {'url': 'https://example.org/rel.git'},
+                    },
+                },
+            },
+            'release_resources': {},
+            'source_repo_resources': {},
+        }
+
+    # Item #4: canonical package keys & required package_path split between release & source
+    valid = _base_doc()
+    valid['release_resources'] = {
+        'depthai-ros': {'version': '1.0.0-1', 'package.xml': '<package/>'},
+        'pkg.v2': {'package.xml': '<package/>'},
+    }
+    valid['source_repo_resources'] = {
+        'my_repo': {
+            '_ref': 'deadbeef',
+            '_custom_meta': {'extra': 1},
+            'depthai-ros': {'package_path': '', 'package.xml': '<package/>'},
+            'pkg.v2': {'package_path': 'pkgs/pkg.v2', 'package.xml': '<package/>'},
+        },
+    }
+    validator.validate(valid)
+
+    for bad_src_pkg in (
+        {'package.xml': '<package/>'},
+        {'package_path': None, 'package.xml': '<package/>'},
+        {'package_path': 123, 'package.xml': '<package/>'},
+    ):
+        broken = copy.deepcopy(valid)
+        broken['source_repo_resources']['my_repo']['depthai-ros'] = bad_src_pkg
+        with pytest.raises(ValidationError):
+            validator.validate(broken)
+
+    for bad_key in ('', 'a/b', '-bad', '.bad'):
+        broken_rel = copy.deepcopy(valid)
+        broken_rel['release_resources'] = {bad_key: {'package.xml': '<package/>'}}
+        with pytest.raises(ValidationError):
+            validator.validate(broken_rel)
+
+        broken_src = copy.deepcopy(valid)
+        broken_src['source_repo_resources']['my_repo'] = {
+            '_ref': 'deadbeef',
+            bad_key: {'package_path': '', 'package.xml': '<package/>'},
+        }
+        with pytest.raises(ValidationError):
+            validator.validate(broken_src)
+
+    broken_rel_underscore = copy.deepcopy(valid)
+    broken_rel_underscore['release_resources'] = {'_bad': {'package.xml': '<package/>'}}
+    with pytest.raises(ValidationError):
+        validator.validate(broken_rel_underscore)
+
+    # Item #5: REP-141/143 distribution_file schema
+    for dist_version in (1, 2):
+        doc = _base_doc()
+        doc['distribution_file'] = {
+            'type': 'distribution',
+            'version': dist_version,
+            'release_platforms': {'ubuntu': ['noble']},
+            'tags': ['core'],
+            'x_dist_ext': 1,
+            'repositories': {
+                'full_repo': {
+                    'release': {
+                        'type': 'git',
+                        'url': 'https://example.org/rel.git',
+                        'version': '1.0.0-1',
+                        'tags': {'release': 'release/rolling/{package}/{version}'},
+                        'packages': ['a', 'b'],
+                        'x_spec_ext': True,
+                    },
+                    'source': {
+                        'type': 'git',
+                        'url': 'https://example.org/src.git',
+                        'version': 'main',
+                        'test_commits': True,
+                        'test_pull_requests': False,
+                        'test_abi': None,
+                        'x_spec_ext': True,
+                    },
+                    'doc': {
+                        'type': 'git',
+                        'url': 'https://example.org/doc.git',
+                        'version': None,
+                        'blacklist_packages': ['ignored'],
+                        'depends': ['other'],
+                        'x_spec_ext': True,
+                    },
+                    'status': 'maintained',
+                    'status_description': 'ok',
+                    'status_per_package': {
+                        'a': {'status': 'developed', 'status_description': None},
+                    },
+                    'x_repo_ext': 'yes',
+                },
+                'null_sections': {'doc': None, 'release': None, 'source': None},
+            },
+        }
+        validator.validate(doc)
+
+    null_repos = _base_doc()
+    null_repos['distribution_file'] = {'type': 'distribution', 'version': 1, 'repositories': None}
+    validator.validate(null_repos)
+
+    array_dist = _base_doc()
+    array_dist['distribution_file'] = [
+        {'type': 'distribution', 'version': 2, 'repositories': {}, 'x_extra': 'a'},
+        {'type': 'distribution', 'version': 2, 'repositories': None, 'x_extra': 'b'},
+    ]
+    validator.validate(array_dist)
+
+    invalid_dist_files = [
+        [],
+        {'type': 'index', 'version': 2, 'repositories': {}},
+        {'type': 'distribution', 'version': 3, 'repositories': {}},
+        {'type': 'distribution', 'version': 2},
+        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'release': {}}}},
+        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'release': {'url': ''}}}},
+        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'source': {'url': 'https://example.org/s.git'}}}},
+        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'doc': {'url': 'https://example.org/d.git'}}}},
+        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'release': {'type': 'hg', 'url': 'https://example.org/r.git'}}}},
+        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'status': 'unknown'}}},
+        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'status_per_package': {'p': {'status': 'bogus'}}}}},
+    ]
+    for bad_df in invalid_dist_files:
+        broken = _base_doc()
+        broken['distribution_file'] = bad_df
+        with pytest.raises(ValidationError):
+            validator.validate(broken)
+
+
+def test_format3_flat_json_and_zstd_roundtrip_and_local_discovery(tmp_path):
+    import shutil
+    import subprocess
+    from jsonschema import Draft202012Validator
+    from rosdistro import load_cache_yaml
+    from rosdistro.distribution_cache import ZSTD_WINDOW_LOG
+    from rosdistro.distribution_cache_generator import _find_local_cache_file, write_distribution_cache
+
+    dist_data = _sample_dist_file_data()
+    dist_data['repositories']['depthai_repo'] = {
+        'source': {'type': 'git', 'url': 'https://example.com/depthai.git', 'version': 'main'},
+    }
+    cache = DistributionCache('rolling', distribution_file_data=dist_data, config='extended')
+    unicode_note = 'Résumé — robotique 🤖 Café'
+    repeated_doc = 'Shared reference block ' + ('x' * 400) + '\n' + unicode_note
+    cache.release_resources['my_pkg'] = {
+        'version': '1.0.0-1',
+        'package.xml': '<package><name>my_pkg</name></package>',
+        'README.md': repeated_doc,
+    }
+    rc = SourceRepositoryCache.from_ref('deadbeef')
+    rc.add('depthai-ros', '', '<package><name>depthai-ros</name></package>', 'package.xml')
+    rc.add('depthai-ros', '', repeated_doc, 'README.md')
+    cache.source_repo_resources['depthai_repo'] = rc
+    cache.rosdep_resources = {
+        '_last_update_time': '2026-12-01T00:00:00+00:00',
+        'sources': ['https://example.org/rosdep/base.yaml'],
+        'keys': {
+            'my-dep': {
+                'raw': {8: ['pkg-a'], True: ['pkg-b']},
+                'resolved': {'rhel': {'8': {'dnf': {'packages': {'pkg-a': {}}}}}},
+            },
+        },
+    }
+
+    write_distribution_cache('rolling', cache, include_source=True, write_extended=True, output_dir=str(tmp_path))
+
+    json_path = tmp_path / 'rolling-extended-cache.json'
+    zst_path = tmp_path / 'rolling-extended-cache.json.zst'
+    assert json_path.exists()
+    assert zst_path.exists()
+    assert not (tmp_path / 'rolling-extended-cache.yaml').exists()
+    assert not (tmp_path / 'rolling-extended-cache.yaml.gz').exists()
+    assert (tmp_path / 'rolling-cache.yaml').exists()
+    assert (tmp_path / 'rolling-cache.yaml.gz').exists()
+
+    legacy = load_cache_yaml((tmp_path / 'rolling-cache.yaml').read_text(encoding='utf-8'))
+    assert legacy['version'] == 2
+    assert 'depthai_repo' in legacy['source_repo_package_xmls']
+
+    ext_json_bytes = json_path.read_bytes()
+    ext_text = ext_json_bytes.decode('utf-8')
+    parsed = json.loads(ext_text)
+    assert '\n' not in ext_text
+    assert ext_text == json.dumps(parsed, separators=(',', ':'), sort_keys=True, ensure_ascii=False, allow_nan=False)
+    assert unicode_note in ext_text
+    assert parsed['rosdep_resources']['keys']['my-dep']['raw'] == {'8': ['pkg-a'], 'true': ['pkg-b']}
+    assert 8 in cache.rosdep_resources['keys']['my-dep']['raw']
+
+    def _assert_str_keys(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                assert isinstance(k, str)
+                _assert_str_keys(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _assert_str_keys(item)
+
+    _assert_str_keys(parsed)
+
+    assert ZSTD_WINDOW_LOG == 27
+    zst_bytes = zst_path.read_bytes()
+    assert decompress_zstd(zst_bytes) == ext_json_bytes
+    try:
+        from compression import zstd as stdlib_zstd
+        assert stdlib_zstd.decompress(zst_bytes) == ext_json_bytes
+    except ImportError:
+        import zstandard
+        assert zstandard.get_frame_parameters(zst_bytes).window_size <= (1 << 27)
+        assert zstandard.ZstdDecompressor().decompress(zst_bytes) == ext_json_bytes
+    zstd_cli = shutil.which('zstd')
+    if zstd_cli:
+        cli_out = subprocess.run([zstd_cli, '-d', '-c'], input=zst_bytes, check=True, capture_output=True).stdout
+        assert cli_out == ext_json_bytes
+
+    Draft202012Validator(_load_schema()).validate(parsed)
+
+    disc_dir = tmp_path / 'discovery'
+    disc_dir.mkdir()
+    (disc_dir / 'demo-extended-cache.yaml').write_text('ignored', encoding='utf-8')
+    (disc_dir / 'demo-extended-cache.yaml.gz').write_bytes(b'ignored')
+    assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) is None
+
+    (disc_dir / 'demo-cache.yaml.gz').write_bytes(b'legacy_gz')
+    assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) == str(disc_dir / 'demo-cache.yaml.gz')
+    (disc_dir / 'demo-cache.yaml').write_text('legacy_yaml', encoding='utf-8')
+    assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) == str(disc_dir / 'demo-cache.yaml')
+    (disc_dir / 'demo-extended-cache.json.zst').write_bytes(b'ext_zst')
+    assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) == str(disc_dir / 'demo-extended-cache.json.zst')
+    (disc_dir / 'demo-extended-cache.json').write_text('{}', encoding='utf-8')
+    assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) == str(disc_dir / 'demo-extended-cache.json')
+
+
 
 
 
