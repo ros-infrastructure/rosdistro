@@ -589,6 +589,7 @@ def _make_source_cache_for_pkg(pkg_name, sha):
     rc.add(pkg_name, pkg_name, {}, 'srv_definitions')
     rc.add(pkg_name, pkg_name, {}, 'action_definitions')
     rc.add(pkg_name, pkg_name, {}, 'plugin_definitions')
+    rc.add(pkg_name, pkg_name, {}, 'launch_summaries')
     return rc
 
 

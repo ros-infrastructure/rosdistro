@@ -390,6 +390,9 @@ class Distribution(object):
     def get_source_plugin_definitions(self, pkg_name, require_crawled=False):
         return self.get_source_resource(pkg_name, 'plugin_definitions', require_crawled=require_crawled)
 
+    def get_source_launch_summaries(self, pkg_name, require_crawled=False):
+        return self.get_source_resource(pkg_name, 'launch_summaries', require_crawled=require_crawled)
+
     def get_source_repo_package_xmls(self, repo_name):
         return self.get_source_repo_resources(repo_name)
 

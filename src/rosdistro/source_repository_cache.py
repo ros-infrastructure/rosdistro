@@ -42,6 +42,7 @@ _PATH_MAP_KEYS = (
     'srv_definitions',
     'action_definitions',
     'plugin_definitions',
+    'launch_summaries',
 )
 _NORMALIZED_KEYS = ('package_path',) + _PATH_LIST_KEYS + _PATH_MAP_KEYS
 
@@ -323,6 +324,12 @@ class SourceRepositoryCache(object):
         Return the mapping of relative pluginlib XML file paths to sanitized XML strings for package_name, or None.
         """
         return self[package_name].get('plugin_definitions')
+
+    def launch_summaries(self, package_name):
+        """
+        Return the mapping of relative launch file paths to statically parsed summaries for package_name, or None.
+        """
+        return self[package_name].get('launch_summaries')
 
     def set_last_update_time(self, update_time):
         """
