@@ -42,12 +42,14 @@ from catkin_pkg.package import InvalidPackage, parse_package_string
 from rosdistro import logger
 from rosdistro.fetch_reporter import report_instant_sub_fetch, report_sub_fetch
 from rosdistro.manifest_provider import PermanentManifestError, SkipManifestProvider
+from rosdistro.manifest_provider.launch_parser import parse_launch_file
 from rosdistro.manifest_provider.sanitize import sanitize_xml
 from rosdistro.manifest_provider.tree import (
     DEFAULT_SOURCE_FILEPATHS,
     PACKAGE_ASSET_LIST_RESOURCES,
     PACKAGE_DICT_RESOURCES,
     PACKAGE_INTERFACE_DEFINITION_RESOURCES,
+    PACKAGE_LAUNCH_SUMMARIES_RESOURCE,
     PACKAGE_PLUGIN_DEFINITIONS_RESOURCE,
     ROOT_DOC_CANDIDATES,
     partition_repo_tree,
@@ -394,6 +396,7 @@ def _execute_tree_query(provider, session, query):
                     ctx.status = 'failed' if had_error else 'not_found'
 
     wants_plugin_defs = PACKAGE_PLUGIN_DEFINITIONS_RESOURCE in query.filepaths
+    wants_launch_summaries = PACKAGE_LAUNCH_SUMMARIES_RESOURCE in query.filepaths
 
     parsed_packages = []
     package_plugin_paths = {}
@@ -429,6 +432,8 @@ def _execute_tree_query(provider, session, query):
         for fp in query.filepaths
         if fp in PACKAGE_INTERFACE_DEFINITION_RESOURCES
     ]
+    if wants_launch_summaries:
+        requested_def_assets.append('launch_files')
     if (requested_def_assets or wants_plugin_defs) and parsed_packages:
         prefetch_targets = []
         seen_targets = set()
@@ -594,6 +599,71 @@ def _execute_tree_query(provider, session, query):
                     elif missing_count == len(plugin_paths):
                         ctx.status = 'not_found'
                 pkg_files[filepath] = plugin_defs
+                continue
+            if filepath == PACKAGE_LAUNCH_SUMMARIES_RESOURCE:
+                launch_assets = package_assets.get(package_path, {}).get('launch_files', [])
+                if not launch_assets:
+                    pkg_files[filepath] = {}
+                    report_instant_sub_fetch(
+                        '%s:%s' % (label, filepath),
+                        pkg_label,
+                        provider.name,
+                        status='ok',
+                        detail='count=0',
+                    )
+                    continue
+                summaries = {}
+                failed_count = 0
+                missing_count = 0
+                with report_sub_fetch('%s:%s' % (label, filepath), pkg_label, provider.name) as ctx:
+                    for rel_launch in launch_assets:
+                        rel_target = (
+                            posixpath.join(package_path, rel_launch) if package_path else rel_launch
+                        ).replace('\\', '/').strip('/')
+                        try:
+                            contents = session.read_file(rel_target)
+                        except (HostRateLimitError, PermanentManifestError, SkipManifestProvider):
+                            ctx.status = 'failed'
+                            raise
+                        except UnicodeDecodeError as e:
+                            logger.debug(
+                                'Skipping non-UTF-8 launch file "%s" in %s: %s'
+                                % (rel_target, repo.url, e)
+                            )
+                            failed_count += 1
+                            continue
+                        except Exception as e:
+                            logger.warning(
+                                'Unable to fetch launch file "%s" from %s: %s'
+                                % (rel_target, repo.url, e)
+                            )
+                            failed_count += 1
+                            continue
+                        if contents is None:
+                            missing_count += 1
+                            continue
+                        summary = parse_launch_file(rel_launch, contents)
+                        if summary is None:
+                            logger.debug(
+                                'Omitting unparseable launch file "%s" in %s'
+                                % (rel_target, repo.url)
+                            )
+                            failed_count += 1
+                            continue
+                        summaries[rel_launch] = summary
+                    detail_parts = ['count=%d' % len(launch_assets)]
+                    if len(summaries) != len(launch_assets):
+                        detail_parts.append('parsed=%d' % len(summaries))
+                    if missing_count:
+                        detail_parts.append('missing=%d' % missing_count)
+                    if failed_count:
+                        detail_parts.append('failed=%d' % failed_count)
+                    ctx.detail = ', '.join(detail_parts)
+                    if failed_count == len(launch_assets):
+                        ctx.status = 'failed'
+                    elif missing_count == len(launch_assets):
+                        ctx.status = 'not_found'
+                pkg_files[filepath] = summaries
                 continue
             rel_target = (
                 posixpath.join(package_path, filepath) if package_path else filepath

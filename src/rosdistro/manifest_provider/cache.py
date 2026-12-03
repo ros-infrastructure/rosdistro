@@ -65,6 +65,7 @@ from rosdistro.manifest_provider.tree import (  # noqa: F401
     PACKAGE_ASSET_LIST_RESOURCES,
     PACKAGE_DICT_RESOURCES,
     PACKAGE_INTERFACE_DEFINITION_RESOURCES,
+    PACKAGE_LAUNCH_SUMMARIES_RESOURCE,
     PACKAGE_PLUGIN_DEFINITIONS_RESOURCE,
     ROOT_DOC_CANDIDATES,
     is_launch_file,
@@ -125,6 +126,13 @@ class _CachedProviderBase(object):
                         normalized_items.append((norm_k, norm_v))
                     normalized_items.sort(key=lambda kv: kv[0])
                     return dict(normalized_items)
+            if filepath == PACKAGE_LAUNCH_SUMMARIES_RESOURCE:
+                normalized_items = [
+                    ((k if isinstance(k, str) else str(k)).replace('\\', '/'), v)
+                    for k, v in content.items()
+                ]
+                normalized_items.sort(key=lambda kv: kv[0])
+                return dict(normalized_items)
             with trace_operation('sanitize:interface', target=filepath):
                 normalized_items = [
                     (

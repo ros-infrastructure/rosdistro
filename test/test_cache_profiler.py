@@ -361,6 +361,7 @@ def test_homogenized_console_output_and_profiling_across_fetch_types(tmp_path, m
         rc.add('shared_pkg', 'shared_pkg', {}, 'srv_definitions')
         rc.add('shared_pkg', 'shared_pkg', {}, 'action_definitions')
         rc.add('shared_pkg', 'shared_pkg', {}, 'plugin_definitions')
+        rc.add('shared_pkg', 'shared_pkg', {}, 'launch_summaries')
         return rc
 
     github_source_manifest_provider_fake.__name__ = 'github_source_manifest_provider'
@@ -737,6 +738,7 @@ def test_on_disk_neighbor_load_and_ls_remote_validation_traced(tmp_path, monkeyp
     rc.add('shared_pkg', '', {}, 'srv_definitions')
     rc.add('shared_pkg', '', {}, 'action_definitions')
     rc.add('shared_pkg', '', {}, 'plugin_definitions')
+    rc.add('shared_pkg', '', {}, 'launch_summaries')
     rc.set_last_update_time(datetime.datetime.now() - datetime.timedelta(hours=3))
     neighbor.source_repo_resources['shared_repo'] = rc
     (tmp_path / 'distro_a-extended-cache.yaml').write_text(

@@ -71,7 +71,7 @@ def _make_source_cache(pkg_name, sha='a' * 40):
         rc.add(pkg_name, pkg_name, [], asset_key)
     for def_key in (
         'msg_definitions', 'srv_definitions', 'action_definitions',
-        'plugin_definitions',
+        'plugin_definitions', 'launch_summaries',
     ):
         rc.add(pkg_name, pkg_name, {}, def_key)
     return rc

@@ -77,7 +77,7 @@ def test_cache_config_normalization_and_presets():
     assert extended.get_source_resource_max_lines('action_definitions') is None
     for def_key in (
         'msg_definitions', 'srv_definitions', 'action_definitions',
-        'plugin_definitions',
+        'plugin_definitions', 'launch_summaries',
     ):
         assert minimal.is_source_resource_enabled(def_key) is False
         assert minimal.to_dict()['source_package_resources'][def_key] == {'enabled': False}
@@ -307,6 +307,8 @@ def test_not_crawled_vs_not_found():
         min_dist.get_source_action_definitions('bar_repo', require_crawled=True)
     with pytest.raises(ResourceNotCrawledError):
         min_dist.get_source_plugin_definitions('bar_repo', require_crawled=True)
+    with pytest.raises(ResourceNotCrawledError):
+        min_dist.get_source_launch_summaries('bar_repo', require_crawled=True)
 
     # 2. Extended cache: README.md and CHANGELOG.rst WERE crawled, but CHANGELOG.rst was not found (None)
     ext_cache = DistributionCache('foo', distribution_file_data=dist_data, config=CacheConfig.extended())

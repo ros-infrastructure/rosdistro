@@ -219,6 +219,15 @@ def test_get_cached_distribution_resources():
                     'srv_definitions': {'srv/GetBar.srv': '---\nint32 bar'},
                     'action_definitions': {'action/DoBar.action': '---\n---'},
                     'plugin_definitions': {'plugins.xml': '<?xml version="1.0" ?><library path="bar"/>'},
+                    'launch_summaries': {
+                        'launch/bar.launch.py': {
+                            'format': 'python',
+                            'description': None,
+                            'args': [],
+                            'nodes': [],
+                            'includes': [],
+                        },
+                    },
                 }
             }
         }
@@ -245,6 +254,15 @@ def test_get_cached_distribution_resources():
     assert dist.get_source_action_definitions('bar_repo', require_crawled=True) == {'action/DoBar.action': '---\n---'}
     assert dist.get_source_plugin_definitions('bar_repo', require_crawled=True) == {
         'plugins.xml': '<?xml version="1.0" ?><library path="bar"/>',
+    }
+    assert dist.get_source_launch_summaries('bar_repo', require_crawled=True) == {
+        'launch/bar.launch.py': {
+            'format': 'python',
+            'description': None,
+            'args': [],
+            'nodes': [],
+            'includes': [],
+        },
     }
     assert dist.get_source_repo_metadata('bar_repo', 'last_commit_time', require_crawled=True) == '2026-04-01T10:20:30Z'
     assert dist.get_source_repo_last_commit_time('bar_repo', require_crawled=True) == '2026-04-01T10:20:30Z'
