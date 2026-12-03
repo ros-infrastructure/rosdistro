@@ -10,7 +10,7 @@ kwargs = {
     # - src/rosdistro/__init__.py
     # - stdeb.cfg
     'version': '1.1.0',
-    'install_requires': ['packaging>=16.8.0', 'PyYAML', 'setuptools', 'jsonschema'],
+    'install_requires': ['packaging>=16.8.0', 'PyYAML', 'setuptools', 'jsonschema', 'zstandard; python_version < "3.14"'],
     'python_requires': '>=3.6',
     'packages': find_packages('src'),
     'package_dir': {'': 'src'},
