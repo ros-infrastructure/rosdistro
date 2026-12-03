@@ -514,7 +514,7 @@
         },
         "plugin_definitions": {
           "$ref": "#/$defs/file_content_map",
-          "description": "Mapping of relative pluginlib XML file paths referenced by package.xml <export>/*[@plugin] to their full sanitized XML contents"
+          "description": "Mapping of relative pluginlib XML file paths referenced by package.xml <export>/*[@plugin] or ament_cmake pluginlib_export_plugin_description_file() to their full sanitized XML contents"
         },
         "launch_summaries": {
           "$ref": "#/$defs/launch_summary_map",

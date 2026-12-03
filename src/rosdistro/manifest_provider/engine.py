@@ -42,6 +42,7 @@ from catkin_pkg.package import InvalidPackage, parse_package_string
 from rosdistro import logger
 from rosdistro.fetch_reporter import report_instant_sub_fetch, report_sub_fetch
 from rosdistro.manifest_provider import PermanentManifestError, SkipManifestProvider
+from rosdistro.manifest_provider.cmake_plugin_parser import discover_cmake_plugin_xml_paths
 from rosdistro.manifest_provider.launch_parser import parse_launch_file
 from rosdistro.manifest_provider.sanitize import sanitize_xml
 from rosdistro.manifest_provider.tree import (
@@ -52,6 +53,7 @@ from rosdistro.manifest_provider.tree import (
     PACKAGE_LAUNCH_SUMMARIES_RESOURCE,
     PACKAGE_PLUGIN_DEFINITIONS_RESOURCE,
     ROOT_DOC_CANDIDATES,
+    find_package_cmake_plugin_candidates,
     partition_repo_tree,
 )
 from rosdistro.rate_limiter import HostRateLimitError
@@ -397,6 +399,11 @@ def _execute_tree_query(provider, session, query):
 
     wants_plugin_defs = PACKAGE_PLUGIN_DEFINITIONS_RESOURCE in query.filepaths
     wants_launch_summaries = PACKAGE_LAUNCH_SUMMARIES_RESOURCE in query.filepaths
+    cmake_candidates_by_pkg = (
+        find_package_cmake_plugin_candidates(blob_paths)
+        if wants_plugin_defs and package_xml_paths
+        else {}
+    )
 
     parsed_packages = []
     package_plugin_paths = {}
@@ -454,8 +461,77 @@ def _execute_tree_query(provider, session, query):
             if wants_plugin_defs:
                 for rel_plugin in package_plugin_paths.get(package_path, ()):
                     _add_prefetch(package_path, rel_plugin)
+                for rel_cmake in cmake_candidates_by_pkg.get(package_path, ()):
+                    _add_prefetch(package_path, rel_cmake)
         if prefetch_targets:
             session.prefetch_files(prefetch_targets)
+
+    # Discover ROS 2 ament_cmake pluginlib_export_plugin_description_file() exports
+    if wants_plugin_defs and cmake_candidates_by_pkg and parsed_packages:
+        newly_discovered_targets = []
+        seen_new_targets = set()
+        for package_path, name, _ in parsed_packages:
+            cmake_rels = cmake_candidates_by_pkg.get(package_path)
+            if not cmake_rels:
+                continue
+            pkg_label = '%s/%s' % (repo.name, name)
+            existing_set = set(package_plugin_paths.get(package_path, ()))
+            cmake_discovered = set()
+            failed_cmake = 0
+            missing_cmake = 0
+            with report_sub_fetch('%s:plugin_cmake' % label, pkg_label, provider.name) as ctx:
+                for rel_cmake in cmake_rels:
+                    rel_target = (
+                        posixpath.join(package_path, rel_cmake) if package_path else rel_cmake
+                    ).replace('\\', '/').strip('/')
+                    try:
+                        cmake_text = session.read_file(rel_target)
+                    except (HostRateLimitError, PermanentManifestError, SkipManifestProvider):
+                        ctx.status = 'failed'
+                        raise
+                    except UnicodeDecodeError as e:
+                        logger.debug(
+                            'Skipping non-UTF-8 CMake file "%s" in %s: %s'
+                            % (rel_target, repo.url, e)
+                        )
+                        failed_cmake += 1
+                        continue
+                    except Exception as e:
+                        logger.warning(
+                            'Unable to fetch CMake file "%s" from %s: %s'
+                            % (rel_target, repo.url, e)
+                        )
+                        failed_cmake += 1
+                        continue
+                    if cmake_text is None:
+                        missing_cmake += 1
+                        continue
+                    for rel_plugin in discover_cmake_plugin_xml_paths(
+                        cmake_text, package_path, rel_cmake, name, blob_path_set
+                    ):
+                        cmake_discovered.add(rel_plugin)
+                detail_parts = ['cmake=%d' % len(cmake_rels), 'plugins=%d' % len(cmake_discovered)]
+                if missing_cmake:
+                    detail_parts.append('missing=%d' % missing_cmake)
+                if failed_cmake:
+                    detail_parts.append('failed=%d' % failed_cmake)
+                ctx.detail = ', '.join(detail_parts)
+                if failed_cmake == len(cmake_rels):
+                    ctx.status = 'failed'
+                elif missing_cmake == len(cmake_rels):
+                    ctx.status = 'not_found'
+            if cmake_discovered:
+                merged = sorted(existing_set | cmake_discovered)
+                package_plugin_paths[package_path] = merged
+                for rel_plugin in cmake_discovered - existing_set:
+                    rel_target = (
+                        posixpath.join(package_path, rel_plugin) if package_path else rel_plugin
+                    ).replace('\\', '/').strip('/')
+                    if rel_target not in seen_new_targets:
+                        seen_new_targets.add(rel_target)
+                        newly_discovered_targets.append(rel_target)
+        if newly_discovered_targets:
+            session.prefetch_files(newly_discovered_targets)
 
     packages = {}
     for package_path, name, package_xml in parsed_packages:
