@@ -65,7 +65,7 @@ from .distribution_cache import (
 from .fetch_reporter import format_phase_summary, report_fetch
 from .manifest_provider.cache import (
     PACKAGE_ASSET_LIST_RESOURCES,
-    PACKAGE_INTERFACE_DEFINITION_RESOURCES,
+    PACKAGE_DICT_RESOURCES,
     sanitize_and_truncate_docs,
 )
 from .rate_limiter import RateLimiter, get_active_rate_limiter, use_rate_limiter
@@ -189,7 +189,7 @@ def _is_source_config_compatible(source_config, target_config):
 def _is_source_entry_complete(repo_cache, target_config):
     enabled_resources = target_config.enabled_source_resources()
     required_assets = [r for r in enabled_resources if r in PACKAGE_ASSET_LIST_RESOURCES]
-    required_defs = [r for r in enabled_resources if r in PACKAGE_INTERFACE_DEFINITION_RESOURCES]
+    required_defs = [r for r in enabled_resources if r in PACKAGE_DICT_RESOURCES]
     require_pkg_xml = target_config.is_source_resource_enabled('package.xml')
     for pkg_name in repo_cache:
         pkg_data = repo_cache[pkg_name]

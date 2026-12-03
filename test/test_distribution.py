@@ -218,6 +218,7 @@ def test_get_cached_distribution_resources():
                     'msg_definitions': {'msg/Bar.msg': 'int32 bar'},
                     'srv_definitions': {'srv/GetBar.srv': '---\nint32 bar'},
                     'action_definitions': {'action/DoBar.action': '---\n---'},
+                    'plugin_definitions': {'plugins.xml': '<?xml version="1.0" ?><library path="bar"/>'},
                 }
             }
         }
@@ -242,6 +243,9 @@ def test_get_cached_distribution_resources():
     assert dist.get_source_msg_definitions('bar_repo', require_crawled=True) == {'msg/Bar.msg': 'int32 bar'}
     assert dist.get_source_srv_definitions('bar_repo', require_crawled=True) == {'srv/GetBar.srv': '---\nint32 bar'}
     assert dist.get_source_action_definitions('bar_repo', require_crawled=True) == {'action/DoBar.action': '---\n---'}
+    assert dist.get_source_plugin_definitions('bar_repo', require_crawled=True) == {
+        'plugins.xml': '<?xml version="1.0" ?><library path="bar"/>',
+    }
     assert dist.get_source_repo_metadata('bar_repo', 'last_commit_time', require_crawled=True) == '2026-04-01T10:20:30Z'
     assert dist.get_source_repo_last_commit_time('bar_repo', require_crawled=True) == '2026-04-01T10:20:30Z'
     assert dist.get_source_repo_metadata('bar_repo', 'contributing', require_crawled=True) == '# Contributing to bar_repo'

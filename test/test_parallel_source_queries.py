@@ -69,7 +69,10 @@ def _make_source_cache(pkg_name, sha='a' * 40):
     rc.add(pkg_name, pkg_name, '1.0.0', 'CHANGELOG.rst')
     for asset_key in ('launch_files', 'msg_files', 'srv_files', 'action_files'):
         rc.add(pkg_name, pkg_name, [], asset_key)
-    for def_key in ('msg_definitions', 'srv_definitions', 'action_definitions'):
+    for def_key in (
+        'msg_definitions', 'srv_definitions', 'action_definitions',
+        'plugin_definitions',
+    ):
         rc.add(pkg_name, pkg_name, {}, def_key)
     return rc
 

@@ -63,7 +63,9 @@ from rosdistro.manifest_provider.tree import (  # noqa: F401
     DEFAULT_SOURCE_FILEPATHS,
     IGNORE_MARKERS,
     PACKAGE_ASSET_LIST_RESOURCES,
+    PACKAGE_DICT_RESOURCES,
     PACKAGE_INTERFACE_DEFINITION_RESOURCES,
+    PACKAGE_PLUGIN_DEFINITIONS_RESOURCE,
     ROOT_DOC_CANDIDATES,
     is_launch_file,
     list_local_repo_files,
@@ -105,15 +107,33 @@ class _CachedProviderBase(object):
         if isinstance(content, list):
             return list(content)
         if isinstance(content, dict):
+            if filepath == PACKAGE_PLUGIN_DEFINITIONS_RESOURCE:
+                with trace_operation('sanitize:xml', target=filepath):
+                    normalized_items = []
+                    for k, v in content.items():
+                        norm_k = (k if isinstance(k, str) else str(k)).replace('\\', '/')
+                        if isinstance(v, str):
+                            try:
+                                norm_v = sanitize_xml(v)
+                            except Exception as e:
+                                logger.warning(
+                                    'Unable to sanitize malformed plugin XML "%s": %s' % (norm_k, e)
+                                )
+                                norm_v = None
+                        else:
+                            norm_v = v
+                        normalized_items.append((norm_k, norm_v))
+                    normalized_items.sort(key=lambda kv: kv[0])
+                    return dict(normalized_items)
             with trace_operation('sanitize:interface', target=filepath):
                 normalized_items = [
                     (
-                        k.replace('\\', '/') if isinstance(k, str) else k,
+                        (k if isinstance(k, str) else str(k)).replace('\\', '/'),
                         sanitize_interface_definition(v) if isinstance(v, str) else v,
                     )
                     for k, v in content.items()
                 ]
-                normalized_items.sort(key=lambda kv: str(kv[0]))
+                normalized_items.sort(key=lambda kv: kv[0])
                 return dict(normalized_items)
         if filepath == 'package.xml':
             with trace_operation('sanitize:xml', target=filepath):
