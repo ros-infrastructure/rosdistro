@@ -154,6 +154,7 @@ NO_MAX_LINES_RESOURCES = (
     'msg_definitions',
     'srv_definitions',
     'action_definitions',
+    'plugin_definitions',
 )
 
 
@@ -248,6 +249,7 @@ class CacheConfig(dict):
         'msg_definitions',
         'srv_definitions',
         'action_definitions',
+        'plugin_definitions',
     )
     DEFAULT_REPO_METADATA = (
         'stars',

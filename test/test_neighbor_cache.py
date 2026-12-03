@@ -91,6 +91,7 @@ def _make_source_repo_cache(
     msg_definitions=None,
     srv_definitions=None,
     action_definitions=None,
+    plugin_definitions=None,
     last_update_time=None,
     include_assets=True,
     include_definitions=True,
@@ -127,6 +128,7 @@ def _make_source_repo_cache(
             )
             rc.add(pkg_name, pkg_name, dict(srv_definitions or {}), 'srv_definitions')
             rc.add(pkg_name, pkg_name, dict(action_definitions or {}), 'action_definitions')
+            rc.add(pkg_name, pkg_name, dict(plugin_definitions or {}), 'plugin_definitions')
     if last_update_time is not None:
         rc.set_last_update_time(last_update_time)
     return rc

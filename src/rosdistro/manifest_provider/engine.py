@@ -35,16 +35,20 @@ import posixpath
 import socket
 from typing import Any, Dict, FrozenSet, NamedTuple, Optional, Tuple
 from urllib.error import URLError
+import xml.etree.ElementTree as ET
 
 from catkin_pkg.package import InvalidPackage, parse_package_string
 
 from rosdistro import logger
 from rosdistro.fetch_reporter import report_instant_sub_fetch, report_sub_fetch
 from rosdistro.manifest_provider import PermanentManifestError, SkipManifestProvider
+from rosdistro.manifest_provider.sanitize import sanitize_xml
 from rosdistro.manifest_provider.tree import (
     DEFAULT_SOURCE_FILEPATHS,
     PACKAGE_ASSET_LIST_RESOURCES,
+    PACKAGE_DICT_RESOURCES,
     PACKAGE_INTERFACE_DEFINITION_RESOURCES,
+    PACKAGE_PLUGIN_DEFINITIONS_RESOURCE,
     ROOT_DOC_CANDIDATES,
     partition_repo_tree,
 )
@@ -114,7 +118,7 @@ class ManifestQuery(NamedTuple):
         if self.discover:
             return True
         if any(
-            fp in PACKAGE_ASSET_LIST_RESOURCES or fp in PACKAGE_INTERFACE_DEFINITION_RESOURCES
+            fp in PACKAGE_ASSET_LIST_RESOURCES or fp in PACKAGE_DICT_RESOURCES
             for fp in self.filepaths
         ):
             return True
@@ -239,6 +243,90 @@ def provider_for(obj):
     return None
 
 
+def _extract_export_plugin_attrs(package_xml):
+    """Return raw ``plugin`` attribute values from direct ``<export>`` children of *package_xml*."""
+    try:
+        root = ET.fromstring(package_xml)
+    except (ET.ParseError, ValueError):
+        return []
+    raw_paths = []
+    for child in root:
+        tag = child.tag.rsplit('}', 1)[-1] if '}' in child.tag else child.tag
+        if tag != 'export':
+            continue
+        for export_elem in child:
+            plugin_attr = export_elem.attrib.get('plugin')
+            if plugin_attr is not None:
+                stripped = plugin_attr.strip()
+                if stripped:
+                    raw_paths.append(stripped)
+    return raw_paths
+
+
+def _resolve_plugin_xml_path(raw_plugin_attr, package_path, pkg_name, blob_path_set):
+    """Resolve a ``package.xml`` ``plugin`` attribute to a safe package-relative POSIX path
+    inside *blob_path_set*, or return ``None`` if invalid/unsafe/missing.
+    """
+    norm = raw_plugin_attr.replace('\\', '/').strip()
+    if norm == '${prefix}':
+        return None
+    rel = norm[len('${prefix}/'):] if norm.startswith('${prefix}/') else norm
+    if not rel or rel.startswith('/'):
+        logger.debug(
+            'Ignoring absolute plugin path "%s" in package "%s"' % (raw_plugin_attr, pkg_name)
+        )
+        return None
+    raw_segments = rel.split('/')
+    if any(seg == '..' for seg in raw_segments):
+        logger.debug(
+            'Rejecting plugin path with parent traversal "%s" in package "%s"'
+            % (raw_plugin_attr, pkg_name)
+        )
+        return None
+    if len(raw_segments[0]) >= 2 and raw_segments[0][1] == ':':
+        logger.debug(
+            'Rejecting drive-qualified plugin path "%s" in package "%s"'
+            % (raw_plugin_attr, pkg_name)
+        )
+        return None
+    clean_segments = [seg for seg in raw_segments if seg not in ('', '.')]
+    if not clean_segments:
+        return None
+    candidate_rel = '/'.join(clean_segments)
+
+    pkg_prefix = package_path.replace('\\', '/').strip('/')
+    repo_rel = posixpath.join(pkg_prefix, candidate_rel) if pkg_prefix else candidate_rel
+    if repo_rel in blob_path_set:
+        return candidate_rel
+
+    if pkg_name:
+        share_prefix = 'share/%s/' % pkg_name
+        if candidate_rel.startswith(share_prefix):
+            remainder = candidate_rel[len(share_prefix):]
+            if remainder:
+                fallback_repo_rel = (
+                    posixpath.join(pkg_prefix, remainder) if pkg_prefix else remainder
+                )
+                if fallback_repo_rel in blob_path_set:
+                    return remainder
+
+    logger.debug(
+        'Referenced plugin XML "%s" for package "%s" was not found in repository tree'
+        % (raw_plugin_attr, pkg_name)
+    )
+    return None
+
+
+def discover_plugin_xml_paths(package_xml, package_path, pkg_name, blob_path_set):
+    """Discover, validate, deduplicate, and sort package-relative pluginlib XML paths."""
+    resolved = set()
+    for raw_attr in _extract_export_plugin_attrs(package_xml):
+        rel_path = _resolve_plugin_xml_path(raw_attr, package_path, pkg_name, blob_path_set)
+        if rel_path is not None:
+            resolved.add(rel_path)
+    return sorted(resolved)
+
+
 def _execute_tree_query(provider, session, query):
     repo = query.repo
     label = query.label
@@ -305,28 +393,10 @@ def _execute_tree_query(provider, session, query):
                 if not found_doc:
                     ctx.status = 'failed' if had_error else 'not_found'
 
-    requested_def_assets = [
-        PACKAGE_INTERFACE_DEFINITION_RESOURCES[fp]
-        for fp in query.filepaths
-        if fp in PACKAGE_INTERFACE_DEFINITION_RESOURCES
-    ]
-    if requested_def_assets and package_xml_paths:
-        prefetch_targets = []
-        seen_targets = set()
-        for package_path in package_xml_paths:
-            pkg_asset_map = package_assets.get(package_path, {})
-            for asset_key in requested_def_assets:
-                for rel_asset in pkg_asset_map.get(asset_key, ()):
-                    rel_target = (
-                        posixpath.join(package_path, rel_asset) if package_path else rel_asset
-                    ).replace('\\', '/').strip('/')
-                    if rel_target not in seen_targets:
-                        seen_targets.add(rel_target)
-                        prefetch_targets.append(rel_target)
-        if prefetch_targets:
-            session.prefetch_files(prefetch_targets)
+    wants_plugin_defs = PACKAGE_PLUGIN_DEFINITIONS_RESOURCE in query.filepaths
 
-    packages = {}
+    parsed_packages = []
+    package_plugin_paths = {}
     for package_path in package_xml_paths:
         xml_rel = posixpath.join(package_path, 'package.xml') if package_path else 'package.xml'
         pkg_target = '%s/%s' % (repo.name, package_path) if package_path else repo.name
@@ -348,7 +418,42 @@ def _execute_tree_query(provider, session, query):
                 ctx.status = 'failed'
                 raise RuntimeError('Unable to parse package.xml file found in %s' % repo.url) from e
             ctx.target = '%s/%s' % (repo.name, name)
+        parsed_packages.append((package_path, name, package_xml))
+        if wants_plugin_defs:
+            package_plugin_paths[package_path] = discover_plugin_xml_paths(
+                package_xml, package_path, name, blob_path_set
+            )
 
+    requested_def_assets = [
+        PACKAGE_INTERFACE_DEFINITION_RESOURCES[fp]
+        for fp in query.filepaths
+        if fp in PACKAGE_INTERFACE_DEFINITION_RESOURCES
+    ]
+    if (requested_def_assets or wants_plugin_defs) and parsed_packages:
+        prefetch_targets = []
+        seen_targets = set()
+
+        def _add_prefetch(pkg_dir, rel_asset):
+            rel_target = (
+                posixpath.join(pkg_dir, rel_asset) if pkg_dir else rel_asset
+            ).replace('\\', '/').strip('/')
+            if rel_target not in seen_targets:
+                seen_targets.add(rel_target)
+                prefetch_targets.append(rel_target)
+
+        for package_path, _, _ in parsed_packages:
+            pkg_asset_map = package_assets.get(package_path, {})
+            for asset_key in requested_def_assets:
+                for rel_asset in pkg_asset_map.get(asset_key, ()):
+                    _add_prefetch(package_path, rel_asset)
+            if wants_plugin_defs:
+                for rel_plugin in package_plugin_paths.get(package_path, ()):
+                    _add_prefetch(package_path, rel_plugin)
+        if prefetch_targets:
+            session.prefetch_files(prefetch_targets)
+
+    packages = {}
+    for package_path, name, package_xml in parsed_packages:
         pkg_files = {'package.xml': package_xml}
         pkg_label = '%s/%s' % (repo.name, name)
         for filepath in query.filepaths:
@@ -423,6 +528,72 @@ def _execute_tree_query(provider, session, query):
                     elif missing_count == len(assets):
                         ctx.status = 'not_found'
                 pkg_files[filepath] = definitions
+                continue
+            if filepath == PACKAGE_PLUGIN_DEFINITIONS_RESOURCE:
+                plugin_paths = package_plugin_paths.get(package_path, [])
+                if not plugin_paths:
+                    pkg_files[filepath] = {}
+                    report_instant_sub_fetch(
+                        '%s:%s' % (label, filepath),
+                        pkg_label,
+                        provider.name,
+                        status='ok',
+                        detail='count=0',
+                    )
+                    continue
+                plugin_defs = {}
+                failed_count = 0
+                missing_count = 0
+                with report_sub_fetch('%s:%s' % (label, filepath), pkg_label, provider.name) as ctx:
+                    for rel_plugin in plugin_paths:
+                        rel_target = (
+                            posixpath.join(package_path, rel_plugin) if package_path else rel_plugin
+                        ).replace('\\', '/').strip('/')
+                        try:
+                            contents = session.read_file(rel_target)
+                        except (HostRateLimitError, PermanentManifestError, SkipManifestProvider):
+                            ctx.status = 'failed'
+                            raise
+                        except UnicodeDecodeError as e:
+                            logger.debug(
+                                'Skipping non-UTF-8 plugin XML "%s" in %s: %s'
+                                % (rel_target, repo.url, e)
+                            )
+                            plugin_defs[rel_plugin] = None
+                            failed_count += 1
+                            continue
+                        except Exception as e:
+                            logger.warning(
+                                'Unable to fetch plugin XML "%s" from %s: %s'
+                                % (rel_target, repo.url, e)
+                            )
+                            plugin_defs[rel_plugin] = None
+                            failed_count += 1
+                            continue
+                        if contents is None:
+                            plugin_defs[rel_plugin] = None
+                            missing_count += 1
+                            continue
+                        try:
+                            plugin_defs[rel_plugin] = sanitize_xml(contents)
+                        except Exception as e:
+                            logger.warning(
+                                'Unable to sanitize malformed plugin XML "%s" in %s: %s'
+                                % (rel_target, repo.url, e)
+                            )
+                            plugin_defs[rel_plugin] = None
+                            failed_count += 1
+                    detail_parts = ['count=%d' % len(plugin_paths)]
+                    if missing_count:
+                        detail_parts.append('missing=%d' % missing_count)
+                    if failed_count:
+                        detail_parts.append('failed=%d' % failed_count)
+                    ctx.detail = ', '.join(detail_parts)
+                    if failed_count == len(plugin_paths):
+                        ctx.status = 'failed'
+                    elif missing_count == len(plugin_paths):
+                        ctx.status = 'not_found'
+                pkg_files[filepath] = plugin_defs
                 continue
             rel_target = (
                 posixpath.join(package_path, filepath) if package_path else filepath

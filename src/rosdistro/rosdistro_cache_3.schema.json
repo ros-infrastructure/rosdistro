@@ -396,6 +396,10 @@
           "$ref": "#/$defs/file_content_map",
           "description": "Mapping of relative .action file paths within the package to their full sanitized contents"
         },
+        "plugin_definitions": {
+          "$ref": "#/$defs/file_content_map",
+          "description": "Mapping of relative pluginlib XML file paths referenced by package.xml <export>/*[@plugin] to their full sanitized XML contents"
+        },
         "version": {
           "type": "string",
           "description": "The release version of the package"
