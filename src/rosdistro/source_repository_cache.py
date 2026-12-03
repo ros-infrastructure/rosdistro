@@ -32,6 +32,8 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 from datetime import datetime
+import posixpath
+import re
 
 import yaml
 
@@ -41,6 +43,9 @@ from .manifest_provider.sanitize import (
     set_truncation_entry,
 )
 
+
+PACKAGE_NAME_PATTERN = r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$'
+_PACKAGE_NAME_RE = re.compile(PACKAGE_NAME_PATTERN)
 
 _PATH_LIST_KEYS = ('launch_files', 'msg_files', 'srv_files', 'action_files')
 _PATH_MAP_KEYS = (
@@ -59,9 +64,19 @@ def _normalize_posix_path(path):
     return path
 
 
+def _normalize_package_path(path):
+    if not isinstance(path, str):
+        raise TypeError('package_path must be a str, got %s' % type(path).__name__)
+    normalized = path.replace('\\', '/').strip('/')
+    if not normalized or normalized == '.':
+        return ''
+    normalized = posixpath.normpath(normalized)
+    return '' if normalized == '.' else normalized
+
+
 def _normalize_resource_value(key, value):
     if key == 'package_path':
-        return _normalize_posix_path(value)
+        return _normalize_package_path(value)
     if key in _PATH_LIST_KEYS and isinstance(value, (list, tuple)):
         return [_normalize_posix_path(p) for p in value]
     if key in _PATH_MAP_KEYS and isinstance(value, dict):
@@ -132,7 +147,7 @@ class SourceRepositoryCache(object):
             if isinstance(self._data[pkg_name], (list, tuple)) and len(self._data[pkg_name]) == 2:
                 package_path, package_xml = self._data[pkg_name]
                 self._data[pkg_name] = _PackageResourceDict({
-                    'package_path': package_path,
+                    'package_path': package_path or '',
                     'package.xml': package_xml,
                 })
             elif isinstance(self._data[pkg_name], dict):
@@ -173,7 +188,7 @@ class SourceRepositoryCache(object):
             for pkg_name in sorted(self._package_names):
                 pkg_data = self._data[pkg_name]
                 data[pkg_name] = [
-                    _normalize_posix_path(pkg_data.get('package_path', '')),
+                    _normalize_package_path(pkg_data.get('package_path') or ''),
                     pkg_data.get('package.xml'),
                 ]
             return data
@@ -388,11 +403,16 @@ class SourceRepositoryCache(object):
         """
         Add a package resource to the cache.
         """
+        if not isinstance(package_name, str) or not _PACKAGE_NAME_RE.match(package_name):
+            raise ValueError(
+                'Invalid package name %r: expected match for %s' % (package_name, PACKAGE_NAME_PATTERN)
+            )
+        normalized_path = _normalize_package_path(package_path)
         if package_name not in self._data or not isinstance(self._data[package_name], _PackageResourceDict):
             existing = self._data.get(package_name)
             self._data[package_name] = _PackageResourceDict(existing if isinstance(existing, dict) else {})
 
-        self._data[package_name]['package_path'] = package_path
+        self._data[package_name]['package_path'] = normalized_path
         self._data[package_name][payload_type] = payload_string
         self._package_names.add(package_name)
         if increment_update_time:
