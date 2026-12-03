@@ -88,24 +88,19 @@ def is_launch_file(rel_path):
     return False
 
 
-def partition_repo_tree(blob_paths):
-    """Scan a list of repository-relative file paths, respecting ignore markers and nested
-    package boundaries.
+def _iter_owned_package_files(blob_paths):
+    """Analyze *blob_paths* respecting ignore markers and nested package boundaries.
 
-    Returns ``(package_xml_paths, package_assets, root_files)`` where:
-    - ``package_xml_paths`` is the list of non-ignored top-level package directories
-      (e.g. ``''`` for a root package or ``'my_pkg'`` for ``my_pkg/package.xml``).
-    - ``package_assets`` maps each ``package_xml_path`` in ``package_xml_paths`` to
-      ``{'launch_files': [...], 'msg_files': [...], 'srv_files': [...], 'action_files': [...]}``
-      with sorted package-relative paths.
-    - ``root_files`` is the set of top-level file names at the repository root.
+    Returns ``(package_xml_paths, root_files, owned_files)`` where ``owned_files``
+    maps each top-level ``package_xml_path`` to its non-ignored, non-hidden
+    package-relative POSIX file paths.
     """
     normalized = [p.replace('\\', '/').strip('/') for p in blob_paths if p and p.strip('/')]
     root_files = {p for p in normalized if '/' not in p}
 
     # Check if repository root itself contains an ignore marker
     if IGNORE_MARKERS.intersection(root_files):
-        return [], {}, root_files
+        return [], root_files, {}
 
     ignored_dirs = set()
     for p in normalized:
@@ -157,10 +152,7 @@ def partition_repo_tree(blob_paths):
         key=lambda d: (len(d.split('/')) if d else 0, len(d)),
         reverse=True,
     )
-    package_assets = {
-        pkg_dir: {'launch_files': [], 'msg_files': [], 'srv_files': [], 'action_files': []}
-        for pkg_dir in package_xml_paths
-    }
+    owned_files = {pkg_dir: [] for pkg_dir in package_xml_paths}
 
     if sorted_all_pkg_dirs:
         for p in normalized:
@@ -177,11 +169,35 @@ def partition_repo_tree(blob_paths):
                     owning_pkg_dir = pkg_dir
                     rel_path = p[len(pkg_dir) + 1:]
                     break
-            if owning_pkg_dir is None or owning_pkg_dir not in package_assets or not rel_path:
+            if owning_pkg_dir is None or owning_pkg_dir not in owned_files or not rel_path:
                 continue
             if any(part.startswith('.') for part in rel_path.split('/')):
                 continue
-            assets = package_assets[owning_pkg_dir]
+            owned_files[owning_pkg_dir].append(rel_path)
+
+    return package_xml_paths, root_files, owned_files
+
+
+def partition_repo_tree(blob_paths):
+    """Scan a list of repository-relative file paths, respecting ignore markers and nested
+    package boundaries.
+
+    Returns ``(package_xml_paths, package_assets, root_files)`` where:
+    - ``package_xml_paths`` is the list of non-ignored top-level package directories
+      (e.g. ``''`` for a root package or ``'my_pkg'`` for ``my_pkg/package.xml``).
+    - ``package_assets`` maps each ``package_xml_path`` in ``package_xml_paths`` to
+      ``{'launch_files': [...], 'msg_files': [...], 'srv_files': [...], 'action_files': [...]}``
+      with sorted package-relative paths.
+    - ``root_files`` is the set of top-level file names at the repository root.
+    """
+    package_xml_paths, root_files, owned_files = _iter_owned_package_files(blob_paths)
+    package_assets = {
+        pkg_dir: {'launch_files': [], 'msg_files': [], 'srv_files': [], 'action_files': []}
+        for pkg_dir in package_xml_paths
+    }
+    for pkg_dir, rel_paths in owned_files.items():
+        assets = package_assets[pkg_dir]
+        for rel_path in rel_paths:
             if rel_path.endswith('.msg'):
                 assets['msg_files'].append(rel_path)
             elif rel_path.endswith('.srv'):
@@ -198,6 +214,32 @@ def partition_repo_tree(blob_paths):
         assets['action_files'] = sorted(set(assets['action_files']))
 
     return package_xml_paths, package_assets, root_files
+
+
+def find_package_cmake_plugin_candidates(blob_paths):
+    """Return a dict mapping each top-level ``package_path`` to sorted package-relative
+    ``CMakeLists.txt`` paths for packages that own at least one non-``package.xml``,
+    non-``.launch.xml`` XML file (candidate ``ament_cmake`` pluginlib packages).
+    """
+    package_xml_paths, _, owned_files = _iter_owned_package_files(blob_paths)
+    candidates = {}
+    for pkg_dir in package_xml_paths:
+        rel_paths = owned_files.get(pkg_dir, ())
+        cmake_files = []
+        has_candidate_xml = False
+        for rel_path in rel_paths:
+            basename = rel_path.rsplit('/', 1)[-1]
+            if basename == 'CMakeLists.txt':
+                cmake_files.append(rel_path)
+            elif (
+                rel_path != 'package.xml'
+                and basename.lower().endswith('.xml')
+                and not basename.lower().endswith('.launch.xml')
+            ):
+                has_candidate_xml = True
+        if has_candidate_xml and cmake_files:
+            candidates[pkg_dir] = sorted(set(cmake_files))
+    return candidates
 
 
 def list_local_repo_files(repo_root):

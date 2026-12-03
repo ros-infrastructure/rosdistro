@@ -32,6 +32,10 @@ from rosdistro.distribution_cache_generator import (
     generate_distribution_caches,
 )
 from rosdistro.fetch_reporter import FetchReporter, use_reporter
+from rosdistro.manifest_provider.cmake_plugin_parser import (
+    discover_cmake_plugin_xml_paths,
+    extract_cmake_plugin_exports,
+)
 from rosdistro.manifest_provider.engine import (
     ManifestProvider,
     ManifestQuery,
@@ -43,6 +47,7 @@ from rosdistro.manifest_provider.git import git_source_manifest_provider
 from rosdistro.manifest_provider.github import github_source_manifest_provider
 from rosdistro.manifest_provider.gitlab import gitlab_source_manifest_provider
 from rosdistro.manifest_provider.tar import tar_source_manifest_provider
+from rosdistro.manifest_provider.tree import find_package_cmake_plugin_candidates
 from rosdistro.rate_limiter import HostRateLimitError
 from rosdistro.release_repository_specification import ReleaseRepositorySpecification
 from rosdistro.source_repository_cache import SourceRepositoryCache
@@ -834,4 +839,367 @@ def test_plugin_definitions_neighbor_cache_pool_and_local_git_e2e(tmp_path, monk
     )
     assert dist_e2e.get_source_plugin_definitions('nav_demo', require_crawled=True) == {
         'planner_plugin.xml': '<?xml version="1.0" ?><library path="nav_demo_planner"><class type="nav_demo::Planner"/></library>',
+    }
+
+
+def test_ament_cmake_plugin_parser_syntax_variables_and_traversal_guard():
+    cmake_root = '''
+# Commented out call MUST be ignored:
+# pluginlib_export_plugin_description_file(rviz_common commented_out.xml)
+#[[
+  Bracket comment MUST also be ignored:
+  pluginlib_export_plugin_description_file(rviz_common bracket_commented.xml)
+]]
+
+macro(pluginlib_export_plugin_description_file plugin_category relative_filename)
+  # Definition itself must not be treated as a call
+endmacro()
+
+project(my_robot_plugins VERSION 1.2.3)
+
+set(BASE_PLUGIN "plugins/quoted_plugin.xml")
+set(CHAINED_PLUGIN "${BASE_PLUGIN}")
+set(CACHED_PLUGIN "cached_plugin.xml" CACHE STRING "desc")
+set(TEMP_VAR "removed.xml")
+unset(TEMP_VAR)
+set(MULTI_VAL a.xml b.xml)
+
+pluginlib_export_plugin_description_file(
+  rviz_common # inline comment between args
+  plugins_description.xml
+)
+PLUGINLIB_EXPORT_PLUGIN_DESCRIPTION_FILE(nav2_core "${PROJECT_NAME}_nav.xml")
+pluginlib_export_plugin_description_file(controller_interface ${CHAINED_PLUGIN})
+pluginlib_export_plugin_description_file(hardware_interface "${CACHED_PLUGIN}")
+pluginlib_export_plugin_description_file(cat "${CMAKE_CURRENT_SOURCE_DIR}/current_dir.xml")
+pluginlib_export_plugin_description_file(cat "${PROJECT_SOURCE_DIR}/pkg_root.xml")
+pluginlib_export_plugin_description_file(cat [[bracket_arg.xml]])
+pluginlib_export_plugin_description_file(cat ${TEMP_VAR})
+pluginlib_export_plugin_description_file(cat ${MULTI_VAL})
+pluginlib_export_plugin_description_file(cat ${UNKNOWN_VAR}/x.xml)
+pluginlib_export_plugin_description_file(cat $<TARGET_FILE_DIR:foo>/gen.xml)
+pluginlib_export_plugin_description_file(cat ../escape.xml)
+pluginlib_export_plugin_description_file(cat sub/../../escape.xml)
+pluginlib_export_plugin_description_file(cat /etc/passwd)
+pluginlib_export_plugin_description_file(cat "${CMAKE_CURRENT_SOURCE_DIR}/../escape.xml")
+pluginlib_export_plugin_description_file(cat "C:/secret.xml")
+pluginlib_export_plugin_description_file(cat missing_from_tree.xml)
+'''
+    raw_exports = extract_cmake_plugin_exports(cmake_root, default_project_name='fallback_pkg')
+    assert 'commented_out.xml' not in raw_exports
+    assert 'bracket_commented.xml' not in raw_exports
+    assert 'plugins_description.xml' in raw_exports
+    assert 'my_robot_plugins_nav.xml' in raw_exports
+    assert 'plugins/quoted_plugin.xml' in raw_exports
+    assert 'cached_plugin.xml' in raw_exports
+    assert 'bracket_arg.xml' in raw_exports
+
+    blob_set = {
+        'escape.xml',
+        'pkgs/my_pkg/package.xml',
+        'pkgs/my_pkg/CMakeLists.txt',
+        'pkgs/my_pkg/plugins_description.xml',
+        'pkgs/my_pkg/my_robot_plugins_nav.xml',
+        'pkgs/my_pkg/plugins/quoted_plugin.xml',
+        'pkgs/my_pkg/cached_plugin.xml',
+        'pkgs/my_pkg/current_dir.xml',
+        'pkgs/my_pkg/pkg_root.xml',
+        'pkgs/my_pkg/bracket_arg.xml',
+        'pkgs/my_pkg/sub/CMakeLists.txt',
+        'pkgs/my_pkg/sub/sub_plugin.xml',
+    }
+    resolved_root = discover_cmake_plugin_xml_paths(
+        cmake_root, 'pkgs/my_pkg', 'CMakeLists.txt', 'my_pkg', blob_set
+    )
+    assert resolved_root == [
+        'bracket_arg.xml',
+        'cached_plugin.xml',
+        'current_dir.xml',
+        'my_robot_plugins_nav.xml',
+        'pkg_root.xml',
+        'plugins/quoted_plugin.xml',
+        'plugins_description.xml',
+    ]
+
+    cmake_sub = '''
+pluginlib_export_plugin_description_file(nav2_core sub_plugin.xml)
+pluginlib_export_plugin_description_file(nav2_core "${CMAKE_CURRENT_LIST_DIR}/sub_plugin.xml")
+pluginlib_export_plugin_description_file(nav2_core "${PROJECT_SOURCE_DIR}/pkg_root.xml")
+pluginlib_export_plugin_description_file(nav2_core ../pkg_root.xml)
+'''
+    resolved_sub = discover_cmake_plugin_xml_paths(
+        cmake_sub, 'pkgs/my_pkg', 'sub/CMakeLists.txt', 'my_pkg', blob_set
+    )
+    assert resolved_sub == ['pkg_root.xml', 'sub/sub_plugin.xml']
+
+
+def test_find_package_cmake_plugin_candidates_filtering_and_boundaries():
+    blob_paths = [
+        # Candidate: has CMakeLists.txt + plugin XML + subdir CMakeLists.txt
+        'pkg_plugin/package.xml',
+        'pkg_plugin/CMakeLists.txt',
+        'pkg_plugin/sub/CMakeLists.txt',
+        'pkg_plugin/plugins_description.xml',
+        # Nested package inside pkg_plugin must NOT leak its CMakeLists.txt into pkg_plugin
+        'pkg_plugin/nested/package.xml',
+        'pkg_plugin/nested/CMakeLists.txt',
+        'pkg_plugin/nested/nested_plugin.xml',
+        # Ignored dir inside pkg_plugin must NOT leak
+        'pkg_plugin/ignored/AMENT_IGNORE',
+        'pkg_plugin/ignored/CMakeLists.txt',
+        'pkg_plugin/ignored/ignored_plugin.xml',
+        # Non-candidate: CMakeLists.txt but NO non-package.xml XML files
+        'pkg_no_xml/package.xml',
+        'pkg_no_xml/CMakeLists.txt',
+        'pkg_no_xml/src/main.cpp',
+        # Non-candidate: CMakeLists.txt + only .launch.xml
+        'pkg_only_launch_xml/package.xml',
+        'pkg_only_launch_xml/CMakeLists.txt',
+        'pkg_only_launch_xml/launch/demo.launch.xml',
+        # Non-candidate: pure Python package with plugin XML but no CMakeLists.txt
+        'pkg_py/package.xml',
+        'pkg_py/plugin.xml',
+    ]
+    candidates = find_package_cmake_plugin_candidates(blob_paths)
+    assert candidates == {
+        'pkg_plugin': ['CMakeLists.txt', 'sub/CMakeLists.txt'],
+    }
+
+
+def test_engine_ament_cmake_plugins_merge_dedup_prefetch_errors_and_e2e(tmp_path, monkeypatch):
+    # 1. Merge <export> + CMakeLists.txt (root + subdir), deduplicate overlap, ignore stale <export>,
+    #    and skip CMakeLists.txt for packages with no candidate XMLs
+    files = {
+        'secret.xml': '<library path="secret"/>',
+        'rviz_like/package.xml': _pkg_xml('rviz_like'),
+        'rviz_like/CMakeLists.txt': (
+            'project(rviz_like)\n'
+            'pluginlib_export_plugin_description_file(rviz_common plugins_description.xml)\n'
+            'pluginlib_export_plugin_description_file(rviz_common ../secret.xml)\n'
+        ),
+        'rviz_like/plugins_description.xml': (
+            '<!-- rviz plugin comment -->\n'
+            '<library path="rviz_like"><class type="rviz_like::Grid"/></library>\n'
+        ),
+        'both_pkg/package.xml': _pkg_xml(
+            'both_pkg',
+            exports=(
+                '<nav2_core plugin="${prefix}/shared.xml"/>'
+                '<nav2_core plugin="${prefix}/stale_missing.xml"/>'
+            ),
+        ),
+        'both_pkg/CMakeLists.txt': (
+            'pluginlib_export_plugin_description_file(nav2_core shared.xml)\n'
+            'pluginlib_export_plugin_description_file(nav2_core cmake_only.xml)\n'
+        ),
+        'both_pkg/sub/CMakeLists.txt': (
+            'pluginlib_export_plugin_description_file(nav2_core nested_plugin.xml)\n'
+        ),
+        'both_pkg/shared.xml': '<library path="shared"/>',
+        'both_pkg/cmake_only.xml': '<library path="cmake_only"/>',
+        'both_pkg/sub/nested_plugin.xml': '<library path="nested"/>',
+        'no_xml_pkg/package.xml': _pkg_xml('no_xml_pkg'),
+        'no_xml_pkg/CMakeLists.txt': 'project(no_xml_pkg)\n',
+    }
+    provider = _MemoryProvider(files)
+    stream = io.StringIO()
+    with use_reporter(FetchReporter(debug=True, console_stream=stream)):
+        cache = fetch_source_cache(provider, _src_repo(), filepaths=('plugin_definitions',), metadata=())
+
+    # no_xml_pkg/CMakeLists.txt and ../secret.xml are NEVER read
+    assert 'no_xml_pkg/CMakeLists.txt' not in provider.read_paths
+    assert 'secret.xml' not in provider.read_paths
+    # shared.xml read only once (deduplicated across <export> and CMakeLists.txt)
+    assert provider.read_paths.count('both_pkg/shared.xml') == 1
+    assert 'source:plugin_cmake' in stream.getvalue()
+    assert 'source:plugin_definitions' in stream.getvalue()
+
+    assert cache.plugin_definitions('rviz_like') == {
+        'plugins_description.xml': '<?xml version="1.0" ?><library path="rviz_like"><class type="rviz_like::Grid"/></library>',
+    }
+    assert cache.plugin_definitions('both_pkg') == {
+        'cmake_only.xml': '<?xml version="1.0" ?><library path="cmake_only"/>',
+        'shared.xml': '<?xml version="1.0" ?><library path="shared"/>',
+        'sub/nested_plugin.xml': '<?xml version="1.0" ?><library path="nested"/>',
+    }
+    assert cache.plugin_definitions('no_xml_pkg') == {}
+
+    # 2. Disabled plugin_definitions makes zero CMakeLists.txt read_file calls
+    quiet_provider = _MemoryProvider(files)
+    fetch_source_cache(quiet_provider, _src_repo(), filepaths=(), metadata=())
+    assert not any(p.endswith('CMakeLists.txt') for p in quiet_provider.read_paths)
+
+    # 3. Unreadable / non-UTF-8 CMakeLists.txt degrades gracefully; HostRateLimitError propagates
+    bad_cmake_provider = _MemoryProvider(
+        files={
+            'pkg_a/package.xml': _pkg_xml('pkg_a', exports='<x plugin="${prefix}/from_export.xml"/>'),
+            'pkg_a/CMakeLists.txt': 'x',
+            'pkg_a/from_export.xml': '<library path="from_export"/>',
+        },
+        file_errors={'pkg_a/CMakeLists.txt': UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'bad')},
+    )
+    bad_cache = fetch_source_cache(
+        bad_cmake_provider, _src_repo(), filepaths=('plugin_definitions',), metadata=()
+    )
+    assert bad_cache.plugin_definitions('pkg_a') == {
+        'from_export.xml': '<?xml version="1.0" ?><library path="from_export"/>',
+    }
+
+    rl_provider = _MemoryProvider(
+        files={
+            'pkg_a/package.xml': _pkg_xml('pkg_a'),
+            'pkg_a/CMakeLists.txt': 'pluginlib_export_plugin_description_file(cat p.xml)\n',
+            'pkg_a/p.xml': '<library path="p"/>',
+        },
+        file_errors={'pkg_a/CMakeLists.txt': HostRateLimitError('example.com', 5.0, reason='429')},
+    )
+    with pytest.raises(HostRateLimitError):
+        fetch_source_cache(rl_provider, _src_repo(), filepaths=('plugin_definitions',), metadata=())
+
+    # 4. GitHub GraphQL prefetch batches both CMakeLists.txt and newly discovered plugin XMLs
+    commit_sha = 'f' * 40
+    cmake_pkgs = [f'pkg_{i:02d}' for i in range(11)]
+    tree_paths = []
+    for p in cmake_pkgs:
+        tree_paths.extend([f'{p}/package.xml', f'{p}/CMakeLists.txt', f'{p}/plugin.xml'])
+    gql_calls = []
+    raw_calls = []
+
+    def gh_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if '/commits/' in url:
+            return _mock_http_response(commit_sha)
+        if '/git/trees/' in url:
+            return _mock_http_response(json.dumps({
+                'sha': 'e' * 40,
+                'truncated': False,
+                'tree': [{'path': p, 'type': 'blob'} for p in tree_paths],
+            }))
+        if url == 'https://api.github.com/graphql':
+            query_str = json.loads(req.data.decode('utf-8'))['query']
+            gql_calls.append(query_str)
+            repo_resp = {}
+            for idx, p in enumerate(cmake_pkgs):
+                if f'{p}/CMakeLists.txt' in query_str:
+                    repo_resp[f'f{idx}'] = {
+                        'text': 'pluginlib_export_plugin_description_file(rviz_common plugin.xml)\n',
+                        'isBinary': False,
+                    }
+                else:
+                    repo_resp[f'f{idx}'] = {
+                        'text': f'<library path="{p}"/>',
+                        'isBinary': False,
+                    }
+            return _mock_http_response(json.dumps({
+                'data': {
+                    'repository': repo_resp,
+                    'rateLimit': {'remaining': 4900, 'resetAt': '2026-12-03T18:00:00Z', 'cost': 1},
+                },
+            }))
+        raw_prefix = f'https://raw.githubusercontent.com/org/my_repo/{commit_sha}/'
+        if url.startswith(raw_prefix):
+            rel = url[len(raw_prefix):]
+            raw_calls.append(rel)
+            if rel.endswith('/package.xml'):
+                return _mock_http_response(_pkg_xml(rel.split('/')[0]))
+        raise HTTPError(url, 404, 'Not Found', {}, io.BytesIO(b''))
+
+    monkeypatch.setenv('GITHUB_TOKEN', 'test-token')
+    monkeypatch.delenv('ROSDISTRO_GITHUB_GRAPHQL', raising=False)
+    with patch('rosdistro.manifest_provider.github.urlopen', side_effect=gh_urlopen):
+        gh_cache = github_source_manifest_provider(
+            _src_repo('https://github.com/org/my_repo.git'),
+            filepaths=('plugin_definitions',),
+            metadata=(),
+        )
+    # 1 GraphQL batch for 11 CMakeLists.txt + 1 GraphQL batch for 11 discovered plugin.xml files
+    assert len(gql_calls) == 2
+    assert raw_calls == [f'{p}/package.xml' for p in cmake_pkgs]
+    for p in cmake_pkgs:
+        assert gh_cache.plugin_definitions(p) == {
+            'plugin.xml': f'<?xml version="1.0" ?><library path="{p}"/>',
+        }
+
+    # 5. Local git E2E for ament_cmake-only plugin package
+    repo_dir = tmp_path / 'ament_cmake_plugin_repo'
+    pkg_dir = repo_dir / 'rviz_custom_plugins'
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / 'package.xml').write_text(_pkg_xml('rviz_custom_plugins'), encoding='utf-8')
+    (pkg_dir / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.8)\n'
+        'project(rviz_custom_plugins)\n'
+        'pluginlib_export_plugin_description_file(rviz_common plugins_description.xml)\n',
+        encoding='utf-8',
+    )
+    (pkg_dir / 'plugins_description.xml').write_text(
+        '<!-- custom rviz plugin -->\n'
+        '<library path="rviz_custom_plugins">\n'
+        '  <class type="rviz_custom_plugins::Display" base_class_type="rviz_common::Display"/>\n'
+        '</library>\n',
+        encoding='utf-8',
+    )
+    git_env = dict(
+        os.environ,
+        GIT_AUTHOR_NAME='Test',
+        GIT_AUTHOR_EMAIL='test@example.com',
+        GIT_COMMITTER_NAME='Test',
+        GIT_COMMITTER_EMAIL='test@example.com',
+    )
+    subprocess.run(['git', 'init', '-b', 'main'], cwd=repo_dir, check=True, env=git_env)
+    subprocess.run(['git', 'add', '.'], cwd=repo_dir, check=True, env=git_env)
+    subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo_dir, check=True, env=git_env)
+
+    e2e_dir = tmp_path / 'cmake_e2e'
+    (e2e_dir / 'rolling').mkdir(parents=True)
+    (e2e_dir / 'rolling' / 'distribution.yaml').write_text(
+        yaml.safe_dump({
+            'type': 'distribution',
+            'version': 2,
+            'repositories': {
+                'rviz_custom_repo': {
+                    'source': {'type': 'git', 'url': path_to_url(str(repo_dir)), 'version': 'main'},
+                },
+            },
+        }),
+        encoding='utf-8',
+    )
+    e2e_index = e2e_dir / 'index.yaml'
+    e2e_index.write_text(
+        yaml.safe_dump({
+            'type': 'index',
+            'version': 4,
+            'distributions': {'rolling': {'distribution': ['rolling/distribution.yaml']}},
+        }),
+        encoding='utf-8',
+    )
+    out_dir = tmp_path / 'cmake_e2e_out'
+    out_dir.mkdir()
+    monkeypatch.chdir(out_dir)
+
+    caches = generate_distribution_caches(
+        str(e2e_index),
+        dist_names=['rolling'],
+        preclean=True,
+        config='extended',
+        output_dir=str(out_dir),
+    )
+    with gzip.open(out_dir / 'rolling-extended-cache.yaml.gz', 'rb') as f:
+        raw = load_cache_yaml(f.read().decode('utf-8'))
+    Draft202012Validator(_load_schema()).validate(raw)
+    _assert_all_dict_keys_str(raw)
+    json.dumps(raw, allow_nan=False)
+
+    dist_e2e = get_cached_distribution(
+        get_index(path_to_url(str(e2e_index))),
+        'rolling',
+        cache=caches['rolling'],
+        allow_lazy_load=False,
+    )
+    assert dist_e2e.get_source_plugin_definitions('rviz_custom_plugins', require_crawled=True) == {
+        'plugins_description.xml': (
+            '<?xml version="1.0" ?>'
+            '<library path="rviz_custom_plugins">'
+            '<class type="rviz_custom_plugins::Display" base_class_type="rviz_common::Display"/>'
+            '</library>'
+        ),
     }
