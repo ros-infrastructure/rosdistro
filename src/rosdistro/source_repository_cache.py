@@ -37,7 +37,12 @@ import yaml
 
 
 _PATH_LIST_KEYS = ('launch_files', 'msg_files', 'srv_files', 'action_files')
-_PATH_MAP_KEYS = ('msg_definitions', 'srv_definitions', 'action_definitions')
+_PATH_MAP_KEYS = (
+    'msg_definitions',
+    'srv_definitions',
+    'action_definitions',
+    'plugin_definitions',
+)
 _NORMALIZED_KEYS = ('package_path',) + _PATH_LIST_KEYS + _PATH_MAP_KEYS
 
 
@@ -53,8 +58,8 @@ def _normalize_resource_value(key, value):
     if key in _PATH_LIST_KEYS and isinstance(value, (list, tuple)):
         return [_normalize_posix_path(p) for p in value]
     if key in _PATH_MAP_KEYS and isinstance(value, dict):
-        items = [(_normalize_posix_path(k), v) for k, v in value.items()]
-        items.sort(key=lambda kv: str(kv[0]))
+        items = [(_normalize_posix_path(k if isinstance(k, str) else str(k)), v) for k, v in value.items()]
+        items.sort(key=lambda kv: kv[0])
         return dict(items)
     return value
 
@@ -312,6 +317,12 @@ class SourceRepositoryCache(object):
         Return the mapping of relative .action file paths to sanitized contents for package_name, or None.
         """
         return self[package_name].get('action_definitions')
+
+    def plugin_definitions(self, package_name):
+        """
+        Return the mapping of relative pluginlib XML file paths to sanitized XML strings for package_name, or None.
+        """
+        return self[package_name].get('plugin_definitions')
 
     def set_last_update_time(self, update_time):
         """
