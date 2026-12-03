@@ -281,7 +281,14 @@ def test_gitlab_source_mocked_with_docs():
         fc_100 = FakeCache(CacheConfig.extended())
         cached_mp_100 = CachedSourceManifestProvider(fc_100, [gitlab_source_manifest_provider])
         cached_repo_100 = cached_mp_100(_tracetools_analysis_source_repo())
-        assert 'Truncated content at 100 of 120 lines' in cached_repo_100['ros2trace_analysis']['CHANGELOG.rst']
+        assert 'Truncated content' not in cached_repo_100['ros2trace_analysis']['CHANGELOG.rst']
+        assert len(cached_repo_100['ros2trace_analysis']['CHANGELOG.rst'].splitlines()) == 100
+        assert cached_repo_100['ros2trace_analysis']['CHANGELOG.rst'].splitlines()[-1] == 'Changelog line 100'
+        assert cached_repo_100.get_resource_truncation('ros2trace_analysis', 'CHANGELOG.rst') == {
+            'kept_lines': 100,
+            'total_lines': 120,
+        }
+        assert cached_repo_100.get_resource_truncation('ros2trace_analysis', 'README.md') is None
         assert cached_repo_100['ros2trace_analysis']['README.md'] == '# ros2trace_analysis\nSome documentation'
 
         # With max_lines=150 (> 100) or max_lines=None, all 120 lines are preserved!
@@ -290,6 +297,7 @@ def test_gitlab_source_mocked_with_docs():
         cached_repo_150 = cached_mp_150(_tracetools_analysis_source_repo())
         assert 'Truncated content' not in cached_repo_150['ros2trace_analysis']['CHANGELOG.rst']
         assert len(cached_repo_150['ros2trace_analysis']['CHANGELOG.rst'].splitlines()) == 120
+        assert cached_repo_150.get_resource_truncation('ros2trace_analysis', 'CHANGELOG.rst') is None
 
         # Test with filepaths=['package.xml']
         repo_cache_xml_only = gitlab_source_manifest_provider(
@@ -387,7 +395,14 @@ def test_tar_source_mocked_with_docs():
         cached_repo = CachedSourceManifestProvider(
             FakeCache(), [tar_source_manifest_provider]
         )(_genmsg_source_tarball())
-        assert 'Truncated content at 100 of 120 lines' in cached_repo['genmsg']['CHANGELOG.rst']
+        assert 'Truncated content' not in cached_repo['genmsg']['CHANGELOG.rst']
+        assert len(cached_repo['genmsg']['CHANGELOG.rst'].splitlines()) == 100
+        assert cached_repo['genmsg']['CHANGELOG.rst'].splitlines()[-1] == '* change 99'
+        assert cached_repo.get_resource_truncation('genmsg', 'CHANGELOG.rst') == {
+            'kept_lines': 100,
+            'total_lines': 120,
+        }
+        assert cached_repo.get_resource_truncation('genmsg', 'README.md') is None
         assert cached_repo['genmsg']['README.md'] == '# genmsg\nMessage generation package'
 
         # Test with filepaths=['package.xml']
@@ -977,3 +992,153 @@ def _tracetools_analysis_source_repo():
         'url': 'https://gitlab.com/ros-tracing/tracetools_analysis.git',
         'version': '1.0.3'
     })
+
+
+def test_structured_truncation_sanitize_and_provider_caching():
+    from rosdistro.distribution_cache import DistributionCache
+    from rosdistro.manifest_provider.engine import (
+        ManifestProvider,
+        ManifestSession,
+    )
+    from rosdistro.manifest_provider.sanitize import (
+        get_truncation_entry,
+        set_truncation_entry,
+        truncate_doc_with_metadata,
+    )
+    from rosdistro.source_repository_cache import SourceRepositoryCache
+
+    doc_185 = '\n'.join(f'Line {i}' for i in range(1, 186)) + '   \n\n'
+    text_100, meta_100 = truncate_doc_with_metadata(doc_185, max_length=100)
+    assert 'Truncated content' not in text_100
+    assert text_100.splitlines() == [f'Line {i}' for i in range(1, 101)]
+    assert meta_100 == {'kept_lines': 100, 'total_lines': 185}
+    assert sanitize_and_truncate_docs(doc_185, max_length=100) == text_100
+
+    # max_length=0 truncates non-empty doc to '' with kept_lines=0; empty doc stays untruncated
+    assert truncate_doc_with_metadata(doc_185, max_length=0) == ('', {'kept_lines': 0, 'total_lines': 185})
+    assert truncate_doc_with_metadata('', max_length=0) == ('', None)
+    assert truncate_doc_with_metadata(None, max_length=100) == (None, None)
+
+    # Docs <= max_length or max_length=None omit truncation metadata
+    doc_40 = '\n'.join(f'Line {i}' for i in range(1, 41))
+    doc_100 = '\n'.join(f'Line {i}' for i in range(1, 101))
+    assert truncate_doc_with_metadata(doc_40, max_length=100)[1] is None
+    assert truncate_doc_with_metadata(doc_100, max_length=100)[1] is None
+    assert truncate_doc_with_metadata(doc_185, max_length=None)[1] is None
+
+    container = {}
+    set_truncation_entry(container, 'README.md', meta_100)
+    assert get_truncation_entry(container, 'README.md') == {'kept_lines': 100, 'total_lines': 185}
+    set_truncation_entry(container, 'README.md', None)
+    assert '_truncation' not in container
+
+    class _FakeReleaseSession(ManifestSession):
+        def __init__(self, files):
+            self._files = files
+
+        def read_file(self, path):
+            return self._files.get(path)
+
+    class _FakeReleaseProvider(ManifestProvider):
+        name = 'fake_rel'
+
+        def __init__(self, files):
+            self._files = files
+            self.calls = 0
+
+        def accepts(self, repo):
+            return True
+
+        def open(self, query):
+            self.calls += 1
+            return _FakeReleaseSession(self._files)
+
+    pkg_xml = '<package format="2"><name>demo</name><version>1.0.0</version><description>d</description><maintainer email="a@b.c">A</maintainer><license>BSD</license></package>'
+    rel_repo = ReleaseRepositorySpecification('demo', {
+        'packages': ['demo'],
+        'tags': {'release': 'release/rolling/{package}/{version}'},
+        'url': 'https://example.com/demo-release.git',
+        'version': '1.0.0-1',
+    })
+    files_map = {
+        'package.xml': pkg_xml,
+        'README.md': doc_185,
+        'CHANGELOG.rst': doc_40,
+    }
+    cache = DistributionCache(
+        'rolling',
+        distribution_file_data={'type': 'distribution', 'version': 2, 'repositories': {}},
+        config=CacheConfig.extended(),
+    )
+
+    # Single-fetch path + warm cache hit preserves _truncation
+    provider_single = _FakeReleaseProvider(files_map)
+    cached_rel = CachedManifestProvider(cache, [provider_single])
+    assert cached_rel('rolling', rel_repo, 'demo', 'README.md') == text_100
+    assert cached_rel('rolling', rel_repo, 'demo', 'CHANGELOG.rst') == doc_40
+    assert cached_rel('rolling', rel_repo, 'demo', 'MISSING.md') is None
+    assert cache.release_resources['demo']['_truncation'] == {
+        'README.md': {'kept_lines': 100, 'total_lines': 185},
+    }
+    # Re-reading from warm cache does not drop _truncation
+    assert cached_rel('rolling', rel_repo, 'demo', 'README.md') == text_100
+    assert cache.release_resources['demo']['_truncation'] == {
+        'README.md': {'kept_lines': 100, 'total_lines': 185},
+    }
+
+    # Batched fetch_many path + warm cache hit preserves _truncation
+    cache_batched = DistributionCache(
+        'rolling',
+        distribution_file_data={'type': 'distribution', 'version': 2, 'repositories': {}},
+        config=CacheConfig.extended(),
+    )
+    provider_batch = _FakeReleaseProvider(files_map)
+    cached_batch = CachedManifestProvider(cache_batched, [provider_batch])
+    res_batch = cached_batch.fetch_many('rolling', rel_repo, 'demo', ('package.xml', 'README.md', 'CHANGELOG.rst', 'NOTES.md'))
+    assert provider_batch.calls == 1
+    assert res_batch['README.md'] == text_100
+    assert res_batch['CHANGELOG.rst'] == doc_40
+    assert res_batch['NOTES.md'] is None
+    assert cache_batched.release_resources['demo']['_truncation'] == {
+        'README.md': {'kept_lines': 100, 'total_lines': 185},
+    }
+    res_warm = cached_batch.fetch_many('rolling', rel_repo, 'demo', ('package.xml', 'README.md', 'CHANGELOG.rst'))
+    assert provider_batch.calls == 1
+    assert res_warm['README.md'] == text_100
+    assert cache_batched.release_resources['demo']['_truncation'] == {
+        'README.md': {'kept_lines': 100, 'total_lines': 185},
+    }
+
+    # CachedSourceManifestProvider warm cache hit preserves repo metadata and package _truncation
+    src_repo = SourceRepositorySpecification('demo_repo', {
+        'url': 'https://example.com/demo.git',
+        'version': 'main',
+    })
+    raw_rc = SourceRepositoryCache.from_ref('deadbeef')
+    raw_rc.set_stars(7)
+    raw_rc.set_readme(doc_185)
+    raw_rc.set_contributing(doc_40)
+    raw_rc.add('demo', '', pkg_xml, 'package.xml')
+    raw_rc.add('demo', '', doc_185, 'README.md')
+    raw_rc.add('demo', '', doc_40, 'CHANGELOG.rst')
+    src_provider_calls = []
+
+    def fake_src_mp(repo, filepaths=None, metadata=None):
+        src_provider_calls.append(repo.name)
+        return raw_rc
+
+    cached_src_mp = CachedSourceManifestProvider(cache_batched, [fake_src_mp])
+    rc1 = cached_src_mp(src_repo)
+    assert src_provider_calls == ['demo_repo']
+    assert rc1.get_metadata_truncation('readme') == {'kept_lines': 100, 'total_lines': 185}
+    assert rc1.get_metadata_truncation('contributing') is None
+    assert rc1.get_resource_truncation('demo', 'README.md') == {'kept_lines': 100, 'total_lines': 185}
+    assert rc1.get_resource_truncation('demo', 'CHANGELOG.rst') is None
+    assert 'truncation' not in rc1.get_all_metadata()
+    assert '_truncation' not in rc1.get_all_metadata()
+
+    # Second call hits warm cache and preserves truncation metadata
+    rc2 = CachedSourceManifestProvider(cache_batched, [fake_src_mp])(src_repo)
+    assert src_provider_calls == ['demo_repo']
+    assert rc2.get_metadata_truncation('readme') == {'kept_lines': 100, 'total_lines': 185}
+    assert rc2.get_resource_truncation('demo', 'README.md') == {'kept_lines': 100, 'total_lines': 185}

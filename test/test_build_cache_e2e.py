@@ -315,3 +315,152 @@ def test_build_cache_e2e_standalone_offline_metadata_and_status_refresh(tmp_path
         }
 
 
+def test_build_cache_e2e_structured_truncation_and_warm_rebuild(tmp_path, monkeypatch):
+    import pkgutil
+    import subprocess
+
+    from jsonschema import Draft202012Validator
+
+    from rosdistro import (
+        CachedManifestProvider,
+        CachedSourceManifestProvider,
+        Distribution,
+        DistributionCache,
+        load_cache_yaml,
+    )
+    from . import path_to_url
+
+    repo_dir = tmp_path / 'doc_repo'
+    pkg_dir = repo_dir / 'doc_pkg'
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / 'package.xml').write_text(
+        '<?xml version="1.0"?>\n'
+        '<package format="3">\n'
+        '  <name>doc_pkg</name>\n'
+        '  <version>0.1.0</version>\n'
+        '  <description>Demo</description>\n'
+        '  <maintainer email="dev@example.com">Dev</maintainer>\n'
+        '  <license>BSD</license>\n'
+        '</package>\n',
+        encoding='utf-8',
+    )
+    long_doc = '\n'.join(f'Documentation line {i:03d} with extra padding' for i in range(1, 186))
+    short_changelog = '\n'.join(f'* change {i}' for i in range(1, 41))
+    (repo_dir / 'README.md').write_text(long_doc + '\n', encoding='utf-8')
+    (repo_dir / 'CONTRIBUTING.md').write_text(long_doc + '\n', encoding='utf-8')
+    (pkg_dir / 'README.md').write_text(long_doc + '\n', encoding='utf-8')
+    (pkg_dir / 'CHANGELOG.rst').write_text(short_changelog + '\n', encoding='utf-8')
+
+    git_env = dict(
+        os.environ,
+        GIT_AUTHOR_NAME='Test',
+        GIT_AUTHOR_EMAIL='test@example.com',
+        GIT_COMMITTER_NAME='Test',
+        GIT_COMMITTER_EMAIL='test@example.com',
+    )
+    subprocess.run(['git', 'init', '-b', 'main'], cwd=repo_dir, check=True, env=git_env)
+    subprocess.run(['git', 'add', '.'], cwd=repo_dir, check=True, env=git_env)
+    subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo_dir, check=True, env=git_env)
+
+    dist_dir = tmp_path / 'rolling'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'doc_repo': {
+                'source': {
+                    'type': 'git',
+                    'url': path_to_url(str(repo_dir)),
+                    'version': 'main',
+                },
+            },
+        },
+    }), encoding='utf-8')
+
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': 4,
+        'distributions': {
+            'rolling': {
+                'distribution': ['rolling/distribution.yaml'],
+                'distribution_type': 'ros2',
+                'python_version': 3,
+            },
+        },
+    }), encoding='utf-8')
+
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    monkeypatch.chdir(out_dir)
+
+    schema = json.loads(pkgutil.get_data('rosdistro', 'rosdistro_cache_3.schema.json').decode('utf-8'))
+    validator = Draft202012Validator(schema)
+
+    for preclean in (True, False):
+        generate_distribution_caches(
+            str(index_path),
+            dist_names=['rolling'],
+            preclean=preclean,
+            config='extended',
+            output_dir=str(out_dir),
+        )
+        ext_text = (out_dir / 'rolling-extended-cache.yaml').read_text(encoding='utf-8')
+        assert 'Truncated content' not in ext_text
+        raw_data = load_cache_yaml(ext_text)
+        with gzip.open(out_dir / 'rolling-extended-cache.yaml.gz', 'rb') as f:
+            gz_data = load_cache_yaml(f.read().decode('utf-8'))
+        assert raw_data == gz_data
+        validator.validate(raw_data)
+
+        repo_data = raw_data['source_repo_resources']['doc_repo']
+        assert repo_data['_truncation'] == {
+            '_readme': {'kept_lines': 100, 'total_lines': 185},
+            '_contributing': {'kept_lines': 100, 'total_lines': 185},
+        }
+        pkg_data = repo_data['doc_pkg']
+        assert len(pkg_data['README.md'].splitlines()) == 100
+        assert pkg_data['_truncation'] == {'README.md': {'kept_lines': 100, 'total_lines': 185}}
+
+        offline_cache = DistributionCache('rolling', data=raw_data)
+        offline_dist = Distribution(
+            offline_cache.distribution_file,
+            [CachedManifestProvider(offline_cache, None)],
+            [CachedSourceManifestProvider(offline_cache, None)],
+        )
+        expected_trunc = {'kept_lines': 100, 'total_lines': 185}
+        assert offline_dist.get_source_resource('doc_pkg', 'README.md', require_crawled=True) == pkg_data['README.md']
+        assert offline_dist.get_source_resource(
+            'doc_pkg', 'README.md', require_crawled=True, include_truncation=True
+        ) == (pkg_data['README.md'], expected_trunc)
+        assert offline_dist.get_source_readme('doc_pkg', require_crawled=True) == pkg_data['README.md']
+        assert offline_dist.get_source_readme(
+            'doc_pkg', require_crawled=True, include_truncation=True
+        ) == (pkg_data['README.md'], expected_trunc)
+        assert offline_dist.get_source_changelog('doc_pkg', require_crawled=True) == short_changelog
+        assert offline_dist.get_source_changelog(
+            'doc_pkg', require_crawled=True, include_truncation=True
+        ) == (short_changelog, None)
+        assert offline_dist.get_source_repo_readme('doc_repo', require_crawled=True) == repo_data['_readme']
+        assert offline_dist.get_source_repo_readme(
+            'doc_repo', require_crawled=True, include_truncation=True
+        ) == (repo_data['_readme'], expected_trunc)
+        assert offline_dist.get_source_repo_contributing('doc_repo', require_crawled=True) == repo_data['_contributing']
+        assert offline_dist.get_source_repo_contributing(
+            'doc_repo', require_crawled=True, include_truncation=True
+        ) == (repo_data['_contributing'], expected_trunc)
+        assert offline_dist.get_source_repo_metadata(
+            'doc_repo', 'readme', require_crawled=True, include_truncation=True
+        ) == (repo_data['_readme'], expected_trunc)
+        all_meta, all_meta_trunc = offline_dist.get_source_repo_metadata(
+            'doc_repo', require_crawled=True, include_truncation=True
+        )
+        assert all_meta['readme'] == repo_data['_readme']
+        assert all_meta['contributing'] == repo_data['_contributing']
+        assert all_meta_trunc == {
+            'readme': expected_trunc,
+            'contributing': expected_trunc,
+        }
+
+

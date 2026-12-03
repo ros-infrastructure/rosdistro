@@ -40,6 +40,7 @@ from .manifest_provider.engine import ManifestQuery, execute_query, provider_for
 from .manifest_provider.git import GIT, git_manifest_provider, git_source_manifest_provider
 from .manifest_provider.github import GITHUB, github_manifest_provider, github_source_manifest_provider
 from .manifest_provider.gitlab import GITLAB, gitlab_manifest_provider, gitlab_source_manifest_provider
+from .manifest_provider.sanitize import get_truncation_entry
 from .manifest_provider.tar import TAR, tar_manifest_provider, tar_source_manifest_provider
 from .package import Package
 from . import logger
@@ -180,7 +181,7 @@ class Distribution(object):
             for repo_cache in self._source_repo_resources.values() if repo_cache is not None
         )
 
-    def get_release_resource(self, pkg_name, filepath='package.xml', require_crawled=False):
+    def get_release_resource(self, pkg_name, filepath='package.xml', require_crawled=False, include_truncation=False):
         if require_crawled and not self._has_lazy_release_providers():
             if not self.is_release_resource_crawled(filepath, pkg_name=pkg_name):
                 raise ResourceNotCrawledError(
@@ -190,15 +191,15 @@ class Distribution(object):
             self._release_resources[pkg_name] = {}
         if filepath not in self._release_resources[pkg_name]:
             if pkg_name not in self._distribution_file.release_packages:
-                return None
+                return (None, None) if include_truncation else None
             pkg = self._distribution_file.release_packages[pkg_name]
             repo_name = pkg.repository_name
             repo = self._distribution_file.repositories[repo_name]
             if repo.release_repository is None:
-                return None
+                return (None, None) if include_truncation else None
             repo = repo.release_repository
             if repo.version is None:
-                return None
+                return (None, None) if include_truncation else None
             content = None
             final_exception = None
             for mp in self._manifest_providers:
@@ -218,7 +219,15 @@ class Distribution(object):
                 raise final_exception
 
             self._release_resources[pkg_name][filepath] = content
-        return self._release_resources.get(pkg_name, {}).get(filepath, None)
+        content = self._release_resources.get(pkg_name, {}).get(filepath, None)
+        if not include_truncation:
+            return content
+        truncation = (
+            get_truncation_entry(self._cache.release_resources.get(pkg_name), filepath)
+            if self._cache is not None and hasattr(self._cache, 'release_resources')
+            else None
+        )
+        return content, truncation
 
     def _supports_batched_release_fetch(self):
         if not self._manifest_providers:
@@ -329,13 +338,17 @@ class Distribution(object):
     def get_release_package_xml(self, pkg_name):
         return self.get_release_resource(pkg_name, 'package.xml')
 
-    def get_release_readme(self, pkg_name, require_crawled=False):
-        return self.get_release_resource(pkg_name, 'README.md', require_crawled=require_crawled)
+    def get_release_readme(self, pkg_name, require_crawled=False, include_truncation=False):
+        return self.get_release_resource(
+            pkg_name, 'README.md', require_crawled=require_crawled, include_truncation=include_truncation
+        )
 
-    def get_release_changelog(self, pkg_name, require_crawled=False):
-        return self.get_release_resource(pkg_name, 'CHANGELOG.rst', require_crawled=require_crawled)
+    def get_release_changelog(self, pkg_name, require_crawled=False, include_truncation=False):
+        return self.get_release_resource(
+            pkg_name, 'CHANGELOG.rst', require_crawled=require_crawled, include_truncation=include_truncation
+        )
 
-    def get_source_resource(self, pkg_name, filepath='package.xml', require_crawled=False):
+    def get_source_resource(self, pkg_name, filepath='package.xml', require_crawled=False, include_truncation=False):
         if require_crawled and not self._has_lazy_source_providers():
             if not self.is_source_resource_crawled(filepath, pkg_name=pkg_name):
                 raise ResourceNotCrawledError(
@@ -350,21 +363,33 @@ class Distribution(object):
             if inferred_repo is not None:
                 self.get_source_repo_resources(inferred_repo)
         if pkg_name not in self._distribution_file.source_packages:
-            return None
+            return (None, None) if include_truncation else None
         repo_name = self._distribution_file.source_packages[pkg_name].repository_name
         repo_cache = self.get_source_repo_resources(repo_name)
         if repo_cache is not None and pkg_name in repo_cache:
-            return repo_cache[pkg_name].get(filepath)
-        return None
+            content = repo_cache[pkg_name].get(filepath)
+            if not include_truncation:
+                return content
+            truncation = (
+                repo_cache.get_resource_truncation(pkg_name, filepath)
+                if hasattr(repo_cache, 'get_resource_truncation')
+                else None
+            )
+            return content, truncation
+        return (None, None) if include_truncation else None
 
     def get_source_package_xml(self, pkg_name, require_crawled=False):
         return self.get_source_resource(pkg_name, 'package.xml', require_crawled=require_crawled)
 
-    def get_source_readme(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'README.md', require_crawled=require_crawled)
+    def get_source_readme(self, pkg_name, require_crawled=False, include_truncation=False):
+        return self.get_source_resource(
+            pkg_name, 'README.md', require_crawled=require_crawled, include_truncation=include_truncation
+        )
 
-    def get_source_changelog(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'CHANGELOG.rst', require_crawled=require_crawled)
+    def get_source_changelog(self, pkg_name, require_crawled=False, include_truncation=False):
+        return self.get_source_resource(
+            pkg_name, 'CHANGELOG.rst', require_crawled=require_crawled, include_truncation=include_truncation
+        )
 
     def get_source_launch_files(self, pkg_name, require_crawled=False):
         return self.get_source_resource(pkg_name, 'launch_files', require_crawled=require_crawled)
@@ -399,13 +424,17 @@ class Distribution(object):
     def get_source_repo_last_commit_time(self, repo_name, require_crawled=False):
         return self.get_source_repo_metadata(repo_name, 'last_commit_time', require_crawled=require_crawled)
 
-    def get_source_repo_contributing(self, repo_name, require_crawled=False):
-        return self.get_source_repo_metadata(repo_name, 'contributing', require_crawled=require_crawled)
+    def get_source_repo_contributing(self, repo_name, require_crawled=False, include_truncation=False):
+        return self.get_source_repo_metadata(
+            repo_name, 'contributing', require_crawled=require_crawled, include_truncation=include_truncation
+        )
 
-    def get_source_repo_readme(self, repo_name, require_crawled=False):
-        return self.get_source_repo_metadata(repo_name, 'readme', require_crawled=require_crawled)
+    def get_source_repo_readme(self, repo_name, require_crawled=False, include_truncation=False):
+        return self.get_source_repo_metadata(
+            repo_name, 'readme', require_crawled=require_crawled, include_truncation=include_truncation
+        )
 
-    def get_source_repo_metadata(self, repo_name, key=None, require_crawled=False):
+    def get_source_repo_metadata(self, repo_name, key=None, require_crawled=False, include_truncation=False):
         if repo_name not in self._distribution_file.repositories:
             if repo_name in self._distribution_file.source_packages:
                 repo_name = self._distribution_file.source_packages[repo_name].repository_name
@@ -423,10 +452,27 @@ class Distribution(object):
                 )
         repo_cache = self.get_source_repo_resources(repo_name)
         if repo_cache is None:
-            return None
+            return (None, None) if include_truncation else None
         if key is None:
-            return repo_cache.get_all_metadata()
-        return repo_cache.get_metadata(key)
+            metadata = repo_cache.get_all_metadata()
+            if not include_truncation:
+                return metadata
+            trunc_map = {}
+            if hasattr(repo_cache, 'get_metadata_truncation'):
+                for meta_key in metadata:
+                    entry = repo_cache.get_metadata_truncation(meta_key)
+                    if entry is not None:
+                        trunc_map[meta_key] = entry
+            return metadata, (trunc_map or None)
+        value = repo_cache.get_metadata(key)
+        if not include_truncation:
+            return value
+        truncation = (
+            repo_cache.get_metadata_truncation(key)
+            if hasattr(repo_cache, 'get_metadata_truncation')
+            else None
+        )
+        return value, truncation
 
     def get_source_repo_resources(self, repo_name):
         with self._lock:

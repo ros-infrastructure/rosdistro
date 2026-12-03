@@ -1098,12 +1098,14 @@ def test_zero_package_repo_is_cache_hit_and_preserves_metadata():
     assert first is empty_pkg_cache
     assert provider_fn.call_count == 1
     assert isinstance(first.last_update_time(), datetime.datetime)
-    assert 'Truncated content at 3 of 5 lines' in first.readme()
+    assert first.readme() == 'line1\nline2\nline3'
+    assert first.get_metadata_truncation('readme') == {'kept_lines': 3, 'total_lines': 5}
 
     # Second call with a fresh CachedSourceManifestProvider must hit the cache (0 provider calls)
     second_provider_fn = MagicMock(side_effect=AssertionError('0-package repo must be a cache hit'))
     second = CachedSourceManifestProvider(cache, [second_provider_fn])(repo)
     assert second is empty_pkg_cache
+    assert second.get_metadata_truncation('readme') == {'kept_lines': 3, 'total_lines': 5}
     second_provider_fn.assert_not_called()
 
     # Distribution metadata crawl query also recognizes 0-package repo

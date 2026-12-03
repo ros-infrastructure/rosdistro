@@ -55,9 +55,14 @@ from rosdistro.manifest_provider.engine import (
     provider_for,
 )
 from rosdistro.manifest_provider.sanitize import (  # noqa: F401
+    DOC_METADATA_KEYS,
+    TRUNCATION_KEY,
+    get_truncation_entry,
     sanitize_and_truncate_docs,
     sanitize_interface_definition,
     sanitize_xml,
+    set_truncation_entry,
+    truncate_doc_with_metadata,
 )
 from rosdistro.manifest_provider.tree import (  # noqa: F401
     DEFAULT_SOURCE_FILEPATHS,
@@ -102,11 +107,11 @@ class _CachedProviderBase(object):
     def _get_max_lines(self, filepath):
         return 100
 
-    def _sanitize_resource(self, filepath, content):
+    def _sanitize_resource_with_metadata(self, filepath, content, existing_truncation=None):
         if content is None:
-            return None
+            return None, None
         if isinstance(content, list):
-            return list(content)
+            return list(content), None
         if isinstance(content, dict):
             if filepath == PACKAGE_PLUGIN_DEFINITIONS_RESOURCE:
                 with trace_operation('sanitize:xml', target=filepath):
@@ -125,14 +130,14 @@ class _CachedProviderBase(object):
                             norm_v = v
                         normalized_items.append((norm_k, norm_v))
                     normalized_items.sort(key=lambda kv: kv[0])
-                    return dict(normalized_items)
+                    return dict(normalized_items), None
             if filepath == PACKAGE_LAUNCH_SUMMARIES_RESOURCE:
                 normalized_items = [
                     ((k if isinstance(k, str) else str(k)).replace('\\', '/'), v)
                     for k, v in content.items()
                 ]
                 normalized_items.sort(key=lambda kv: kv[0])
-                return dict(normalized_items)
+                return dict(normalized_items), None
             with trace_operation('sanitize:interface', target=filepath):
                 normalized_items = [
                     (
@@ -142,12 +147,19 @@ class _CachedProviderBase(object):
                     for k, v in content.items()
                 ]
                 normalized_items.sort(key=lambda kv: kv[0])
-                return dict(normalized_items)
+                return dict(normalized_items), None
         if filepath == 'package.xml':
             with trace_operation('sanitize:xml', target=filepath):
-                return sanitize_xml(content)
+                return sanitize_xml(content), None
         with trace_operation('sanitize:docs', target=filepath):
-            return sanitize_and_truncate_docs(content, max_length=self._get_max_lines(filepath))
+            return truncate_doc_with_metadata(
+                content,
+                max_length=self._get_max_lines(filepath),
+                existing_truncation=existing_truncation,
+            )
+
+    def _sanitize_resource(self, filepath, content):
+        return self._sanitize_resource_with_metadata(filepath, content)[0]
 
     def _record_and_report(
         self,
@@ -303,9 +315,10 @@ class CachedManifestProvider(_CachedProviderBase):
             lambda mp: call_release_provider(mp, dist_name, repo, pkg_name, filepath),
             target=pkg_name,
             dist_name=dist_name,
-            accept=lambda raw: self._sanitize_resource(filepath, raw),
+            accept=lambda raw: self._sanitize_resource_with_metadata(filepath, raw),
         )
-        if not outcome.succeeded or (filepath == 'package.xml' and outcome.result is None):
+        content, trunc_meta = outcome.result if outcome.succeeded else (None, None)
+        if not outcome.succeeded or (filepath == 'package.xml' and content is None):
             self._failed_requests.add(req_key)
             if outcome.permanent or filepath == 'package.xml':
                 self._failed_tags.add(tag_key)
@@ -315,15 +328,15 @@ class CachedManifestProvider(_CachedProviderBase):
             )
             return None
 
-        if pkg_name not in self._distribution_cache.release_resources:
-            self._distribution_cache.release_resources[pkg_name] = {}
-        self._distribution_cache.release_resources[pkg_name][filepath] = outcome.result
-        status = 'ok' if outcome.result is not None else 'not_found'
+        pkg_entry = self._distribution_cache.release_resources.setdefault(pkg_name, {})
+        pkg_entry[filepath] = content
+        set_truncation_entry(pkg_entry, filepath, trunc_meta)
+        status = 'ok' if content is not None else 'not_found'
         self.last_fetch_infos[filepath] = self._record_and_report(
             resource_type, pkg_name, outcome.provider_name, status, start_s,
             provider=outcome.provider_name, dist_name=dist_name,
         )
-        return outcome.result
+        return content
 
     def _fetch_pending_batched(self, dist_name, repo, pkg_name, pending, tag_key, start_s):
         ordered = (
@@ -401,7 +414,7 @@ class CachedManifestProvider(_CachedProviderBase):
                         continue
                     raw_content = pkg_files.get(fp)
                     try:
-                        sanitized = self._sanitize_resource(fp, raw_content)
+                        sanitized, trunc_meta = self._sanitize_resource_with_metadata(fp, raw_content)
                     except Exception as e:
                         logger.debug('Skipped "%s()": %s' % (mp_name, e))
                         attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
@@ -413,7 +426,7 @@ class CachedManifestProvider(_CachedProviderBase):
                             ProviderAttempt(mp_name, RuntimeError('Missing package.xml'), False)
                         )
                         break
-                    resolved[fp] = (sanitized, provider_name)
+                    resolved[fp] = (sanitized, trunc_meta, provider_name)
             else:
                 # Legacy callable: invoke per remaining filepath preserving exact legacy semantics.
                 for fp in remaining:
@@ -457,12 +470,12 @@ class CachedManifestProvider(_CachedProviderBase):
                             continue
 
                     try:
-                        sanitized = self._sanitize_resource(fp, raw_content)
+                        sanitized, trunc_meta = self._sanitize_resource_with_metadata(fp, raw_content)
                     except Exception as e:
                         logger.debug('Skipped "%s()": %s' % (mp_name, e))
                         attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
                         continue
-                    resolved[fp] = (sanitized, provider_name)
+                    resolved[fp] = (sanitized, trunc_meta, provider_name)
 
         results = {}
         pkg_xml_failed = (
@@ -501,10 +514,10 @@ class CachedManifestProvider(_CachedProviderBase):
                 results[fp] = None
                 continue
 
-            content, fetched_provider = resolved[fp]
-            if pkg_name not in self._distribution_cache.release_resources:
-                self._distribution_cache.release_resources[pkg_name] = {}
-            self._distribution_cache.release_resources[pkg_name][fp] = content
+            content, trunc_meta, fetched_provider = resolved[fp]
+            pkg_entry = self._distribution_cache.release_resources.setdefault(pkg_name, {})
+            pkg_entry[fp] = content
+            set_truncation_entry(pkg_entry, fp, trunc_meta)
             status = 'ok' if content is not None else 'not_found'
             self.last_fetch_infos[fp] = self._record_and_report(
                 resource_type, pkg_name, fetched_provider, status, start_s,
@@ -536,9 +549,16 @@ class CachedManifestProvider(_CachedProviderBase):
         for filepath in ordered_fps:
             resource_type = 'release:%s' % filepath
             if filepath in pkg_resources:
-                manifest_content = self._sanitize_resource(filepath, pkg_resources[filepath])
+                existing_trunc = get_truncation_entry(pkg_resources, filepath)
+                manifest_content, trunc_meta = self._sanitize_resource_with_metadata(
+                    filepath, pkg_resources[filepath], existing_truncation=existing_trunc
+                )
+                pkg_entry = self._distribution_cache.release_resources[pkg_name]
                 if manifest_content is not None:
-                    self._distribution_cache.release_resources[pkg_name][filepath] = manifest_content
+                    pkg_entry[filepath] = manifest_content
+                    set_truncation_entry(pkg_entry, filepath, trunc_meta)
+                else:
+                    set_truncation_entry(pkg_entry, filepath, None)
                 status = 'ok' if manifest_content is not None else 'not_found'
                 self.last_fetch_infos[filepath] = self._record_and_report(
                     resource_type, pkg_name, 'cache', status, start_s, dist_name=dist_name,
@@ -731,21 +751,36 @@ class CachedSourceManifestProvider(_CachedProviderBase):
         # Sanitize/truncate and de-duplicate with the release resources so the YAML writer uses aliases
         if repo_cache is not None:
             with trace_operation('source:sanitize', fetch_type=fetched_provider, target=repo.name):
-                for meta_doc in ('contributing', 'readme'):
+                for meta_doc in DOC_METADATA_KEYS:
+                    meta_key = '_' + meta_doc
                     meta_val = repo_cache.get_metadata(meta_doc)
                     if isinstance(meta_val, str):
+                        existing_trunc = get_truncation_entry(repo_cache._data, meta_key)
                         with trace_operation('sanitize:docs', target='metadata:%s' % meta_doc):
-                            sanitized_meta = sanitize_and_truncate_docs(
-                                meta_val, max_length=self._get_metadata_max_lines(meta_doc)
+                            sanitized_meta, trunc_meta = truncate_doc_with_metadata(
+                                meta_val,
+                                max_length=self._get_metadata_max_lines(meta_doc),
+                                existing_truncation=existing_trunc,
                             )
                         repo_cache.set_metadata(meta_doc, sanitized_meta)
+                        set_truncation_entry(repo_cache._data, meta_key, trunc_meta)
+                    else:
+                        set_truncation_entry(repo_cache._data, meta_key, None)
                 for package_name, pkg_entries in repo_cache._data.items():
                     if package_name.startswith('_') or not isinstance(pkg_entries, dict):
                         continue
                     for resource_type in list(pkg_entries.keys()):
-                        if resource_type == 'package_path' or pkg_entries[resource_type] is None:
+                        if resource_type in ('package_path', TRUNCATION_KEY):
                             continue
-                        content = self._sanitize_resource(resource_type, pkg_entries[resource_type])
+                        if pkg_entries[resource_type] is None:
+                            set_truncation_entry(pkg_entries, resource_type, None)
+                            continue
+                        existing_trunc = get_truncation_entry(pkg_entries, resource_type)
+                        content, trunc_meta = self._sanitize_resource_with_metadata(
+                            resource_type,
+                            pkg_entries[resource_type],
+                            existing_truncation=existing_trunc,
+                        )
                         if isinstance(content, str):
                             release_content = self._distribution_cache.release_resources.get(
                                 package_name, {}
@@ -765,6 +800,7 @@ class CachedSourceManifestProvider(_CachedProviderBase):
                             package_name, pkg_entries['package_path'],
                             content, resource_type, increment_update_time=False
                         )
+                        set_truncation_entry(repo_cache._data[package_name], resource_type, trunc_meta)
             self._record_and_report(
                 'source:repo',
                 repo.name,

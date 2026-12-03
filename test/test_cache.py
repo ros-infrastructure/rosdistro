@@ -759,3 +759,251 @@ def test_distribution_cache_metadata_roundtrip_pickle_apply_config_and_condition
     }
 
 
+def test_truncation_metadata_schema_accessors_v2_isolation_and_distribution_helpers():
+    import json
+    from jsonschema import Draft202012Validator, ValidationError
+    from rosdistro.distribution_cache_generator import CacheYamlDumper
+    from rosdistro.manifest_provider.sanitize import set_truncation_entry, truncate_doc_with_metadata
+
+    schema_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'src', 'rosdistro', 'rosdistro_cache_3.schema.json',
+    )
+    with open(schema_path, encoding='utf-8') as f:
+        schema = json.load(f)
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+
+    url = path_to_url(os.path.join(FILES_DIR, 'index_v4.yaml'))
+    index = get_index(url)
+    dist_data = _load_foo_distribution_data()
+    bar_xml = (
+        '<package format="2"><name>bar_repo</name><version>0.1.2</version>'
+        '<description>d</description><maintainer email="a@b.c">a</maintainer><license>BSD</license></package>'
+    )
+    doc_185 = '\n'.join(f'Line {i}' for i in range(1, 186))
+    doc_40 = '\n'.join(f'Short {i}' for i in range(1, 41))
+    rel_readme, rel_readme_trunc = truncate_doc_with_metadata(doc_185, 100)
+    src_readme, src_readme_trunc = truncate_doc_with_metadata(doc_185, 100)
+    repo_readme, repo_readme_trunc = truncate_doc_with_metadata(doc_185, 100)
+
+    cache = DistributionCache('foo', distribution_file_data=dist_data, config=CacheConfig.extended())
+    rel_entry = {
+        'version': '0.1.2-0',
+        'package.xml': bar_xml,
+        'README.md': rel_readme,
+        'CHANGELOG.rst': doc_40,
+    }
+    set_truncation_entry(rel_entry, 'README.md', rel_readme_trunc)
+    cache.release_resources['bar_repo'] = rel_entry
+
+    rc = SourceRepositoryCache.from_ref('deadbeef')
+    rc.set_stars(12)
+    rc.set_readme(repo_readme)
+    rc.set_metadata_truncation('readme', repo_readme_trunc)
+    rc.set_contributing(doc_40)
+    rc.add('bar_repo', 'src/bar_repo', bar_xml, 'package.xml')
+    rc.add('bar_repo', 'src/bar_repo', src_readme, 'README.md')
+    rc.set_resource_truncation('bar_repo', 'README.md', src_readme_trunc)
+    rc.add('bar_repo', 'src/bar_repo', doc_40, 'CHANGELOG.rst')
+    cache.source_repo_resources['bar_repo'] = rc
+    cache.distribution_file.source_packages = cache.get_source_packages()
+
+    # get_all_metadata does not leak _truncation, and helpers accept both 'readme' and '_readme'
+    assert rc.get_all_metadata() == {'stars': 12, 'readme': repo_readme, 'contributing': doc_40}
+    assert rc.get_metadata_truncation('readme') == {'kept_lines': 100, 'total_lines': 185}
+    assert rc.get_metadata_truncation('_readme') == {'kept_lines': 100, 'total_lines': 185}
+    assert rc.get_metadata_truncation('contributing') is None
+    assert rc.get_resource_truncation('bar_repo', 'README.md') == {'kept_lines': 100, 'total_lines': 185}
+    assert rc.get_resource_truncation('bar_repo', 'CHANGELOG.rst') is None
+    assert rc.get_resource_truncation('missing_pkg', 'README.md') is None
+
+    # Schema validation, YAML round-trip, JSON serializability, and V2 isolation
+    v3_data = cache.get_data(version=3)
+    validator.validate(v3_data)
+    dumped = yaml.dump(v3_data, Dumper=CacheYamlDumper)
+    reloaded = yaml.safe_load(dumped)
+    validator.validate(reloaded)
+    json.dumps(reloaded, allow_nan=False)
+
+    # Untruncated cache (no _truncation keys anywhere) also validates
+    untrunc_cache = DistributionCache('foo', distribution_file_data=dist_data, config=CacheConfig.extended())
+    untrunc_cache.release_resources['bar_repo'] = {
+        'version': '0.1.2-0', 'package.xml': bar_xml, 'README.md': doc_40, 'CHANGELOG.rst': None,
+    }
+    untrunc_rc = SourceRepositoryCache.from_ref('deadbeef')
+    untrunc_rc.set_readme(doc_40)
+    untrunc_rc.add('bar_repo', 'src/bar_repo', bar_xml, 'package.xml')
+    untrunc_rc.add('bar_repo', 'src/bar_repo', doc_40, 'README.md')
+    untrunc_cache.source_repo_resources['bar_repo'] = untrunc_rc
+    untrunc_cache.distribution_file.source_packages = untrunc_cache.get_source_packages()
+    validator.validate(untrunc_cache.get_data(version=3))
+
+    # V2 legacy cache MUST NOT emit _truncation anywhere
+    for v2 in (cache.get_legacy_data(), cache.get_legacy_data(include_source=True), cache.get_data(version=2, include_source=True)):
+        assert '_truncation' not in yaml.safe_dump(v2)
+
+    # CacheConfig.from_cache_data without 'config' ignores _truncation keys
+    no_cfg_v3 = copy.deepcopy(reloaded)
+    del no_cfg_v3['config']
+    inferred_cfg = CacheConfig.from_cache_data(no_cfg_v3)
+    assert '_truncation' not in inferred_cfg.release_package_resources
+    assert '_truncation' not in inferred_cfg.source_package_resources
+    assert 'truncation' not in inferred_cfg.source_repo_metadata
+    assert '_truncation' not in inferred_cfg.source_repo_metadata
+
+    # Draft 2020-12 rejects malformed _truncation on both package_resources and repository_resources
+    bad_maps = [
+        None,
+        'not-a-dict',
+        {'README.md': {'kept_lines': '100', 'total_lines': 185}},
+        {'README.md': {'kept_lines': 0, 'total_lines': 0}},
+        {'README.md': {'kept_lines': -1, 'total_lines': 10}},
+        {'README.md': {'kept_lines': 5}},
+        {'README.md': {'kept_lines': 5, 'total_lines': 10, 'extra': 1}},
+    ]
+    for bad_map in bad_maps:
+        broken_rel = copy.deepcopy(reloaded)
+        broken_rel['release_resources']['bar_repo']['_truncation'] = bad_map
+        with pytest.raises(ValidationError):
+            validator.validate(broken_rel)
+
+        broken_src_pkg = copy.deepcopy(reloaded)
+        broken_src_pkg['source_repo_resources']['bar_repo']['bar_repo']['_truncation'] = bad_map
+        with pytest.raises(ValidationError):
+            validator.validate(broken_src_pkg)
+
+        broken_src_repo = copy.deepcopy(reloaded)
+        broken_src_repo['source_repo_resources']['bar_repo']['_truncation'] = bad_map
+        with pytest.raises(ValidationError):
+            validator.validate(broken_src_repo)
+
+    # Distribution include_truncation API (require_crawled=False/True, wrappers, missing entries, untruncated, lazy load)
+    dist_offline = get_cached_distribution(index, 'foo', cache=cache, allow_lazy_load=False)
+    expected_trunc = {'kept_lines': 100, 'total_lines': 185}
+
+    # Release resource & convenience wrappers
+    assert dist_offline.get_release_resource('bar_repo', 'README.md', require_crawled=True) == rel_readme
+    assert dist_offline.get_release_resource(
+        'bar_repo', 'README.md', require_crawled=True, include_truncation=True
+    ) == (rel_readme, expected_trunc)
+    assert dist_offline.get_release_readme('bar_repo', require_crawled=True) == rel_readme
+    assert dist_offline.get_release_readme(
+        'bar_repo', require_crawled=True, include_truncation=True
+    ) == (rel_readme, expected_trunc)
+    assert dist_offline.get_release_changelog('bar_repo', require_crawled=True) == doc_40
+    assert dist_offline.get_release_changelog(
+        'bar_repo', require_crawled=True, include_truncation=True
+    ) == (doc_40, None)
+    assert dist_offline.get_release_resource('unknown_pkg', 'README.md') is None
+    assert dist_offline.get_release_resource('unknown_pkg', 'README.md', include_truncation=True) == (None, None)
+    assert dist_offline.get_release_readme('unknown_pkg', include_truncation=True) == (None, None)
+
+    # Source resource & convenience wrappers
+    assert dist_offline.get_source_resource('bar_repo', 'README.md', require_crawled=True) == src_readme
+    assert dist_offline.get_source_resource(
+        'bar_repo', 'README.md', require_crawled=True, include_truncation=True
+    ) == (src_readme, expected_trunc)
+    assert dist_offline.get_source_readme('bar_repo', require_crawled=True) == src_readme
+    assert dist_offline.get_source_readme(
+        'bar_repo', require_crawled=True, include_truncation=True
+    ) == (src_readme, expected_trunc)
+    assert dist_offline.get_source_changelog('bar_repo', require_crawled=True) == doc_40
+    assert dist_offline.get_source_changelog(
+        'bar_repo', require_crawled=True, include_truncation=True
+    ) == (doc_40, None)
+    assert dist_offline.get_source_resource('unknown_pkg', 'README.md') is None
+    assert dist_offline.get_source_resource('unknown_pkg', 'README.md', include_truncation=True) == (None, None)
+    assert dist_offline.get_source_readme('unknown_pkg', include_truncation=True) == (None, None)
+    assert dist_offline.get_source_changelog('unknown_pkg', include_truncation=True) == (None, None)
+
+    # Source repo metadata (single key, key=None, and convenience wrappers)
+    expected_all_meta = {'stars': 12, 'readme': repo_readme, 'contributing': doc_40}
+    assert dist_offline.get_source_repo_metadata('bar_repo', 'readme', require_crawled=True) == repo_readme
+    assert dist_offline.get_source_repo_metadata(
+        'bar_repo', 'readme', require_crawled=True, include_truncation=True
+    ) == (repo_readme, expected_trunc)
+    assert dist_offline.get_source_repo_readme('bar_repo', require_crawled=True) == repo_readme
+    assert dist_offline.get_source_repo_readme(
+        'bar_repo', require_crawled=True, include_truncation=True
+    ) == (repo_readme, expected_trunc)
+    assert dist_offline.get_source_repo_contributing('bar_repo', require_crawled=True) == doc_40
+    assert dist_offline.get_source_repo_contributing(
+        'bar_repo', require_crawled=True, include_truncation=True
+    ) == (doc_40, None)
+    assert dist_offline.get_source_repo_metadata('bar_repo', require_crawled=True) == expected_all_meta
+    assert dist_offline.get_source_repo_metadata(
+        'bar_repo', require_crawled=True, include_truncation=True
+    ) == (expected_all_meta, {'readme': expected_trunc})
+    assert dist_offline.get_source_repo_metadata('unknown_repo', 'readme') is None
+    assert dist_offline.get_source_repo_metadata('unknown_repo', 'readme', include_truncation=True) == (None, None)
+    assert dist_offline.get_source_repo_metadata('unknown_repo', include_truncation=True) == (None, None)
+    assert dist_offline.get_source_repo_readme('unknown_repo', include_truncation=True) == (None, None)
+    assert dist_offline.get_source_repo_contributing('unknown_repo', include_truncation=True) == (None, None)
+
+    # Untruncated cache entries return None truncation (including key=None metadata)
+    untrunc_dist = get_cached_distribution(index, 'foo', cache=untrunc_cache, allow_lazy_load=False)
+    assert untrunc_dist.get_release_readme('bar_repo', require_crawled=True, include_truncation=True) == (doc_40, None)
+    assert untrunc_dist.get_release_changelog('bar_repo', require_crawled=True, include_truncation=True) == (None, None)
+    assert untrunc_dist.get_source_readme('bar_repo', require_crawled=True, include_truncation=True) == (doc_40, None)
+    assert untrunc_dist.get_source_repo_metadata(
+        'bar_repo', 'readme', require_crawled=True, include_truncation=True
+    ) == (doc_40, None)
+    assert untrunc_dist.get_source_repo_metadata(
+        'bar_repo', require_crawled=True, include_truncation=True
+    ) == ({'readme': doc_40}, None)
+
+    with pytest.raises(ResourceNotCrawledError):
+        dist_offline.get_release_resource(
+            'bar_repo', 'UNCONFIGURED.md', require_crawled=True, include_truncation=True
+        )
+    with pytest.raises(ResourceNotCrawledError):
+        dist_offline.get_source_resource(
+            'bar_repo', 'UNCONFIGURED.md', require_crawled=True, include_truncation=True
+        )
+    with pytest.raises(ResourceNotCrawledError):
+        dist_offline.get_source_repo_metadata(
+            'bar_repo', 'unconfigured_meta', require_crawled=True, include_truncation=True
+        )
+
+    # Early-return paths on get_release_resource when version or release_repository is None
+    edge_cache = DistributionCache('foo', distribution_file_data=copy.deepcopy(dist_data), config=CacheConfig.extended())
+    edge_dist = get_cached_distribution(index, 'foo', cache=edge_cache, allow_lazy_load=True)
+    edge_dist.repositories['baz-repo'].release_repository.version = None
+    assert edge_dist.get_release_resource('baz_pkg2', 'README.md', include_truncation=True) == (None, None)
+    edge_dist.repositories['baz-repo'].release_repository = None
+    assert edge_dist.get_release_resource('baz_pkg2', 'README.md', include_truncation=True) == (None, None)
+
+    # Lazy-load via Distribution with include_truncation=True populates cache on demand
+    lazy_cache = DistributionCache('foo', distribution_file_data=dist_data, config=CacheConfig.extended())
+
+    def lazy_rel_provider(dist_name, repo, pkg_name, filepath='package.xml'):
+        return {'package.xml': bar_xml, 'README.md': doc_185, 'CHANGELOG.rst': doc_40}.get(filepath)
+
+    def lazy_src_provider(repo, filepaths=None, metadata=None):
+        s_rc = SourceRepositoryCache.from_ref('deadbeef')
+        s_rc.set_readme(doc_185)
+        s_rc.set_contributing(doc_40)
+        s_rc.add('baz_pkg1', 'baz_pkg1', bar_xml.replace('bar_repo', 'baz_pkg1'), 'package.xml')
+        s_rc.add('baz_pkg1', 'baz_pkg1', doc_185, 'README.md')
+        s_rc.add('baz_pkg1', 'baz_pkg1', doc_40, 'CHANGELOG.rst')
+        return s_rc
+
+    lazy_dist = get_cached_distribution(index, 'foo', cache=lazy_cache, allow_lazy_load=True)
+    lazy_dist._manifest_providers[0]._manifest_providers = [lazy_rel_provider]
+    lazy_dist._source_manifest_providers[0]._source_manifest_providers = [lazy_src_provider]
+
+    assert lazy_dist.get_release_readme('bar_repo', include_truncation=True) == (rel_readme, expected_trunc)
+    assert lazy_dist.get_release_readme('bar_repo') == rel_readme
+    assert lazy_dist.get_release_readme('bar_repo', include_truncation=True) == (rel_readme, expected_trunc)
+    assert lazy_dist.get_release_changelog('bar_repo', include_truncation=True) == (doc_40, None)
+    assert lazy_dist.get_source_readme('baz_pkg1', include_truncation=True) == (src_readme, expected_trunc)
+    assert lazy_dist.get_source_changelog('baz_pkg1', include_truncation=True) == (doc_40, None)
+    assert lazy_dist.get_source_repo_readme('baz_pkg1', include_truncation=True) == (repo_readme, expected_trunc)
+    assert lazy_dist.get_source_repo_contributing('baz_pkg1', include_truncation=True) == (doc_40, None)
+    assert lazy_dist.get_source_repo_metadata('baz-repo', include_truncation=True) == (
+        {'readme': repo_readme, 'contributing': doc_40},
+        {'readme': expected_trunc},
+    )
+
+

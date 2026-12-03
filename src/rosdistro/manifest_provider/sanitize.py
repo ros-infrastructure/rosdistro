@@ -34,17 +34,74 @@
 from xml.dom import minidom
 
 
-def sanitize_and_truncate_docs(doc_string, max_length=100):
-    if doc_string is None:
+TRUNCATION_KEY = '_truncation'
+DOC_METADATA_KEYS = ('contributing', 'readme')
+
+
+def get_truncation_entry(container, key):
+    """Return a fresh ``{'kept_lines': int, 'total_lines': int}`` copy for *key*, or ``None``."""
+    if not isinstance(container, dict):
         return None
-    # Remove trailing whitespace then truncate
+    trunc_map = container.get(TRUNCATION_KEY)
+    if not isinstance(trunc_map, dict):
+        return None
+    entry = trunc_map.get(str(key))
+    if not isinstance(entry, dict) or 'kept_lines' not in entry or 'total_lines' not in entry:
+        return None
+    return {
+        'kept_lines': int(entry['kept_lines']),
+        'total_lines': int(entry['total_lines']),
+    }
+
+
+def set_truncation_entry(container, key, entry):
+    """Store or remove a structured truncation entry for *key* inside *container*."""
+    if not isinstance(container, dict):
+        return
+    norm_key = str(key)
+    trunc_map = container.get(TRUNCATION_KEY)
+    if entry is None:
+        if isinstance(trunc_map, dict):
+            trunc_map.pop(norm_key, None)
+            if not trunc_map:
+                container.pop(TRUNCATION_KEY, None)
+        return
+    if not isinstance(trunc_map, dict):
+        trunc_map = {}
+        container[TRUNCATION_KEY] = trunc_map
+    trunc_map[norm_key] = {
+        'kept_lines': int(entry['kept_lines']),
+        'total_lines': int(entry['total_lines']),
+    }
+
+
+def truncate_doc_with_metadata(doc_string, max_length=100, existing_truncation=None):
+    """Sanitize trailing whitespace and truncate *doc_string* to at most *max_length* lines.
+
+    Returns ``(sanitized_text, truncation_entry)`` where ``truncation_entry`` is
+    ``{'kept_lines': int, 'total_lines': int}`` if truncated (preserving original
+    ``total_lines`` from *existing_truncation* when downsizing), or ``None`` otherwise.
+    """
+    if doc_string is None:
+        return None, None
     lines = doc_string.rstrip().splitlines()
+    if existing_truncation is not None:
+        existing = {
+            'kept_lines': int(existing_truncation['kept_lines']),
+            'total_lines': int(existing_truncation['total_lines']),
+        }
+        orig_total = existing['total_lines']
+    else:
+        existing = None
+        orig_total = len(lines)
     if max_length is not None and len(lines) > max_length:
-        msg = f'Truncated content at {max_length} of {len(lines)} lines'
-        if max_length <= 1:
-            return msg
-        return '\n'.join(lines[:max_length - 1]) + '\n' + msg
-    return '\n'.join(lines)
+        kept = max(0, int(max_length))
+        return '\n'.join(lines[:kept]), {'kept_lines': kept, 'total_lines': int(orig_total)}
+    return '\n'.join(lines), existing
+
+
+def sanitize_and_truncate_docs(doc_string, max_length=100):
+    return truncate_doc_with_metadata(doc_string, max_length=max_length)[0]
 
 
 def sanitize_interface_definition(content):
