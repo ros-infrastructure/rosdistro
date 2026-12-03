@@ -405,15 +405,26 @@ def test_warm_cache_apply_config_upgrades_and_v2_migration_preserves_versions():
     assert cache.release_resources['my_pkg']['version'] == '1.0.0-1'
     assert cache.release_resources['my_pkg']['package.xml'] == pkg_xml
 
-    # 2. Upgrading config to extended keeps package.xml, and resizing max_lines invalidates old README.md
+    # 2. Upgrading config to extended keeps package.xml; untruncated README.md survives max_lines increase,
+    # while truncated README.md is invalidated when max_lines increases
     cache.apply_config(CacheConfig({'release_package_resources': {'README.md': {'max_lines': 15}}}))
     cache.release_resources['my_pkg']['README.md'] = 'short readme'
     assert cache.release_resources['my_pkg']['package.xml'] == pkg_xml
 
-    # Changing max_lines from 15 to 50 drops cached 'README.md' so it will be re-fetched at 50 lines
+    # Untruncated 1-line README.md is kept when max_lines increases from 15 to 50
     cache.apply_config(CacheConfig({'release_package_resources': {'README.md': {'max_lines': 50}}}))
     assert cache.release_resources['my_pkg']['package.xml'] == pkg_xml
+    assert cache.release_resources['my_pkg']['README.md'] == 'short readme'
+
+    # Truncated README.md (recorded in _truncation) IS dropped when max_lines increases
+    cache.release_resources['my_pkg']['README.md'] = '\n'.join(f'line {i}' for i in range(50))
+    cache.release_resources['my_pkg']['_truncation'] = {
+        'README.md': {'kept_lines': 50, 'total_lines': 80},
+    }
+    cache.apply_config(CacheConfig({'release_package_resources': {'README.md': {'max_lines': 100}}}))
+    assert cache.release_resources['my_pkg']['package.xml'] == pkg_xml
     assert 'README.md' not in cache.release_resources['my_pkg']
+    assert '_truncation' not in cache.release_resources['my_pkg']
 
 
 @patch('rosdistro.distribution_cache_generator._get_cached_distribution')
@@ -1751,6 +1762,229 @@ def test_neighbor_cache_pool_preserves_distinct_distribution_metadata(tmp_path):
         legacy = yaml.safe_load((out_dir / f'{dist_name}-cache.yaml').read_text())
         for key in ('distribution_type', 'distribution_status', 'python_version'):
             assert key not in legacy
+
+
+def test_apply_config_truncation_downsize_upsize_provenance_and_pruning():
+    from rosdistro.distribution_cache import CacheConfig
+    from rosdistro.manifest_provider.sanitize import set_truncation_entry, truncate_doc_with_metadata
+
+    dist_file_data = _sample_dist_file_data()
+    doc_185 = '\n'.join(f'Line {i}' for i in range(1, 186))
+    doc_40 = '\n'.join(f'Short {i}' for i in range(1, 41))
+    pkg_xml = '<package format="2"><name>my_pkg</name><version>1.0.0</version><description>d</description><maintainer email="a@b.c">a</maintainer><license>BSD</license></package>'
+
+    base_cfg = CacheConfig({
+        'release_package_resources': {
+            'package.xml': True,
+            'README.md': {'enabled': True, 'max_lines': 100},
+            'CHANGELOG.rst': {'enabled': True, 'max_lines': 100},
+        },
+        'source_package_resources': {
+            'package.xml': True,
+            'README.md': {'enabled': True, 'max_lines': 100},
+            'CHANGELOG.rst': {'enabled': True, 'max_lines': 100},
+        },
+        'source_repo_metadata': {
+            'readme': {'enabled': True, 'max_lines': 100},
+            'contributing': {'enabled': True, 'max_lines': 100},
+        },
+    })
+    cache = DistributionCache('rolling', distribution_file_data=dist_file_data, config=base_cfg)
+
+    t_text, t_meta = truncate_doc_with_metadata(doc_185, 100)
+    rel_entry = {
+        'version': '1.0.0-1',
+        'package.xml': pkg_xml,
+        'README.md': t_text,
+        'CHANGELOG.rst': doc_40,
+    }
+    set_truncation_entry(rel_entry, 'README.md', t_meta)
+    cache.release_resources['my_pkg'] = rel_entry
+
+    rc = SourceRepositoryCache.from_ref('deadbeef')
+    rc.set_readme(t_text)
+    rc.set_metadata_truncation('readme', t_meta)
+    rc.set_contributing(doc_40)
+    rc.add('my_pkg', 'src/my_pkg', pkg_xml, 'package.xml')
+    rc.add('my_pkg', 'src/my_pkg', t_text, 'README.md')
+    rc.set_resource_truncation('my_pkg', 'README.md', t_meta)
+    rc.add('my_pkg', 'src/my_pkg', doc_40, 'CHANGELOG.rst')
+    cache.source_repo_resources['my_repo'] = rc
+
+    # 1. Downsizing max_lines (100 -> 50) re-truncates in place preserving total_lines=185 and keeps repo
+    down_cfg = CacheConfig({
+        'release_package_resources': {
+            'package.xml': True,
+            'README.md': {'enabled': True, 'max_lines': 50},
+            'CHANGELOG.rst': {'enabled': True, 'max_lines': 50},
+        },
+        'source_package_resources': {
+            'package.xml': True,
+            'README.md': {'enabled': True, 'max_lines': 50},
+            'CHANGELOG.rst': {'enabled': True, 'max_lines': 50},
+        },
+        'source_repo_metadata': {
+            'readme': {'enabled': True, 'max_lines': 50},
+            'contributing': {'enabled': True, 'max_lines': 50},
+        },
+    })
+    cache.apply_config(down_cfg)
+    assert cache.release_resources['my_pkg']['README.md'].splitlines() == [f'Line {i}' for i in range(1, 51)]
+    assert cache.release_resources['my_pkg']['_truncation'] == {'README.md': {'kept_lines': 50, 'total_lines': 185}}
+    assert cache.release_resources['my_pkg']['CHANGELOG.rst'] == doc_40
+    assert 'my_repo' in cache.source_repo_resources
+    kept_rc = cache.source_repo_resources['my_repo']
+    assert kept_rc.readme().splitlines() == [f'Line {i}' for i in range(1, 51)]
+    assert kept_rc.get_metadata_truncation('readme') == {'kept_lines': 50, 'total_lines': 185}
+    assert kept_rc['my_pkg']['README.md'].splitlines() == [f'Line {i}' for i in range(1, 51)]
+    assert kept_rc.get_resource_truncation('my_pkg', 'README.md') == {'kept_lines': 50, 'total_lines': 185}
+    assert kept_rc['my_pkg']['CHANGELOG.rst'] == doc_40
+    assert kept_rc.contributing() == doc_40
+
+    # 2. Upsizing ONLY untruncated CHANGELOG.rst/contributing (50 -> 200) keeps everything without invalidation
+    up_untrunc_cfg = CacheConfig({
+        'release_package_resources': {
+            'package.xml': True,
+            'README.md': {'enabled': True, 'max_lines': 50},
+            'CHANGELOG.rst': {'enabled': True, 'max_lines': 200},
+        },
+        'source_package_resources': {
+            'package.xml': True,
+            'README.md': {'enabled': True, 'max_lines': 50},
+            'CHANGELOG.rst': {'enabled': True, 'max_lines': 200},
+        },
+        'source_repo_metadata': {
+            'readme': {'enabled': True, 'max_lines': 50},
+            'contributing': {'enabled': True, 'max_lines': 200},
+        },
+    })
+    cache.apply_config(up_untrunc_cfg)
+    assert cache.release_resources['my_pkg']['CHANGELOG.rst'] == doc_40
+    assert 'my_repo' in cache.source_repo_resources
+    assert cache.source_repo_resources['my_repo'].contributing() == doc_40
+    assert cache.source_repo_resources['my_repo']['my_pkg']['CHANGELOG.rst'] == doc_40
+
+    # 3. Disabling a truncated resource/metadata prunes its key from _truncation and removes empty _truncation
+    disable_cfg = CacheConfig({
+        'release_package_resources': {
+            'package.xml': True,
+            'README.md': False,
+            'CHANGELOG.rst': {'enabled': True, 'max_lines': 200},
+        },
+        'source_package_resources': {
+            'package.xml': True,
+            'README.md': False,
+            'CHANGELOG.rst': {'enabled': True, 'max_lines': 200},
+        },
+        'source_repo_metadata': {
+            'readme': False,
+            'contributing': {'enabled': True, 'max_lines': 200},
+        },
+    })
+    cache.apply_config(disable_cfg)
+    assert 'README.md' not in cache.release_resources['my_pkg']
+    assert '_truncation' not in cache.release_resources['my_pkg']
+    assert 'my_repo' in cache.source_repo_resources
+    assert '_readme' not in cache.source_repo_resources['my_repo']._data
+    assert '_truncation' not in cache.source_repo_resources['my_repo']._data
+    assert 'README.md' not in cache.source_repo_resources['my_repo']['my_pkg']
+    assert '_truncation' not in cache.source_repo_resources['my_repo']['my_pkg']
+
+    # 4. Upsizing a truncated source doc (README.md or repo readme) to None invalidates source_repo_resources
+    cache_up = DistributionCache('rolling', distribution_file_data=dist_file_data, config=base_cfg)
+    rc_up = SourceRepositoryCache.from_ref('deadbeef')
+    rc_up.set_readme(t_text)
+    rc_up.set_metadata_truncation('readme', t_meta)
+    rc_up.add('my_pkg', 'src/my_pkg', pkg_xml, 'package.xml')
+    cache_up.source_repo_resources['my_repo'] = rc_up
+    cache_up.apply_config(CacheConfig({
+        'source_package_resources': {'package.xml': True},
+        'source_repo_metadata': {'readme': {'enabled': True, 'max_lines': None}},
+    }))
+    assert cache_up.source_repo_resources == {}
+
+    # 5. V3 cache without 'config' (inferred config, no provenance) invalidates string docs on upsize
+    no_cfg_v3 = {
+        'type': 'cache',
+        'version': 3,
+        'name': 'rolling',
+        'distribution_file': dist_file_data,
+        'release_resources': {
+            'my_pkg': {'version': '1.0.0-1', 'package.xml': pkg_xml, 'README.md': doc_40},
+        },
+        'source_repo_resources': {
+            'my_repo': {
+                '_ref': 'deadbeef',
+                'my_pkg': {'package_path': 'src/my_pkg', 'package.xml': pkg_xml, 'README.md': doc_40},
+            },
+        },
+    }
+    inferred_cache = DistributionCache('rolling', data=no_cfg_v3)
+    inferred_cache.apply_config(CacheConfig({
+        'release_package_resources': {'package.xml': True, 'README.md': {'enabled': True, 'max_lines': 200}},
+        'source_package_resources': {'package.xml': True, 'README.md': {'enabled': True, 'max_lines': 200}},
+    }))
+    assert 'README.md' not in inferred_cache.release_resources['my_pkg']
+    assert inferred_cache.source_repo_resources == {}
+
+
+def test_yaml_aliasing_identical_truncated_docs_with_different_total_lines():
+    from jsonschema import Draft202012Validator
+    from rosdistro.distribution_cache import CacheConfig
+    from rosdistro.manifest_provider.cache import CachedManifestProvider, CachedSourceManifestProvider
+    from rosdistro.release_repository_specification import ReleaseRepositorySpecification
+    from rosdistro.source_repository_specification import SourceRepositorySpecification
+
+    shared_prefix = [f'Shared documentation line {i:03d} with enough text for alias threshold' for i in range(1, 101)]
+    rel_doc = '\n'.join(shared_prefix + [f'Release extra {i}' for i in range(101, 151)])  # 150 lines
+    src_doc = '\n'.join(shared_prefix + [f'Source extra {i}' for i in range(101, 201)])   # 200 lines
+
+    pkg_xml = '<package format="2"><name>my_pkg</name><version>1.0.0</version><description>d</description><maintainer email="a@b.c">a</maintainer><license>BSD</license></package>'
+    dist_file_data = _sample_dist_file_data()
+    cache = DistributionCache(
+        'rolling',
+        distribution_file_data=dist_file_data,
+        config=CacheConfig({
+            'release_package_resources': {'package.xml': True, 'README.md': {'enabled': True, 'max_lines': 100}},
+            'source_package_resources': {'package.xml': True, 'README.md': {'enabled': True, 'max_lines': 100}},
+            'yaml_alias_min_length': 50,
+        }),
+    )
+
+    rel_repo = ReleaseRepositorySpecification('my_repo', dist_file_data['repositories']['my_repo']['release'])
+    src_repo = SourceRepositorySpecification('my_repo', dist_file_data['repositories']['my_repo']['source'])
+
+    rel_mp = CachedManifestProvider(
+        cache,
+        [lambda d, r, p, fp='package.xml': {'package.xml': pkg_xml, 'README.md': rel_doc}.get(fp)],
+    )
+    rel_mp.fetch_many('rolling', rel_repo, 'my_pkg', ('package.xml', 'README.md'))
+
+    def raw_src_mp(repo, filepaths=None, metadata=None):
+        rc = SourceRepositoryCache.from_ref('deadbeef')
+        rc.add('my_pkg', 'src/my_pkg', pkg_xml, 'package.xml')
+        rc.add('my_pkg', 'src/my_pkg', src_doc, 'README.md')
+        return rc
+
+    CachedSourceManifestProvider(cache, [raw_src_mp])(src_repo)
+
+    rel_str = cache.release_resources['my_pkg']['README.md']
+    src_str = cache.source_repo_resources['my_repo']['my_pkg']['README.md']
+    assert rel_str is src_str
+    assert cache.release_resources['my_pkg']['_truncation'] == {
+        'README.md': {'kept_lines': 100, 'total_lines': 150},
+    }
+    assert cache.source_repo_resources['my_repo'].get_resource_truncation('my_pkg', 'README.md') == {
+        'kept_lines': 100, 'total_lines': 200,
+    }
+
+    dumped = yaml.dump(cache.get_data(version=3), Dumper=CacheYamlDumper.with_min_length(50))
+    assert '&id' in dumped
+    assert '*id' in dumped
+    reloaded = yaml.safe_load(dumped)
+    Draft202012Validator(_load_schema()).validate(reloaded)
+    assert reloaded['release_resources']['my_pkg']['_truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 150}
+    assert reloaded['source_repo_resources']['my_repo']['my_pkg']['_truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 200}
 
 
 

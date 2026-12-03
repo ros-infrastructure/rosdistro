@@ -35,6 +35,12 @@ from datetime import datetime
 
 import yaml
 
+from .manifest_provider.sanitize import (
+    TRUNCATION_KEY,
+    get_truncation_entry,
+    set_truncation_entry,
+)
+
 
 _PATH_LIST_KEYS = ('launch_files', 'msg_files', 'srv_files', 'action_files')
 _PATH_MAP_KEYS = (
@@ -173,6 +179,12 @@ class SourceRepositoryCache(object):
             return data
         if isinstance(self._data.get('_last_update_time'), datetime):
             self._data['_last_update_time'] = self._data['_last_update_time'].isoformat()
+        if isinstance(self._data.get(TRUNCATION_KEY), dict) and not self._data[TRUNCATION_KEY]:
+            del self._data[TRUNCATION_KEY]
+        for pkg_name in self._package_names:
+            pkg_data = self._data.get(pkg_name)
+            if isinstance(pkg_data, dict) and isinstance(pkg_data.get(TRUNCATION_KEY), dict) and not pkg_data[TRUNCATION_KEY]:
+                del pkg_data[TRUNCATION_KEY]
         return self._data
 
     @classmethod
@@ -198,12 +210,41 @@ class SourceRepositoryCache(object):
 
     def get_all_metadata(self):
         """
-        Return a dictionary of all repository metadata fields (excluding internal '_ref' and '_last_update_time').
+        Return a dictionary of all repository metadata fields (excluding internal '_ref', '_last_update_time', and '_truncation').
         """
         return {
             k[1:]: v for k, v in self._data.items()
-            if k.startswith('_') and k not in ('_ref', '_last_update_time')
+            if k.startswith('_') and k not in ('_ref', '_last_update_time', TRUNCATION_KEY)
         }
+
+    def get_metadata_truncation(self, key):
+        """
+        Return ``{'kept_lines': int, 'total_lines': int}`` if repository metadata *key* was truncated, else None.
+        """
+        meta_key = key if key.startswith('_') else '_' + key
+        return get_truncation_entry(self._data, meta_key)
+
+    def set_metadata_truncation(self, key, entry):
+        """
+        Set or clear structured truncation metadata for repository metadata *key*.
+        """
+        meta_key = key if key.startswith('_') else '_' + key
+        set_truncation_entry(self._data, meta_key, entry)
+
+    def get_resource_truncation(self, package_name, filepath):
+        """
+        Return ``{'kept_lines': int, 'total_lines': int}`` if package resource *filepath* was truncated, else None.
+        """
+        if package_name not in self._package_names:
+            return None
+        return get_truncation_entry(self._data[package_name], filepath)
+
+    def set_resource_truncation(self, package_name, filepath, entry):
+        """
+        Set or clear structured truncation metadata for package resource *filepath*.
+        """
+        if package_name in self._package_names:
+            set_truncation_entry(self._data[package_name], filepath, entry)
 
     def stars(self):
         """

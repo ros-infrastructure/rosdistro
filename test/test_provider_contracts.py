@@ -700,8 +700,12 @@ def test_root_doc_max_lines_truncation_and_apply_config_invalidation():
         # Default extended config truncates root docs at 100 lines
         c_default = DistributionCache('rolling', distribution_file_data=dist_data, config=CacheConfig.extended())
         rc_default = CachedSourceManifestProvider(c_default, [tar_source_manifest_provider])(repo)
-        assert 'Truncated content at 100 of 120 lines' in rc_default.readme()
-        assert 'Truncated content at 100 of 120 lines' in rc_default.contributing()
+        assert 'Truncated content' not in rc_default.readme()
+        assert 'Truncated content' not in rc_default.contributing()
+        assert len(rc_default.readme().splitlines()) == 100
+        assert len(rc_default.contributing().splitlines()) == 100
+        assert rc_default.get_metadata_truncation('readme') == {'kept_lines': 100, 'total_lines': 120}
+        assert rc_default.get_metadata_truncation('contributing') == {'kept_lines': 100, 'total_lines': 120}
 
         # max_lines=150 preserves all 120 lines
         cfg_150 = CacheConfig({
@@ -713,6 +717,8 @@ def test_root_doc_max_lines_truncation_and_apply_config_invalidation():
         assert 'Truncated content' not in rc_150.readme()
         assert len(rc_150.readme().splitlines()) == 120
         assert len(rc_150.contributing().splitlines()) == 120
+        assert rc_150.get_metadata_truncation('readme') is None
+        assert '_truncation' not in rc_150.get_data(version=3)
 
         # max_lines=None preserves all 120 lines without truncation
         cfg_none = CacheConfig({
@@ -723,6 +729,7 @@ def test_root_doc_max_lines_truncation_and_apply_config_invalidation():
         rc_none = CachedSourceManifestProvider(c_none, [tar_source_manifest_provider])(repo)
         assert 'Truncated content' not in rc_none.readme()
         assert len(rc_none.readme().splitlines()) == 120
+        assert rc_none.get_metadata_truncation('readme') is None
 
     # Changing source_repo_metadata.<key>.max_lines in apply_config invalidates source cache
     assert 'my_repo' in c_default.source_repo_resources
