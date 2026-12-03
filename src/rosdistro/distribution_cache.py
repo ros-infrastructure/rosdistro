@@ -43,6 +43,13 @@ from . import logger
 from .cache_profiler import trace_operation, trace_span
 from .distribution_file import create_distribution_file
 from .fetch_reporter import report_fetch
+from .manifest_provider.sanitize import (
+    DOC_METADATA_KEYS,
+    TRUNCATION_KEY,
+    get_truncation_entry,
+    set_truncation_entry,
+    truncate_doc_with_metadata,
+)
 from .package import Package
 from .rate_limiter import (
     HostRateLimitError,
@@ -137,6 +144,40 @@ def _age_seconds(timestamp, now=None):
     else:
         current = now.astimezone().replace(tzinfo=None)
     return (current - timestamp).total_seconds()
+
+
+def _max_lines_decreased(old_max, new_max):
+    return new_max is not None and (old_max is None or new_max < old_max)
+
+
+def _max_lines_increased(old_max, new_max):
+    return old_max is not None and (new_max is None or new_max > old_max)
+
+
+def _prune_truncation_map(container):
+    if not isinstance(container, dict):
+        return
+    trunc_map = container.get(TRUNCATION_KEY)
+    if isinstance(trunc_map, dict):
+        for t_key in list(trunc_map.keys()):
+            if t_key not in container or container.get(t_key) is None:
+                del trunc_map[t_key]
+        if not trunc_map:
+            del container[TRUNCATION_KEY]
+    elif TRUNCATION_KEY in container:
+        del container[TRUNCATION_KEY]
+
+
+def _downsize_doc_entry(container, key, new_max):
+    val = container.get(key)
+    if isinstance(val, str):
+        new_val, new_trunc = truncate_doc_with_metadata(
+            val,
+            max_length=new_max,
+            existing_truncation=get_truncation_entry(container, key),
+        )
+        container[key] = new_val
+        set_truncation_entry(container, key, new_trunc)
 
 
 class ResourceNotCrawledError(KeyError):
@@ -486,7 +527,7 @@ class CacheConfig(dict):
         for pkg_data in (data.get('release_resources') or {}).values():
             if isinstance(pkg_data, dict):
                 for res_key in pkg_data:
-                    if res_key != 'version':
+                    if res_key not in ('version', TRUNCATION_KEY):
                         cfg['release_package_resources'][res_key] = _normalize_resource_entry(
                             res_key, True, cls.DEFAULT_DOC_MAX_LINES
                         )
@@ -495,11 +536,11 @@ class CacheConfig(dict):
             if isinstance(raw_repo, dict):
                 for k, v in raw_repo.items():
                     if k.startswith('_'):
-                        if k not in ('_ref', '_last_update_time'):
+                        if k not in ('_ref', '_last_update_time', TRUNCATION_KEY):
                             cfg['source_repo_metadata'][k[1:]] = {'enabled': True}
                     elif isinstance(v, dict):
                         for res_key in v:
-                            if res_key != 'package_path':
+                            if res_key not in ('package_path', TRUNCATION_KEY):
                                 cfg['source_package_resources'][res_key] = _normalize_resource_entry(
                                     res_key, True, cls.DEFAULT_DOC_MAX_LINES
                                 )
@@ -687,6 +728,12 @@ class DistributionCache(object):
         self._lock = threading.RLock()
         self.distribution_file.source_packages = self.get_source_packages()
 
+        self._config_inferred = (
+            inbound_version == 3
+            and config is None
+            and data is not None
+            and not isinstance(data.get('config'), dict)
+        )
         if config is not None:
             self.config = CacheConfig.from_input(config)
         elif data is not None:
@@ -704,6 +751,7 @@ class DistributionCache(object):
         self.__dict__.setdefault('distribution_type', None)
         self.__dict__.setdefault('distribution_status', None)
         self.__dict__.setdefault('python_version', None)
+        self.__dict__.setdefault('_config_inferred', False)
         self._lock = threading.RLock()
 
     def set_distribution_metadata(
@@ -817,6 +865,28 @@ class DistributionCache(object):
             return False
         return True
 
+    @staticmethod
+    def _source_repo_needs_recrawl(
+        repo_cache, config_has_provenance, increased_res, increased_meta,
+    ):
+        for m in increased_meta:
+            meta_key = '_' + m
+            val = repo_cache._data.get(meta_key)
+            if isinstance(val, str) and (
+                not config_has_provenance or get_truncation_entry(repo_cache._data, meta_key) is not None
+            ):
+                return True
+        for pkg_name, pkg_entry in repo_cache._data.items():
+            if pkg_name.startswith('_') or not isinstance(pkg_entry, dict):
+                continue
+            for r in increased_res:
+                val = pkg_entry.get(r)
+                if isinstance(val, str) and (
+                    not config_has_provenance or get_truncation_entry(pkg_entry, r) is not None
+                ):
+                    return True
+        return False
+
     def apply_config(self, new_config):
         """Apply a new CacheConfig to an existing (warm) cache, invalidating or stripping
         entries whose configuration changed so subsequent generation fetches newly enabled
@@ -824,24 +894,37 @@ class DistributionCache(object):
         """
         new_cfg = CacheConfig.from_input(new_config)
         old_cfg = self.config
+        config_has_provenance = not getattr(self, '_config_inferred', False)
 
         # Reconcile release_resources
         enabled_rel = set(new_cfg.enabled_release_resources())
-        resized_rel = {
-            r for r in enabled_rel
-            if r not in NO_MAX_LINES_RESOURCES and (
-                not old_cfg.is_release_resource_enabled(r) or
-                old_cfg.get_release_resource_max_lines(r) != new_cfg.get_release_resource_max_lines(r)
-            )
-        }
         for pkg_data in self.release_resources.values():
             if not isinstance(pkg_data, dict):
                 continue
             for key in list(pkg_data.keys()):
-                if key == 'version':
+                if key in ('version', TRUNCATION_KEY):
                     continue
-                if key not in enabled_rel or key in resized_rel:
+                if key not in enabled_rel:
                     del pkg_data[key]
+                    set_truncation_entry(pkg_data, key, None)
+                    continue
+                if key in NO_MAX_LINES_RESOURCES:
+                    continue
+                if not old_cfg.is_release_resource_enabled(key):
+                    del pkg_data[key]
+                    set_truncation_entry(pkg_data, key, None)
+                    continue
+                old_max = old_cfg.get_release_resource_max_lines(key)
+                new_max = new_cfg.get_release_resource_max_lines(key)
+                if _max_lines_decreased(old_max, new_max):
+                    _downsize_doc_entry(pkg_data, key, new_max)
+                elif _max_lines_increased(old_max, new_max):
+                    if isinstance(pkg_data[key], str) and (
+                        not config_has_provenance or get_truncation_entry(pkg_data, key) is not None
+                    ):
+                        del pkg_data[key]
+                        set_truncation_entry(pkg_data, key, None)
+            _prune_truncation_map(pkg_data)
 
         # Reconcile source_repo_resources
         if not new_cfg.has_any_source_enabled():
@@ -850,23 +933,17 @@ class DistributionCache(object):
         else:
             enabled_src_res = set(new_cfg.enabled_source_resources())
             enabled_src_meta = set(new_cfg.enabled_source_metadata())
-            need_recrawl = any(
-                not old_cfg.is_source_resource_enabled(r) or (
-                    r not in NO_MAX_LINES_RESOURCES and
-                    old_cfg.get_source_resource_max_lines(r) != new_cfg.get_source_resource_max_lines(r)
-                )
-                for r in enabled_src_res
+            has_newly_enabled = any(
+                not old_cfg.is_source_resource_enabled(r) for r in enabled_src_res
             ) or any(
-                not old_cfg.is_source_metadata_enabled(m)
-                or old_cfg.get_source_metadata_max_lines(m) != new_cfg.get_source_metadata_max_lines(m)
-                for m in enabled_src_meta
+                not old_cfg.is_source_metadata_enabled(m) for m in enabled_src_meta
             )
             if not new_cfg.fallback_src_to_doc:
                 for repo_name in list(self.failed_source_repos.keys()):
                     repo_entry = self.distribution_file.repositories.get(repo_name)
                     if repo_entry is None or repo_entry.source_repository is None:
                         del self.failed_source_repos[repo_name]
-            if need_recrawl:
+            if has_newly_enabled:
                 self.source_repo_resources = {}
             else:
                 if not new_cfg.fallback_src_to_doc:
@@ -874,16 +951,59 @@ class DistributionCache(object):
                         repo_entry = self.distribution_file.repositories.get(repo_name)
                         if repo_entry is None or repo_entry.source_repository is None:
                             del self.source_repo_resources[repo_name]
-                for repo_cache in self.source_repo_resources.values():
+
+                decreased_res = {}
+                increased_res = set()
+                for r in enabled_src_res:
+                    if r in NO_MAX_LINES_RESOURCES:
+                        continue
+                    old_max = old_cfg.get_source_resource_max_lines(r)
+                    new_max = new_cfg.get_source_resource_max_lines(r)
+                    if _max_lines_decreased(old_max, new_max):
+                        decreased_res[r] = new_max
+                    elif _max_lines_increased(old_max, new_max):
+                        increased_res.add(r)
+
+                decreased_meta = {}
+                increased_meta = set()
+                for m in enabled_src_meta:
+                    if m not in DOC_METADATA_KEYS:
+                        continue
+                    old_max = old_cfg.get_source_metadata_max_lines(m)
+                    new_max = new_cfg.get_source_metadata_max_lines(m)
+                    if _max_lines_decreased(old_max, new_max):
+                        decreased_meta[m] = new_max
+                    elif _max_lines_increased(old_max, new_max):
+                        increased_meta.add(m)
+
+                for repo_name in list(self.source_repo_resources.keys()):
+                    repo_cache = self.source_repo_resources[repo_name]
+                    if self._source_repo_needs_recrawl(
+                        repo_cache, config_has_provenance, increased_res, increased_meta,
+                    ):
+                        del self.source_repo_resources[repo_name]
+                        continue
+
+                    for m, new_max in decreased_meta.items():
+                        _downsize_doc_entry(repo_cache._data, '_' + m, new_max)
+
                     for key in list(repo_cache._data.keys()):
                         if key.startswith('_'):
-                            if key not in ('_ref', '_last_update_time') and key[1:] not in enabled_src_meta:
+                            if key not in ('_ref', '_last_update_time', TRUNCATION_KEY) and key[1:] not in enabled_src_meta:
                                 del repo_cache._data[key]
+                                set_truncation_entry(repo_cache._data, key, None)
                         elif isinstance(repo_cache._data[key], dict):
                             pkg_entry = repo_cache._data[key]
                             for res_key in list(pkg_entry.keys()):
-                                if res_key != 'package_path' and res_key not in enabled_src_res:
+                                if res_key in ('package_path', TRUNCATION_KEY):
+                                    continue
+                                if res_key not in enabled_src_res:
                                     del pkg_entry[res_key]
+                                    set_truncation_entry(pkg_entry, res_key, None)
+                                elif res_key in decreased_res:
+                                    _downsize_doc_entry(pkg_entry, res_key, decreased_res[res_key])
+                            _prune_truncation_map(pkg_entry)
+                    _prune_truncation_map(repo_cache._data)
 
         if not new_cfg['rosdep']['enabled'] or (
             old_cfg['rosdep'].get('sources') != new_cfg['rosdep'].get('sources')
@@ -891,6 +1011,7 @@ class DistributionCache(object):
             self.rosdep_resources = {}
 
         self.distribution_file.source_packages = self.get_source_packages()
+        self._config_inferred = False
         self.config = new_cfg
 
     @property
@@ -1027,6 +1148,9 @@ class DistributionCache(object):
             data['python_version'] = self.python_version
         data['config'] = self.config.to_dict()
         data['distribution_file'] = self._distribution_file_data
+        for pkg_data in self.release_resources.values():
+            if isinstance(pkg_data, dict) and isinstance(pkg_data.get(TRUNCATION_KEY), dict) and not pkg_data[TRUNCATION_KEY]:
+                del pkg_data[TRUNCATION_KEY]
         data['release_resources'] = self.release_resources
         data['source_repo_resources'] = dict([
             (repo_name, repo_cache.get_data(version=3))
