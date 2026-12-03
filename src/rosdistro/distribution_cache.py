@@ -155,6 +155,7 @@ NO_MAX_LINES_RESOURCES = (
     'srv_definitions',
     'action_definitions',
     'plugin_definitions',
+    'launch_summaries',
 )
 
 
@@ -250,6 +251,7 @@ class CacheConfig(dict):
         'srv_definitions',
         'action_definitions',
         'plugin_definitions',
+        'launch_summaries',
     )
     DEFAULT_REPO_METADATA = (
         'stars',

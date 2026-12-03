@@ -308,6 +308,122 @@
         ]
       }
     },
+    "launch_arg": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "default": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "choices": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "launch_node": {
+      "type": "object",
+      "properties": {
+        "package": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "executable": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "launch_summary": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "type": "string",
+          "enum": [
+            "python",
+            "xml",
+            "yaml"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/launch_arg"
+          }
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/launch_node"
+          }
+        },
+        "includes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "format",
+        "args",
+        "nodes",
+        "includes"
+      ],
+      "additionalProperties": false
+    },
+    "launch_summary_map": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/launch_summary"
+      }
+    },
     "package_resources": {
       "type": "object",
       "additionalProperties": {
@@ -399,6 +515,10 @@
         "plugin_definitions": {
           "$ref": "#/$defs/file_content_map",
           "description": "Mapping of relative pluginlib XML file paths referenced by package.xml <export>/*[@plugin] to their full sanitized XML contents"
+        },
+        "launch_summaries": {
+          "$ref": "#/$defs/launch_summary_map",
+          "description": "Mapping of relative launch file paths within the package to statically parsed launch summaries; unreadable, non-UTF-8, or syntactically invalid launch files are omitted"
         },
         "version": {
           "type": "string",
