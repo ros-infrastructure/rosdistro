@@ -259,11 +259,38 @@
             "string",
             "null"
           ]
+        },
+        "_truncation": {
+          "$ref": "#/$defs/truncation_map"
         }
       },
       "required": [
         "_ref"
       ]
+    },
+    "truncation_entry": {
+      "type": "object",
+      "properties": {
+        "kept_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_lines": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "kept_lines",
+        "total_lines"
+      ],
+      "additionalProperties": false
+    },
+    "truncation_map": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/truncation_entry"
+      }
     },
     "failed_repo_entry": {
       "type": "object",
@@ -523,6 +550,10 @@
         "version": {
           "type": "string",
           "description": "The release version of the package"
+        },
+        "_truncation": {
+          "$ref": "#/$defs/truncation_map",
+          "description": "Structured metadata for any line-truncated package resources"
         }
       }
     }

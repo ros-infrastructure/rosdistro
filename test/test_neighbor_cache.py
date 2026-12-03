@@ -16,6 +16,7 @@ from rosdistro.distribution_cache_generator import (
     generate_distribution_caches,
 )
 from rosdistro.manifest_provider.cache import sanitize_and_truncate_docs
+from rosdistro.manifest_provider.sanitize import set_truncation_entry, truncate_doc_with_metadata
 from rosdistro.source_repository_cache import SourceRepositoryCache
 
 from . import path_to_url
@@ -454,12 +455,15 @@ def test_release_strict_rejections_different_tag_version_url_type_and_max_lines(
         config=neighbor_cfg,
     )
     for pkg_name, ver in (('pkg_tag', '1.0.0-1'), ('pkg_ver', '1.0.0-1'), ('pkg_url', '1.0.0-1'), ('pkg_same', '1.0.0-1')):
-        neighbor.release_resources[pkg_name] = {
+        readme_text, readme_trunc = truncate_doc_with_metadata(long_readme, 50)
+        pkg_entry = {
             'version': ver,
             'package.xml': _pkg_xml(pkg_name, ver.split('-')[0]),
-            'README.md': sanitize_and_truncate_docs(long_readme, 50),
+            'README.md': readme_text,
             'CHANGELOG.rst': 'neighbor changelog',
         }
+        set_truncation_entry(pkg_entry, 'README.md', readme_trunc)
+        neighbor.release_resources[pkg_name] = pkg_entry
     (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(neighbor.get_data(version=3)))
 
     release_map = {
@@ -504,12 +508,15 @@ def test_release_strict_rejections_different_tag_version_url_type_and_max_lines(
     assert ('pkg_same', 'package.xml') not in called_pkg_files
     assert ('pkg_same', 'CHANGELOG.rst') not in called_pkg_files
     assert ('pkg_same', 'README.md') in called_pkg_files
-    assert 'Truncated content at 100 of 120 lines' in caches['distro_b'].release_resources['pkg_same']['README.md']
+    pkg_same_entry = caches['distro_b'].release_resources['pkg_same']
+    assert 'Truncated content' not in pkg_same_entry['README.md']
+    assert len(pkg_same_entry['README.md'].splitlines()) == 100
+    assert pkg_same_entry['_truncation'] == {'README.md': {'kept_lines': 100, 'total_lines': 120}}
 
 
-def test_release_max_lines_smaller_target_also_rejected_to_preserve_exact_line_count(tmp_path, monkeypatch):
-    """If neighbor truncated 120 lines to 100, target wanting 50 MUST NOT re-truncate neighbor's
-    output (which would say 'at 50 of 100 lines' instead of 'at 50 of 120 lines').
+def test_release_max_lines_smaller_target_projects_preserving_total_lines(tmp_path, monkeypatch):
+    """If neighbor has structured truncation metadata (100 of 120 lines), target wanting 50
+    projects locally without refetching and preserves total_lines=120.
     """
     monkeypatch.chdir(tmp_path)
     long_readme = '\n'.join(f'Line {i}' for i in range(1, 121))
@@ -521,11 +528,14 @@ def test_release_max_lines_smaller_target_also_rejected_to_preserve_exact_line_c
         distribution_file_data={'type': 'distribution', 'version': 2, 'repositories': repos},
         config=CacheConfig({'release_package_resources': {'README.md': {'max_lines': 100}}}),
     )
-    neighbor.release_resources['shared_pkg'] = {
+    trunc_text, trunc_meta = truncate_doc_with_metadata(long_readme, 100)
+    pkg_entry = {
         'version': '1.0.0-1',
         'package.xml': _pkg_xml('shared_pkg', '1.0.0'),
-        'README.md': sanitize_and_truncate_docs(long_readme, 100),
+        'README.md': trunc_text,
     }
+    set_truncation_entry(pkg_entry, 'README.md', trunc_meta)
+    neighbor.release_resources['shared_pkg'] = pkg_entry
     (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(neighbor.get_data(version=3)))
 
     release_map = {
@@ -540,8 +550,11 @@ def test_release_max_lines_smaller_target_also_rejected_to_preserve_exact_line_c
             config={'release_package_resources': {'README.md': {'max_lines': 50}}},
         )
 
-    assert {(c[3], c[4]) for c in rel_calls} == {('shared_pkg', 'README.md')}
-    assert 'Truncated content at 50 of 120 lines' in caches['distro_b'].release_resources['shared_pkg']['README.md']
+    assert rel_calls == []
+    projected = caches['distro_b'].release_resources['shared_pkg']
+    assert 'Truncated content' not in projected['README.md']
+    assert projected['README.md'].splitlines() == [f'Line {i}' for i in range(1, 51)]
+    assert projected['_truncation'] == {'README.md': {'kept_lines': 50, 'total_lines': 120}}
 
 
 def test_untruncated_neighbor_max_lines_none_truncates_identically_for_target(tmp_path, monkeypatch):
@@ -588,7 +601,14 @@ def test_untruncated_neighbor_max_lines_none_truncates_identically_for_target(tm
     assert src_calls == []
     expected = sanitize_and_truncate_docs(long_readme, 5)
     assert caches['distro_b'].release_resources['shared_pkg']['README.md'] == expected
+    assert caches['distro_b'].release_resources['shared_pkg']['_truncation'] == {
+        'README.md': {'kept_lines': 5, 'total_lines': 14},
+    }
     assert caches['distro_b'].source_repo_resources['shared_repo']['shared_pkg']['README.md'] == expected
+    assert caches['distro_b'].source_repo_resources['shared_repo'].get_resource_truncation('shared_pkg', 'README.md') == {
+        'kept_lines': 5,
+        'total_lines': 14,
+    }
 
 
 def test_expired_git_neighbor_verified_via_ls_remote_same_and_moved(tmp_path, monkeypatch):
@@ -1290,7 +1310,7 @@ def test_release_unversioned_or_corrupt_neighbor_entry_strictly_rejected(tmp_pat
     assert '<version>1.0.0</version>' in cache_b.release_resources['pkg_corrupt']['package.xml']
 
 
-def test_source_package_resource_max_lines_mismatch_rejected(tmp_path, monkeypatch):
+def test_source_package_resource_max_lines_upsize_rejected_downsize_projected(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     sha = '7' * 40
     long_readme = '\n'.join(f'Line {i}' for i in range(1, 121))
@@ -1298,7 +1318,16 @@ def test_source_package_resource_max_lines_mismatch_rejected(tmp_path, monkeypat
     index_path = _write_index_and_distros(tmp_path, {'distro_a': repos, 'distro_b': repos})
     index = get_index(path_to_url(index_path))
 
-    for neighbor_max, target_max in ((50, 100), (100, 50), (100, None)):
+    source_map = {
+        ('git', 'https://github.com/org/shared.git', 'main'): _make_source_repo_cache(
+            sha, readme=long_readme, changelog=None, stars=None, description=None,
+            tags=None, last_commit_time=None, contributing=None, root_readme=None,
+            include_assets=False,
+        ),
+    }
+
+    # 1. Upsizing (50 -> 100, 100 -> None) MUST reject neighbor and re-fetch
+    for neighbor_max, target_max in ((50, 100), (100, None)):
         neighbor_cfg = CacheConfig({
             'source_package_resources': {'package.xml': True, 'README.md': {'max_lines': neighbor_max}},
         })
@@ -1314,19 +1343,16 @@ def test_source_package_resource_max_lines_mismatch_rejected(tmp_path, monkeypat
             'version': '1.0.0-1',
             'package.xml': _pkg_xml('shared_pkg', '1.0.0'),
         }
-        neighbor.source_repo_resources['shared_repo'] = _make_source_repo_cache(
-            sha, readme=sanitize_and_truncate_docs(long_readme, neighbor_max),
+        trunc_readme, trunc_meta = truncate_doc_with_metadata(long_readme, neighbor_max)
+        rc = _make_source_repo_cache(
+            sha, readme=trunc_readme,
             changelog=None, stars=None, description=None, tags=None,
             last_commit_time=None, contributing=None, root_readme=None,
             include_assets=False, last_update_time=datetime.datetime.now(),
         )
-        source_map = {
-            ('git', 'https://github.com/org/shared.git', 'main'): _make_source_repo_cache(
-                sha, readme=long_readme, changelog=None, stars=None, description=None,
-                tags=None, last_commit_time=None, contributing=None, root_readme=None,
-                include_assets=False,
-            ),
-        }
+        rc.set_resource_truncation('shared_pkg', 'README.md', trunc_meta)
+        neighbor.source_repo_resources['shared_repo'] = rc
+
         fake_rel, fake_src, _, src_calls = _make_fake_providers({}, source_map)
         with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]), \
              patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src]):
@@ -1338,6 +1364,41 @@ def test_source_package_resource_max_lines_mismatch_rejected(tmp_path, monkeypat
         assert cache_b.source_repo_resources['shared_repo']['shared_pkg']['README.md'] == (
             sanitize_and_truncate_docs(long_readme, target_max)
         )
+
+    # 2. Downsizing (100 -> 50) with structured _truncation projects locally preserving total_lines=120
+    neighbor_100 = DistributionCache(
+        'distro_a',
+        distribution_file_data={'type': 'distribution', 'version': 2, 'repositories': repos},
+        config=CacheConfig({
+            'source_package_resources': {'package.xml': True, 'README.md': {'max_lines': 100}},
+        }),
+    )
+    neighbor_100.release_resources['shared_pkg'] = {
+        'version': '1.0.0-1',
+        'package.xml': _pkg_xml('shared_pkg', '1.0.0'),
+    }
+    readme_100, trunc_100 = truncate_doc_with_metadata(long_readme, 100)
+    rc_100 = _make_source_repo_cache(
+        sha, readme=readme_100,
+        changelog=None, stars=None, description=None, tags=None,
+        last_commit_time=None, contributing=None, root_readme=None,
+        include_assets=False, last_update_time=datetime.datetime.now(),
+    )
+    rc_100.set_resource_truncation('shared_pkg', 'README.md', trunc_100)
+    neighbor_100.source_repo_resources['shared_repo'] = rc_100
+
+    fake_rel2, fake_src2, _, src_calls2 = _make_fake_providers({}, source_map)
+    with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel2]), \
+         patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src2]):
+        cache_b_down = generate_distribution_cache(
+            index, 'distro_b', preclean=False, ignore_local=True,
+            config=CacheConfig({'source_package_resources': {'package.xml': True, 'README.md': {'max_lines': 50}}}),
+            neighbor_caches={'distro_a': neighbor_100},
+        )
+    assert src_calls2 == []
+    src_b = cache_b_down.source_repo_resources['shared_repo']
+    assert src_b['shared_pkg']['README.md'] == sanitize_and_truncate_docs(long_readme, 50)
+    assert src_b.get_resource_truncation('shared_pkg', 'README.md') == {'kept_lines': 50, 'total_lines': 120}
 
 
 def test_cli_build_cache_reuses_neighbors_unless_preclean(tmp_path, monkeypatch):
@@ -1598,6 +1659,90 @@ def test_neighbor_cache_interface_definitions_copy_isolation_and_completeness(tm
     assert cache_b2.source_repo_resources['shared_repo'].msg_definitions('shared_pkg') == {
         'msg/Foo.msg': 'int32 refetched',
     }
+
+
+def test_source_metadata_max_lines_downsize_projected_and_upsize_rejected(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sha = '9' * 40
+    long_readme = '\n'.join(f'Readme {i}' for i in range(1, 186))
+    long_contrib = '\n'.join(f'Contrib {i}' for i in range(1, 161))
+    repos = {'shared_repo': _shared_repo_stanza()}
+    index_path = _write_index_and_distros(tmp_path, {'distro_a': repos, 'distro_b': repos})
+    index = get_index(path_to_url(index_path))
+
+    t_readme, m_readme = truncate_doc_with_metadata(long_readme, 100)
+    t_contrib, m_contrib = truncate_doc_with_metadata(long_contrib, 100)
+    neighbor = DistributionCache(
+        'distro_a',
+        distribution_file_data={'type': 'distribution', 'version': 2, 'repositories': repos},
+        config=CacheConfig({
+            'source_package_resources': {'package.xml': True},
+            'source_repo_metadata': {
+                'readme': {'enabled': True, 'max_lines': 100},
+                'contributing': {'enabled': True, 'max_lines': 100},
+            },
+        }),
+    )
+    neighbor.release_resources['shared_pkg'] = {
+        'version': '1.0.0-1', 'package.xml': _pkg_xml('shared_pkg', '1.0.0'),
+    }
+    rc = _make_source_repo_cache(
+        sha, readme=None, changelog=None, stars=None, description=None, tags=None,
+        last_commit_time=None, contributing=t_contrib, root_readme=t_readme,
+        include_assets=False, last_update_time=datetime.datetime.now(),
+    )
+    rc.set_metadata_truncation('readme', m_readme)
+    rc.set_metadata_truncation('contributing', m_contrib)
+    neighbor.source_repo_resources['shared_repo'] = rc
+
+    source_map = {
+        ('git', 'https://github.com/org/shared.git', 'main'): _make_source_repo_cache(
+            sha, readme=None, changelog=None, stars=None, description=None, tags=None,
+            last_commit_time=None, contributing=long_contrib, root_readme=long_readme,
+            include_assets=False,
+        ),
+    }
+
+    # 1. Downsizing repo metadata (100 -> 50) projects locally preserving total_lines=185 / 160
+    fake_rel, fake_src, _, src_calls = _make_fake_providers({}, source_map)
+    with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]), \
+         patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src]):
+        cache_down = generate_distribution_cache(
+            index, 'distro_b', preclean=False, ignore_local=True,
+            config={
+                'source_package_resources': {'package.xml': True},
+                'source_repo_metadata': {
+                    'readme': {'enabled': True, 'max_lines': 50},
+                    'contributing': {'enabled': True, 'max_lines': 50},
+                },
+            },
+            neighbor_caches={'distro_a': neighbor},
+        )
+    assert src_calls == []
+    down_rc = cache_down.source_repo_resources['shared_repo']
+    assert down_rc.readme().splitlines() == [f'Readme {i}' for i in range(1, 51)]
+    assert down_rc.contributing().splitlines() == [f'Contrib {i}' for i in range(1, 51)]
+    assert down_rc.get_metadata_truncation('readme') == {'kept_lines': 50, 'total_lines': 185}
+    assert down_rc.get_metadata_truncation('contributing') == {'kept_lines': 50, 'total_lines': 160}
+
+    # 2. Upsizing repo metadata (100 -> 150 or None) rejects neighbor and refetches
+    for target_max in (150, None):
+        fake_rel_up, fake_src_up, _, src_calls_up = _make_fake_providers({}, source_map)
+        with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel_up]), \
+             patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src_up]):
+            cache_up = generate_distribution_cache(
+                index, 'distro_b', preclean=False, ignore_local=True,
+                config={
+                    'source_package_resources': {'package.xml': True},
+                    'source_repo_metadata': {
+                        'readme': {'enabled': True, 'max_lines': target_max},
+                        'contributing': {'enabled': True, 'max_lines': target_max},
+                    },
+                },
+                neighbor_caches={'distro_a': neighbor},
+            )
+        assert len(src_calls_up) == 1
+        assert len(cache_up.source_repo_resources['shared_repo'].readme().splitlines()) == (150 if target_max else 185)
 
 
 

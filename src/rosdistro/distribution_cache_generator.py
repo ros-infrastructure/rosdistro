@@ -66,7 +66,13 @@ from .fetch_reporter import format_phase_summary, report_fetch
 from .manifest_provider.cache import (
     PACKAGE_ASSET_LIST_RESOURCES,
     PACKAGE_DICT_RESOURCES,
-    sanitize_and_truncate_docs,
+)
+from .manifest_provider.sanitize import (
+    DOC_METADATA_KEYS,
+    TRUNCATION_KEY,
+    get_truncation_entry,
+    set_truncation_entry,
+    truncate_doc_with_metadata,
 )
 from .rate_limiter import RateLimiter, get_active_rate_limiter, use_rate_limiter
 from .source_repository_cache import SourceRepositoryCache
@@ -133,7 +139,17 @@ def _effective_source_repo(dist_file, repo_name, fallback_src_to_doc):
     return repo_entry.doc_repository
 
 
-def _is_release_resource_compatible(source_config, target_config, pkg_name, repo, filepath, value):
+def _is_max_lines_projectable(source_max, target_max):
+    return (
+        source_max == target_max
+        or source_max is None
+        or (target_max is not None and target_max < source_max)
+    )
+
+
+def _is_release_resource_compatible(
+    source_config, target_config, pkg_name, repo, filepath, value
+):
     if not source_config.is_release_resource_enabled(filepath):
         return False
     if filepath == 'package.xml':
@@ -154,17 +170,23 @@ def _is_release_resource_compatible(source_config, target_config, pkg_name, repo
         return False
     source_max = source_config.get_release_resource_max_lines(filepath)
     target_max = target_config.get_release_resource_max_lines(filepath)
-    return source_max == target_max or source_max is None
+    return _is_max_lines_projectable(source_max, target_max)
 
 
-def _copy_release_resource_value(source_config, target_config, filepath, value):
+def _copy_release_resource_value(
+    source_config, target_config, filepath, value, existing_truncation=None
+):
     copied = copy.deepcopy(value)
     if isinstance(copied, str) and filepath not in NO_MAX_LINES_RESOURCES:
         source_max = source_config.get_release_resource_max_lines(filepath)
         target_max = target_config.get_release_resource_max_lines(filepath)
-        if source_max is None and target_max is not None:
-            copied = sanitize_and_truncate_docs(copied, max_length=target_max)
-    return copied
+        trunc_meta = copy.deepcopy(existing_truncation) if existing_truncation is not None else None
+        if target_max is not None and (source_max is None or target_max < source_max):
+            copied, trunc_meta = truncate_doc_with_metadata(
+                copied, max_length=target_max, existing_truncation=trunc_meta
+            )
+        return copied, trunc_meta
+    return copied, None
 
 
 def _is_source_config_compatible(source_config, target_config):
@@ -174,15 +196,16 @@ def _is_source_config_compatible(source_config, target_config):
         if res not in NO_MAX_LINES_RESOURCES:
             source_max = source_config.get_source_resource_max_lines(res)
             target_max = target_config.get_source_resource_max_lines(res)
-            if source_max != target_max and source_max is not None:
+            if not _is_max_lines_projectable(source_max, target_max):
                 return False
     for meta in target_config.enabled_source_metadata():
         if not source_config.is_source_metadata_enabled(meta):
             return False
-        source_max = source_config.get_source_metadata_max_lines(meta)
-        target_max = target_config.get_source_metadata_max_lines(meta)
-        if source_max != target_max:
-            return False
+        if meta in DOC_METADATA_KEYS:
+            source_max = source_config.get_source_metadata_max_lines(meta)
+            target_max = target_config.get_source_metadata_max_lines(meta)
+            if not _is_max_lines_projectable(source_max, target_max):
+                return False
     return True
 
 
@@ -220,24 +243,40 @@ def _project_source_repo_cache(source_cache, source_config, target_config, verif
 
     for key, val in source_cache._data.items():
         if key.startswith('_'):
-            if key in ('_ref', '_last_update_time'):
+            if key in ('_ref', '_last_update_time', TRUNCATION_KEY):
                 continue
             meta_name = key[1:]
             if meta_name not in enabled_metadata:
                 continue
-            new_data[key] = copy.deepcopy(val)
+            copied_meta = copy.deepcopy(val)
+            trunc_meta = None
+            if meta_name in DOC_METADATA_KEYS and isinstance(copied_meta, str):
+                trunc_meta = get_truncation_entry(source_cache._data, key)
+                source_max = source_config.get_source_metadata_max_lines(meta_name)
+                target_max = target_config.get_source_metadata_max_lines(meta_name)
+                if target_max is not None and (source_max is None or target_max < source_max):
+                    copied_meta, trunc_meta = truncate_doc_with_metadata(
+                        copied_meta, max_length=target_max, existing_truncation=trunc_meta
+                    )
+            new_data[key] = copied_meta
+            set_truncation_entry(new_data, key, trunc_meta)
         elif isinstance(val, dict):
             pkg_entry = {'package_path': val.get('package_path', '')}
             for res_key, res_val in val.items():
-                if res_key == 'package_path' or res_key not in enabled_resources:
+                if res_key in ('package_path', TRUNCATION_KEY) or res_key not in enabled_resources:
                     continue
                 copied_res = copy.deepcopy(res_val)
+                trunc_meta = None
                 if isinstance(copied_res, str) and res_key not in NO_MAX_LINES_RESOURCES:
+                    trunc_meta = get_truncation_entry(val, res_key)
                     source_max = source_config.get_source_resource_max_lines(res_key)
                     target_max = target_config.get_source_resource_max_lines(res_key)
-                    if source_max is None and target_max is not None:
-                        copied_res = sanitize_and_truncate_docs(copied_res, max_length=target_max)
+                    if target_max is not None and (source_max is None or target_max < source_max):
+                        copied_res, trunc_meta = truncate_doc_with_metadata(
+                            copied_res, max_length=target_max, existing_truncation=trunc_meta
+                        )
                 pkg_entry[res_key] = copied_res
+                set_truncation_entry(pkg_entry, res_key, trunc_meta)
             new_data[key] = pkg_entry
 
     return SourceRepositoryCache(new_data)
@@ -389,11 +428,11 @@ class _NeighborCachePool(object):
 
     def find_release_resource(self, exclude_dist_name, pkg_name, repo, filepath, target_config):
         if repo is None or repo.version is None:
-            return False, None, None
+            return False, None, None, None
         try:
             release_tag = repo.get_release_tag(pkg_name)
         except KeyError:
-            return False, None, None
+            return False, None, None, None
         with trace_operation('neighbor:lookup', target=pkg_name):
             for neighbor_dist, neighbor_cache in self._iter_neighbors(exclude_dist_name):
                 pkg_data = (neighbor_cache.release_resources or {}).get(pkg_name)
@@ -425,9 +464,13 @@ class _NeighborCachePool(object):
                     neighbor_cache.config, target_config, pkg_name, repo, filepath, val
                 ):
                     continue
-                copied = _copy_release_resource_value(neighbor_cache.config, target_config, filepath, val)
-                return True, copied, neighbor_dist
-        return False, None, None
+                existing_trunc = get_truncation_entry(pkg_data, filepath)
+                copied, trunc_meta = _copy_release_resource_value(
+                    neighbor_cache.config, target_config, filepath, val,
+                    existing_truncation=existing_trunc,
+                )
+                return True, copied, neighbor_dist, trunc_meta
+        return False, None, None, None
 
     def find_source_repo_cache(self, exclude_dist_name, target_repo, target_config):
         if target_repo is None or not target_repo.url:
@@ -555,29 +598,31 @@ def _resolve_fetch_status(info, content, resource_name):
     return 'provider', 'not_found'
 
 
+def _cleanup_failed_release_pkg(cache, has_release_cache_dict, pkg_name, drop_keys):
+    if has_release_cache_dict and pkg_name in cache.release_resources:
+        pkg_data = cache.release_resources[pkg_name]
+        pkg_data.pop('package.xml', None)
+        set_truncation_entry(pkg_data, 'package.xml', None)
+        for k in (drop_keys or ()):
+            pkg_data.pop(k, None)
+            set_truncation_entry(pkg_data, k, None)
+        if set(pkg_data.keys()) <= {'version'}:
+            del cache.release_resources[pkg_name]
+
+
 def _validate_release_package_xml(
     dist_name, pkg_name, repo, content, cache, has_release_cache_dict, errors, drop_keys=None,
 ):
     """Validate fetched package.xml; return False if missing/invalid so callers can stop."""
     if not content:
         errors.append('%s: missing package.xml file for package "%s"' % (dist_name, pkg_name))
-        if has_release_cache_dict and pkg_name in cache.release_resources:
-            cache.release_resources[pkg_name].pop('package.xml', None)
-            for k in (drop_keys or ()):
-                cache.release_resources[pkg_name].pop(k, None)
-            if set(cache.release_resources[pkg_name].keys()) <= {'version'}:
-                del cache.release_resources[pkg_name]
+        _cleanup_failed_release_pkg(cache, has_release_cache_dict, pkg_name, drop_keys)
         return False
     try:
         pkg = parse_package_string(content)
     except InvalidPackage as e:
         errors.append('%s: invalid package.xml file for package "%s": %s' % (dist_name, pkg_name, e))
-        if has_release_cache_dict and pkg_name in cache.release_resources:
-            cache.release_resources[pkg_name].pop('package.xml', None)
-            for k in (drop_keys or ()):
-                cache.release_resources[pkg_name].pop(k, None)
-            if set(cache.release_resources[pkg_name].keys()) <= {'version'}:
-                del cache.release_resources[pkg_name]
+        _cleanup_failed_release_pkg(cache, has_release_cache_dict, pkg_name, drop_keys)
         return False
     if not re.match(r'^%s(-[\dA-z~\+\.]+)?$' % re.escape(pkg.version), repo.version):
         errors.append(
@@ -640,7 +685,7 @@ def _fetch_release_package_resources(
             continue
 
         if neighbor_pool is not None and has_release_cache_dict:
-            found, copied_val, neighbor_dist = neighbor_pool.find_release_resource(
+            found, copied_val, neighbor_dist, copied_trunc = neighbor_pool.find_release_resource(
                 dist_name, pkg_name, repo, resource_name, cache_config
             )
             if found:
@@ -655,6 +700,7 @@ def _fetch_release_package_resources(
                     deferred_label=True,
                 ) as nspan:
                     cache.release_resources[pkg_name][resource_name] = copied_val
+                    set_truncation_entry(cache.release_resources[pkg_name], resource_name, copied_trunc)
                     if resource_name == 'package.xml':
                         content = dist.get_release_package_xml(pkg_name)
                     else:
@@ -795,11 +841,12 @@ def _fetch_release_resource(
         deferred_label=True,
     ) as fetch_span:
         if not was_cached and neighbor_pool is not None and has_release_cache_dict:
-            found, copied_val, neighbor_dist = neighbor_pool.find_release_resource(
+            found, copied_val, neighbor_dist, copied_trunc = neighbor_pool.find_release_resource(
                 dist_name, pkg_name, repo, resource_name, cache_config
             )
             if found:
                 cache.release_resources[pkg_name][resource_name] = copied_val
+                set_truncation_entry(cache.release_resources[pkg_name], resource_name, copied_trunc)
                 copied_from_neighbor = True
 
         if resource_name == 'package.xml':
