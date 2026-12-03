@@ -23,11 +23,11 @@ from rosdistro import (
     ResourceNotCrawledError,
     get_cached_distribution,
     get_index,
+    load_cache_data,
     load_cache_yaml,
 )
 from rosdistro.distribution_cache import CacheConfig, NO_MAX_LINES_RESOURCES
 from rosdistro.distribution_cache_generator import (
-    CacheYamlDumper,
     generate_distribution_cache,
     generate_distribution_caches,
 )
@@ -220,11 +220,10 @@ def test_plugin_definitions_schema_validation_v2_isolation_and_json_roundtrip():
 
     v3_data = cache.get_data(version=3)
     validator.validate(v3_data)
-    dumped = yaml.dump(v3_data, Dumper=CacheYamlDumper)
-    reloaded = yaml.safe_load(dumped)
+    dumped = json.dumps(v3_data, allow_nan=False)
+    reloaded = json.loads(dumped)
     validator.validate(reloaded)
     _assert_all_dict_keys_str(reloaded)
-    json.dumps(reloaded, allow_nan=False)
 
     for empty_val in ({}, None):
         variant = copy.deepcopy(reloaded)
@@ -632,7 +631,6 @@ def test_plugin_definitions_warm_cache_upgrade_require_crawled_and_yaml_aliasing
             'package.xml': True,
             'plugin_definitions': True,
         },
-        'yaml_alias_min_length': 50,
     }))
     assert 'my_pkg' in cache.release_resources
     assert cache.source_repo_resources == {}
@@ -660,13 +658,10 @@ def test_plugin_definitions_warm_cache_upgrade_require_crawled_and_yaml_aliasing
     p1 = fetched.plugin_definitions('pkg_one')['plugins.xml']
     p2 = fetched.plugin_definitions('pkg_two')['copy.xml']
     assert '<!--' not in p1
-    assert p1 is p2
+    assert p1 == p2
 
-    dumper = CacheYamlDumper.with_min_length(cache.config.yaml_alias_min_length)
-    dumped = yaml.dump(cache.get_data(version=3), Dumper=dumper)
-    assert '&id' in dumped
-    assert '*id' in dumped
-    reloaded = yaml.safe_load(dumped)
+    dumped = json.dumps(cache.get_data(version=3), separators=(',', ':'), sort_keys=True, ensure_ascii=False, allow_nan=False)
+    reloaded = json.loads(dumped)
     assert reloaded['source_repo_resources']['my_repo']['pkg_one']['plugin_definitions']['plugins.xml'] == p1
     assert reloaded['source_repo_resources']['my_repo']['pkg_two']['plugin_definitions']['copy.xml'] == p1
 
@@ -816,8 +811,10 @@ def test_plugin_definitions_neighbor_cache_pool_and_local_git_e2e(tmp_path, monk
         config='extended',
         output_dir=str(out_dir),
     )
-    with gzip.open(out_dir / 'rolling-extended-cache.yaml.gz', 'rb') as f:
-        raw = load_cache_yaml(f.read().decode('utf-8'))
+    raw = load_cache_data(
+        (out_dir / 'rolling-extended-cache.json.zst').read_bytes(),
+        filename='rolling-extended-cache.json.zst',
+    )
     Draft202012Validator(_load_schema()).validate(raw)
     _assert_all_dict_keys_str(raw)
     json.dumps(raw, allow_nan=False)
@@ -1183,8 +1180,10 @@ def test_engine_ament_cmake_plugins_merge_dedup_prefetch_errors_and_e2e(tmp_path
         config='extended',
         output_dir=str(out_dir),
     )
-    with gzip.open(out_dir / 'rolling-extended-cache.yaml.gz', 'rb') as f:
-        raw = load_cache_yaml(f.read().decode('utf-8'))
+    raw = load_cache_data(
+        (out_dir / 'rolling-extended-cache.json.zst').read_bytes(),
+        filename='rolling-extended-cache.json.zst',
+    )
     Draft202012Validator(_load_schema()).validate(raw)
     _assert_all_dict_keys_str(raw)
     json.dumps(raw, allow_nan=False)

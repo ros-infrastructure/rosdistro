@@ -80,6 +80,9 @@ from .distribution_cache import (  # noqa
     MINIMAL_CACHE_CONFIG,
     ResourceNotCrawledError,
     _build_package_condition_context,
+    compress_zstd,
+    decompress_zstd,
+    load_cache_data,
     load_cache_yaml,
 )
 from .distribution_file import DistributionFile  # noqa
@@ -209,37 +212,42 @@ def get_extended_cached_distribution(index, dist_name, cache=None, allow_lazy_lo
     )
 
 
-def get_distribution_cache_string(index, dist_name, extended=False):
+def _get_distribution_cache_url(index, dist_name, extended=False):
     if dist_name not in index.distributions.keys():
         raise RuntimeError("Unknown distribution: '{0}'. Valid distribution names are: {1}".format(dist_name, ', '.join(sorted(index.distributions.keys()))))
     dist = index.distributions[dist_name]
     if extended:
         if 'extended_distribution_cache' in dist:
-            url = dist['extended_distribution_cache']
+            return dist['extended_distribution_cache']
         elif 'distribution_cache' in dist:
-            url = _derive_extended_cache_url(dist['distribution_cache'])
+            return _derive_extended_cache_url(dist['distribution_cache'])
         else:
             raise RuntimeError("Distribution has no cache: '{0}'".format(dist_name))
-    else:
-        if 'distribution_cache' not in dist.keys():
-            raise RuntimeError("Distribution has no cache: '{0}'".format(dist_name))
-        url = dist['distribution_cache']
+    if 'distribution_cache' not in dist.keys():
+        raise RuntimeError("Distribution has no cache: '{0}'".format(dist_name))
+    return dist['distribution_cache']
+
+
+def get_distribution_cache_string(index, dist_name, extended=False):
+    url = _get_distribution_cache_url(index, dist_name, extended=extended)
 
     logger.debug('Load cache from "%s"' % url)
     url_path = urlparse(url).path
-    if url_path.endswith('.yaml'):
-        yaml_str = load_url(url)
+    if url_path.endswith('.json') or url_path.endswith('.yaml'):
+        cache_str = load_url(url)
+    elif url_path.endswith('.json.zst'):
+        cache_str = decompress_zstd(load_url(url, skip_decode=True)).decode('utf-8')
     elif url_path.endswith('.yaml.gz'):
         yaml_gz_str = load_url(url, skip_decode=True)
         yaml_gz_stream = StringIO(yaml_gz_str)
         f = gzip.GzipFile(fileobj=yaml_gz_stream, mode='rb')
-        yaml_str = f.read()
+        cache_str = f.read()
         f.close()
-        if not isinstance(yaml_str, str):
-            yaml_str = yaml_str.decode('utf-8')
+        if not isinstance(cache_str, str):
+            cache_str = cache_str.decode('utf-8')
     else:
-        raise NotImplementedError('The url of the cache must end with either ".yaml" or ".yaml.gz"')
-    return yaml_str
+        raise NotImplementedError('The url of the cache must end with ".json", ".json.zst", ".yaml", or ".yaml.gz"')
+    return cache_str
 
 
 def get_extended_distribution_cache_string(index, dist_name):
@@ -247,8 +255,9 @@ def get_extended_distribution_cache_string(index, dist_name):
 
 
 def get_distribution_cache(index, dist_name, extended=False):
-    yaml_str = get_distribution_cache_string(index, dist_name, extended=extended)
-    data = load_cache_yaml(yaml_str)
+    url = _get_distribution_cache_url(index, dist_name, extended=extended)
+    cache_str = get_distribution_cache_string(index, dist_name, extended=extended)
+    data = load_cache_data(cache_str, filename=urlparse(url).path)
     return DistributionCache(dist_name, data)
 
 

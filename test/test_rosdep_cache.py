@@ -12,11 +12,11 @@ from jsonschema import validate
 import pytest
 import yaml
 
-from rosdistro import CacheConfig, DistributionCache, Index, ResourceNotCrawledError, get_cached_distribution
-from rosdistro.distribution_cache_generator import CacheYamlDumper, generate_distribution_caches, write_distribution_cache
+from rosdistro import CacheConfig, DistributionCache, Index, ResourceNotCrawledError, get_cached_distribution, load_cache_data
+from rosdistro.distribution_cache_generator import generate_distribution_caches, write_distribution_cache
 from rosdistro.distribution_file import DistributionFile
 from rosdistro.rosdep_cache import (
-    build_rosdep_cache, deep_merge_rosdep, intern_rosdep_data,
+    build_rosdep_cache, deep_merge_rosdep,
     parse_apt_allpackages, parse_pypi_metadata, resolve_rosdep_rule, resolve_source_url,
 )
 
@@ -189,10 +189,6 @@ def test_aliases_schema_config_limit_and_distribution_helpers(tmp_path):
         },
     }
     snap = copy.deepcopy(rosdep)
-    interned, ids = intern_rosdep_data(rosdep['keys'], min_str_length=20)
-    assert ids and rosdep == snap and rosdep['keys']['foo']['resolved']['debian'] is not rosdep['keys']['bar']['resolved']['debian']
-    dumped = yaml.dump(interned, Dumper=CacheYamlDumper.with_min_length(300, ids))
-    assert '&' in dumped and '*' in dumped and yaml.safe_load(dumped) == snap['keys']
 
     assert CacheConfig.minimal()['rosdep']['enabled'] is False and CacheConfig.extended()['rosdep']['enabled'] is True
     cfg = CacheConfig.from_input({'limit': 2, 'rosdep': {'limit': 1}})
@@ -202,15 +198,12 @@ def test_aliases_schema_config_limit_and_distribution_helpers(tmp_path):
     with open(SCHEMA_PATH, encoding='utf-8') as sf:
         schema = json.load(sf)
     cache = DistributionCache('rolling', distribution_file_data=_dist(), config=CacheConfig.extended())
-    short_readme = 'Short repeated release note 35 chars'
-    cache.release_resources = {'p1': {'README.md': short_readme}, 'p2': {'README.md': str(short_readme)}}
     cache.rosdep_resources = copy.deepcopy(rosdep)
     assert 'rosdep_resources' not in cache.get_legacy_data()
     validate(cache.get_data(version=3), schema)
     write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(tmp_path))
-    ext_txt = (tmp_path / 'rolling-extended-cache.yaml').read_text(encoding='utf-8')
-    assert '&' in ext_txt and '*' in ext_txt and yaml.safe_load(ext_txt)['rosdep_resources'] == snap
-    assert ext_txt.count(short_readme) == 2  # non-rosdep strings < 300 chars stay un-aliased
+    ext_txt = (tmp_path / 'rolling-extended-cache.json').read_text(encoding='utf-8')
+    assert json.loads(ext_txt)['rosdep_resources'] == snap
     assert 'rosdep_resources' not in yaml.safe_load((tmp_path / 'rolling-cache.yaml').read_text(encoding='utf-8'))
 
     dist = get_cached_distribution(_idx(), 'rolling', cache=cache)
@@ -247,7 +240,6 @@ def _assert_all_dict_keys_are_str(obj, path='$'):
 
 def test_rosdep_numeric_and_bool_keys_stringified_and_yaml_quoted(tmp_path):
     from jsonschema import Draft202012Validator
-    from rosdistro import load_cache_yaml
     from rosdistro.rosdep_cache import _stringify_dict_keys
 
     # Direct helper checks: bools -> 'true'/'false', nested lists/dicts, same-dict collisions
@@ -292,7 +284,7 @@ def test_rosdep_numeric_and_bool_keys_stringified_and_yaml_quoted(tmp_path):
     assert dep_entry['resolved']['fedora']['40'] == {'dnf': {'packages': {'pkg-c': {}}}}
     assert dep_entry['resolved']['opensuse']['15.5'] == {'opensuse': {'packages': {'pkg-d': {}}}}
 
-    # Dump full Format 3 cache via CacheYamlDumper and reload via both loaders
+    # Write Format 3 JSON / zstd cache and reload via load_cache_data
     cache = DistributionCache(
         'rolling',
         distribution_file_data=_dist(),
@@ -302,26 +294,22 @@ def test_rosdep_numeric_and_bool_keys_stringified_and_yaml_quoted(tmp_path):
         python_version=3,
     )
     cache.rosdep_resources = rosdep_res
-    dumped_yaml = yaml.dump(cache.get_data(version=3), Dumper=CacheYamlDumper)
-    for quoted_key in ("'8':", "'9':", "'15.5':", "'40':"):
-        assert quoted_key in dumped_yaml
 
     write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(tmp_path))
-    disk_yaml = (tmp_path / 'rolling-extended-cache.yaml').read_text(encoding='utf-8')
-    for quoted_key in ("'8':", "'9':", "'15.5':", "'40':"):
-        assert quoted_key in disk_yaml
+    disk_json = (tmp_path / 'rolling-extended-cache.json').read_text(encoding='utf-8')
+    disk_zst = (tmp_path / 'rolling-extended-cache.json.zst').read_bytes()
+    for quoted_key in ('"8":', '"9":', '"15.5":', '"40":'):
+        assert quoted_key in disk_json
 
     with open(SCHEMA_PATH, encoding='utf-8') as sf:
         validator = Draft202012Validator(json.load(sf))
 
     for reloaded in (
-        load_cache_yaml(dumped_yaml),
-        yaml.safe_load(dumped_yaml),
-        load_cache_yaml(disk_yaml),
+        json.loads(json.dumps(cache.get_data(version=3), allow_nan=False)),
+        load_cache_data(disk_json, filename='rolling-extended-cache.json'),
+        load_cache_data(disk_zst, filename='rolling-extended-cache.json.zst'),
     ):
         _assert_all_dict_keys_are_str(reloaded)
-        json_str = json.dumps(reloaded, allow_nan=False)
-        assert json.loads(json_str) == reloaded
         validator.validate(reloaded)
 
 

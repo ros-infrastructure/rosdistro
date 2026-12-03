@@ -9,7 +9,7 @@ from jsonschema import validate
 import pytest
 import yaml
 
-from rosdistro import get_index
+from rosdistro import compress_zstd, get_index
 from rosdistro.distribution_cache import CacheConfig, DistributionCache
 from rosdistro.distribution_cache_generator import (
     generate_distribution_cache,
@@ -278,7 +278,7 @@ def test_preclean_disables_on_disk_and_explicit_neighbor_caches(tmp_path, monkey
     neighbor.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         sha, last_update_time=datetime.datetime.now(),
     )
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(neighbor.get_data(version=3)))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(json.dumps(neighbor.get_data(version=3)), encoding='utf-8')
 
     release_map = {
         ('git', 'https://github.com/org/shared-release.git', 'release/shared/shared_pkg/1.0.0-1', 'package.xml'):
@@ -328,12 +328,11 @@ def test_on_disk_neighbor_cache_discovery_and_preserves_ttl(tmp_path, monkeypatc
     neighbor.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         sha, last_update_time=ten_min_ago,
     )
-    dumped = yaml.safe_dump(neighbor.get_data(version=3)).encode('utf-8')
+    dumped = json.dumps(neighbor.get_data(version=3)).encode('utf-8')
     if compressed:
-        with gzip.open(tmp_path / 'distro_a-extended-cache.yaml.gz', 'wb') as f:
-            f.write(dumped)
+        (tmp_path / 'distro_a-extended-cache.json.zst').write_bytes(compress_zstd(dumped))
     else:
-        (tmp_path / 'distro_a-extended-cache.yaml').write_bytes(dumped)
+        (tmp_path / 'distro_a-extended-cache.json').write_bytes(dumped)
 
     fake_rel, fake_src, rel_calls, src_calls = _make_fake_providers({}, {})
     with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]), \
@@ -376,8 +375,8 @@ def test_ignore_local_skips_disk_neighbors_but_reuses_in_memory_run(tmp_path, mo
     disk_neighbor.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         '1' * 40, last_update_time=datetime.datetime.now(),
     )
-    (tmp_path / 'distro_disk-extended-cache.yaml').write_text(
-        yaml.safe_dump(disk_neighbor.get_data(version=3))
+    (tmp_path / 'distro_disk-extended-cache.json').write_text(
+        json.dumps(disk_neighbor.get_data(version=3)), encoding='utf-8'
     )
 
     release_map = {
@@ -464,7 +463,7 @@ def test_release_strict_rejections_different_tag_version_url_type_and_max_lines(
         }
         set_truncation_entry(pkg_entry, 'README.md', readme_trunc)
         neighbor.release_resources[pkg_name] = pkg_entry
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(neighbor.get_data(version=3)))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(json.dumps(neighbor.get_data(version=3)), encoding='utf-8')
 
     release_map = {
         ('git', 'https://github.com/org/shared-release.git', 'release/distro_b/pkg_tag/1.0.0-1', 'package.xml'):
@@ -536,7 +535,7 @@ def test_release_max_lines_smaller_target_projects_preserving_total_lines(tmp_pa
     }
     set_truncation_entry(pkg_entry, 'README.md', trunc_meta)
     neighbor.release_resources['shared_pkg'] = pkg_entry
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(neighbor.get_data(version=3)))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(json.dumps(neighbor.get_data(version=3)), encoding='utf-8')
 
     release_map = {
         ('git', 'https://github.com/org/shared-release.git', 'release/shared/shared_pkg/1.0.0-1', 'README.md'):
@@ -584,7 +583,7 @@ def test_untruncated_neighbor_max_lines_none_truncates_identically_for_target(tm
         last_commit_time=None, contributing=None, root_readme=None,
         include_assets=False, last_update_time=datetime.datetime.now(),
     )
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(neighbor.get_data(version=3)))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(json.dumps(neighbor.get_data(version=3)), encoding='utf-8')
 
     fake_rel, fake_src, rel_calls, src_calls = _make_fake_providers({}, {})
     target_cfg = CacheConfig({
@@ -644,7 +643,7 @@ def test_expired_git_neighbor_verified_via_ls_remote_same_and_moved(tmp_path, mo
     neighbor.source_repo_resources['moved_repo'] = _make_source_repo_cache(
         old_sha, pkg_name='pkg_moved', last_update_time=expired,
     )
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(neighbor.get_data(version=3)))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(json.dumps(neighbor.get_data(version=3)), encoding='utf-8')
 
     def fake_git_command(*args, **kwargs):
         if args == ('ls-remote', 'https://github.com/org/unchanged.git', 'main'):
@@ -698,7 +697,7 @@ def test_pinned_commit_hash_copies_from_branch_neighbor_without_network(tmp_path
         'CHANGELOG.rst': None,
     }
     neighbor.source_repo_resources['repo_a'] = _make_source_repo_cache(sha, last_update_time=very_old)
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(neighbor.get_data(version=3)))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(json.dumps(neighbor.get_data(version=3)), encoding='utf-8')
 
     fake_rel, fake_src, rel_calls, src_calls = _make_fake_providers({}, {})
     with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]), \
@@ -737,7 +736,7 @@ def test_different_branch_not_copied_unless_remote_hash_matches(tmp_path, monkey
     neighbor.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         sha_a, readme='# Humble branch', last_update_time=datetime.datetime.now(),
     )
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(neighbor.get_data(version=3)))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(json.dumps(neighbor.get_data(version=3)), encoding='utf-8')
 
     # Case 1: distro_b has no local cache -> different branch must NOT copy and must NOT call ls-remote
     source_map = {
@@ -767,7 +766,7 @@ def test_different_branch_not_copied_unless_remote_hash_matches(tmp_path, monkey
     old_b.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         '0' * 40, last_update_time=datetime.datetime.now() - datetime.timedelta(hours=3),
     )
-    (tmp_path / 'distro_b-extended-cache.yaml').write_text(yaml.safe_dump(old_b.get_data(version=3)))
+    (tmp_path / 'distro_b-extended-cache.json').write_text(json.dumps(old_b.get_data(version=3)), encoding='utf-8')
 
     fake_rel2, fake_src2, _, src_calls2 = _make_fake_providers({}, {})
     with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel2]), \
@@ -813,7 +812,7 @@ def test_known_remote_ref_prevents_copying_stale_fresh_ttl_neighbor(tmp_path, mo
     neighbor_a.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         old_sha, last_update_time=datetime.datetime.now() - datetime.timedelta(minutes=5),
     )
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(neighbor_a.get_data(version=3)))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(json.dumps(neighbor_a.get_data(version=3)), encoding='utf-8')
 
     # distro_b on disk is 3 hours old (expired), triggers ls-remote which returns new_sha
     old_b = DistributionCache(
@@ -825,7 +824,7 @@ def test_known_remote_ref_prevents_copying_stale_fresh_ttl_neighbor(tmp_path, mo
     old_b.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         old_sha, last_update_time=datetime.datetime.now() - datetime.timedelta(hours=3),
     )
-    (tmp_path / 'distro_b-extended-cache.yaml').write_text(yaml.safe_dump(old_b.get_data(version=3)))
+    (tmp_path / 'distro_b-extended-cache.json').write_text(json.dumps(old_b.get_data(version=3)), encoding='utf-8')
 
     source_map = {
         ('git', 'https://github.com/org/shared.git', 'main'):
@@ -870,7 +869,7 @@ def test_shared_known_remote_refs_avoids_duplicate_ls_remote_across_distros(tmp_
             'CHANGELOG.rst': None,
         }
         c.source_repo_resources['shared_repo'] = _make_source_repo_cache(old_sha, last_update_time=expired)
-        (tmp_path / f'{d}-extended-cache.yaml').write_text(yaml.safe_dump(c.get_data(version=3)))
+        (tmp_path / f'{d}-extended-cache.json').write_text(json.dumps(c.get_data(version=3)), encoding='utf-8')
 
     # Remote moved to new_sha: distro_a runs ls-remote once and crawls new_sha;
     # distro_b reuses known_remote_refs (no 2nd ls-remote!) and copies new_sha from distro_a (no 2nd crawl!)
@@ -1129,7 +1128,7 @@ def test_corrupt_local_neighbor_skipped_and_v2_neighbor_supplies_only_package_xm
     )
 
     # Corrupt extended cache file for broken_dist
-    (tmp_path / 'broken_dist-extended-cache.yaml').write_text('::not valid yaml::: [')
+    (tmp_path / 'broken_dist-extended-cache.json').write_text('{not valid json', encoding='utf-8')
 
     # Valid Format 2 minimal cache file for v2_dist
     v2_data = {
@@ -1428,8 +1427,8 @@ def test_cli_build_cache_reuses_neighbors_unless_preclean(tmp_path, monkeypatch)
     assert not rc
     assert [c[0] for c in rel_calls] == ['distro_a', 'distro_a', 'distro_a']
     assert len(src_calls) == 1
-    assert (tmp_path / 'distro_a-extended-cache.yaml').exists()
-    assert (tmp_path / 'distro_b-extended-cache.yaml').exists()
+    assert (tmp_path / 'distro_a-extended-cache.json').exists()
+    assert (tmp_path / 'distro_b-extended-cache.json').exists()
 
     # 2. With --preclean: even with both local cache files on disk, BOTH distros fetch remotely
     fake_rel2, fake_src2, rel_calls2, src_calls2 = _make_fake_providers(release_map, source_map)
@@ -1475,7 +1474,7 @@ def test_upgrade_from_minimal_v2_copies_missing_extended_resources_from_neighbor
     ext_a.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         sha, last_update_time=datetime.datetime.now() - datetime.timedelta(minutes=5),
     )
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(yaml.safe_dump(ext_a.get_data(version=3)))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(json.dumps(ext_a.get_data(version=3)), encoding='utf-8')
 
     fake_rel, fake_src, rel_calls, src_calls = _make_fake_providers({}, {})
     with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]), \
@@ -1545,7 +1544,7 @@ def test_multi_distro_update_loads_each_local_cache_file_at_most_once(tmp_path, 
         c.source_repo_resources[own_repo] = _make_source_repo_cache(
             own_sha, pkg_name=own_pkg, tags=[dist_name], last_update_time=now,
         )
-        (tmp_path / f'{dist_name}-extended-cache.yaml').write_text(yaml.safe_dump(c.get_data(version=3)))
+        (tmp_path / f'{dist_name}-extended-cache.json').write_text(json.dumps(c.get_data(version=3)), encoding='utf-8')
 
     loaded_dists = []
     real_loader = dcg._load_local_cache_file

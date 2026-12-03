@@ -122,7 +122,6 @@ def test_cache_config_normalization_and_presets():
         'fallback_src_to_doc': False,
         'min_update_delta': 1800,
         'failure_retry_delta': 7200,
-        'yaml_alias_min_length': 200,
         'limit': 5,
     }
     with tempfile.NamedTemporaryFile('w', suffix='.yaml', delete=False) as tf:
@@ -147,7 +146,6 @@ def test_cache_config_normalization_and_presets():
     assert cfg.fallback_src_to_doc is False
     assert cfg.min_update_delta == 1800
     assert cfg.failure_retry_delta == 7200
-    assert cfg.yaml_alias_min_length == 200
     assert cfg.limit == 5
     # When failure_retry_delta is omitted, it defaults to min_update_delta
     assert CacheConfig({'min_update_delta': 900}).failure_retry_delta == 900
@@ -376,7 +374,7 @@ def test_not_crawled_vs_not_found():
 
 
 def test_package_path_posix_normalization():
-    from rosdistro.distribution_cache_generator import CacheYamlDumper
+    import json
 
     url = path_to_url(os.path.join(FILES_DIR, 'index_v2.yaml'))
     index = get_index(url)
@@ -436,7 +434,7 @@ def test_package_path_posix_normalization():
     v2_data = cache.get_legacy_data(include_source=True)
     assert v2_data['source_repo_package_xmls']['bar_repo']['bar_repo'] == ['core/bar_repo', bar_xml]
 
-    reloaded_v3 = yaml.safe_load(yaml.dump(v3_data, Dumper=CacheYamlDumper))
+    reloaded_v3 = json.loads(json.dumps(v3_data, allow_nan=False))
     assert reloaded_v3['source_repo_resources']['bar_repo']['bar_repo']['package_path'] == 'core/bar_repo'
 
 
@@ -762,7 +760,6 @@ def test_distribution_cache_metadata_roundtrip_pickle_apply_config_and_condition
 def test_truncation_metadata_schema_accessors_v2_isolation_and_distribution_helpers():
     import json
     from jsonschema import Draft202012Validator, ValidationError
-    from rosdistro.distribution_cache_generator import CacheYamlDumper
     from rosdistro.manifest_provider.sanitize import set_truncation_entry, truncate_doc_with_metadata
 
     schema_path = os.path.join(
@@ -818,13 +815,12 @@ def test_truncation_metadata_schema_accessors_v2_isolation_and_distribution_help
     assert rc.get_resource_truncation('bar_repo', 'CHANGELOG.rst') is None
     assert rc.get_resource_truncation('missing_pkg', 'README.md') is None
 
-    # Schema validation, YAML round-trip, JSON serializability, and V2 isolation
+    # Schema validation, JSON round-trip, and V2 isolation
     v3_data = cache.get_data(version=3)
     validator.validate(v3_data)
-    dumped = yaml.dump(v3_data, Dumper=CacheYamlDumper)
-    reloaded = yaml.safe_load(dumped)
+    dumped = json.dumps(v3_data, allow_nan=False)
+    reloaded = json.loads(dumped)
     validator.validate(reloaded)
-    json.dumps(reloaded, allow_nan=False)
 
     # Untruncated cache (no _truncation keys anywhere) also validates
     untrunc_cache = DistributionCache('foo', distribution_file_data=dist_data, config=CacheConfig.extended())
