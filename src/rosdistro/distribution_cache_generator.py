@@ -35,6 +35,7 @@ from contextlib import contextmanager
 import copy
 import datetime
 import gzip
+import json
 import os
 import re
 import threading
@@ -58,8 +59,11 @@ from .distribution_cache import (
     DistributionCache,
     NO_MAX_LINES_RESOURCES,
     _age_seconds,
+    _ensure_str_keys,
     _run_parallel,
-    load_cache_yaml,
+    compress_zstd,
+    decompress_zstd,
+    load_cache_data,
     resolve_git_remote_ref,
 )
 from .fetch_reporter import format_phase_summary, report_fetch
@@ -103,8 +107,8 @@ def _resolve_max_workers(max_workers):
 
 def _find_local_cache_file(dist_name, cache_dir=None):
     for filename in (
-        '%s-extended-cache.yaml' % dist_name,
-        '%s-extended-cache.yaml.gz' % dist_name,
+        '%s-extended-cache.json' % dist_name,
+        '%s-extended-cache.json.zst' % dist_name,
         '%s-cache.yaml' % dist_name,
         '%s-cache.yaml.gz' % dist_name,
     ):
@@ -118,15 +122,20 @@ def _load_local_cache_file(dist_name, path=None):
     candidate = path if path is not None else _find_local_cache_file(dist_name)
     if candidate is None:
         return None, None
-    if candidate.endswith('.gz'):
+    if candidate.endswith('.zst'):
+        with trace_operation('zstd:read', target=candidate):
+            with open(candidate, 'rb') as f:
+                payload = decompress_zstd(f.read()).decode('utf-8')
+    elif candidate.endswith('.gz'):
         with trace_operation('gzip:read', target=candidate):
             with gzip.open(candidate, 'rb') as f:
-                yaml_str = f.read()
+                payload = f.read().decode('utf-8')
     else:
         with open(candidate, 'r', encoding='utf-8') as f:
-            yaml_str = f.read()
-    with trace_operation('yaml:load', target=candidate):
-        data = load_cache_yaml(yaml_str)
+            payload = f.read()
+    load_op = 'json:load' if (candidate.endswith('.json') or candidate.endswith('.json.zst')) else 'yaml:load'
+    with trace_operation(load_op, target=candidate):
+        data = load_cache_data(payload, filename=candidate)
     return DistributionCache(dist_name, data), candidate
 
 
@@ -1317,9 +1326,6 @@ class CacheYamlDumper(yaml.SafeDumper):
     long strings to alias each other (by default only objects do).
     """
 
-    yaml_alias_min_length = CacheConfig.DEFAULT_YAML_ALIAS_MIN_LENGTH
-    aliasable_ids = frozenset()
-
     def __init__(self, *args, **kwargs):
         kwargs['width'] = 10000
         kwargs['allow_unicode'] = True
@@ -1327,9 +1333,7 @@ class CacheYamlDumper(yaml.SafeDumper):
 
     def ignore_aliases(self, content):
         """ Allow long strings that look like package XML to alias to each other in the YAML output. """
-        if content is not None and id(content) in self.aliasable_ids:
-            return False
-        return not (isinstance(content, str) and len(content) > self.yaml_alias_min_length)
+        return not (isinstance(content, str) and '<package' in content)
 
     def represent_mapping(self, tag, mapping, flow_style=False):
         """ Gives compact representation for the distribution_file section, while allowing the package
@@ -1338,18 +1342,8 @@ class CacheYamlDumper(yaml.SafeDumper):
             flow_style = True
         return yaml.SafeDumper.represent_mapping(self, tag, mapping, flow_style)
 
-    @classmethod
-    def with_min_length(cls, min_length, aliasable_ids=None):
-        eff_min = cls.yaml_alias_min_length if min_length is None else int(min_length)
-        if not aliasable_ids and eff_min == cls.yaml_alias_min_length:
-            return cls
-        return type('ConfiguredCacheYamlDumper', (cls,), {
-            'yaml_alias_min_length': eff_min,
-            'aliasable_ids': frozenset(aliasable_ids) if aliasable_ids else cls.aliasable_ids,
-        })
 
-
-def _write_cache_file(dist_name, filename, target_path, fetch_type, data_bytes, compressed=False):
+def _write_cache_file(dist_name, filename, target_path, fetch_type, data_bytes, compression=None):
     with trace_span(
         'cache:write',
         kind='fetch',
@@ -1358,10 +1352,15 @@ def _write_cache_file(dist_name, filename, target_path, fetch_type, data_bytes, 
         target=filename,
         dist_name=dist_name,
     ) as wspan:
-        if compressed:
+        if compression == 'gzip':
             with trace_operation('gzip:write', target=filename):
                 with gzip.open(target_path, 'wb') as f:
                     f.write(data_bytes)
+        elif compression == 'zstd':
+            with trace_operation('zstd:write', target=filename):
+                compressed_bytes = compress_zstd(data_bytes)
+                with open(target_path, 'wb') as f:
+                    f.write(compressed_bytes)
         else:
             with open(target_path, 'wb') as f:
                 f.write(data_bytes)
@@ -1381,7 +1380,6 @@ def write_distribution_cache(
     dist_name, cache, include_source=False, write_extended=False, output_dir='.'
 ):
     """Serialize and write cache files for a single distribution."""
-    dumper = CacheYamlDumper.with_min_length(cache.config.yaml_alias_min_length)
     if output_dir not in (None, '', '.'):
         os.makedirs(output_dir, exist_ok=True)
 
@@ -1392,41 +1390,39 @@ def write_distribution_cache(
         # Write the legacy Format 2 minimal cache
         with trace_operation('yaml:dump', fetch_type='legacy_yaml', target=dist_name):
             legacy_data = yaml.dump(
-                cache.get_legacy_data(include_source=include_source), Dumper=dumper
-            ).encode()
+                cache.get_legacy_data(include_source=include_source), Dumper=CacheYamlDumper
+            ).encode('utf-8')
         legacy_yaml_name = '%s-cache.yaml' % dist_name
         _write_cache_file(
             dist_name, legacy_yaml_name, _target(legacy_yaml_name),
-            'legacy_yaml', legacy_data, compressed=False,
+            'legacy_yaml', legacy_data, compression=None,
         )
         legacy_gz_name = '%s-cache.yaml.gz' % dist_name
         _write_cache_file(
             dist_name, legacy_gz_name, _target(legacy_gz_name),
-            'legacy_gzip', legacy_data, compressed=True,
+            'legacy_gzip', legacy_data, compression='gzip',
         )
 
         # Write the extended Format 3 cache when requested (e.g. --config or --extended)
         if write_extended:
-            with trace_operation('yaml:dump', fetch_type='extended_yaml', target=dist_name):
-                ext_data = cache.get_data(version=3)
-                ext_dumper = dumper
-                rosdep_res = ext_data.get('rosdep_resources')
-                if isinstance(rosdep_res, dict) and rosdep_res.get('keys'):
-                    from .rosdep_cache import intern_rosdep_data
-                    ik, ids = intern_rosdep_data(rosdep_res['keys'], cache.config['rosdep']['yaml_alias_min_length'])
-                    ext_data['rosdep_resources'] = dict(rosdep_res, keys=ik)
-                    if ids:
-                        ext_dumper = CacheYamlDumper.with_min_length(cache.config.yaml_alias_min_length, ids)
-                extended_data = yaml.dump(ext_data, Dumper=ext_dumper).encode()
-            extended_yaml_name = '%s-extended-cache.yaml' % dist_name
+            with trace_operation('json:dump', fetch_type='extended_json', target=dist_name):
+                ext_data = _ensure_str_keys(cache.get_data(version=3))
+                extended_data = json.dumps(
+                    ext_data,
+                    separators=(',', ':'),
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode('utf-8')
+            extended_json_name = '%s-extended-cache.json' % dist_name
             _write_cache_file(
-                dist_name, extended_yaml_name, _target(extended_yaml_name),
-                'extended_yaml', extended_data, compressed=False,
+                dist_name, extended_json_name, _target(extended_json_name),
+                'extended_json', extended_data, compression=None,
             )
-            extended_gz_name = '%s-extended-cache.yaml.gz' % dist_name
+            extended_zstd_name = '%s-extended-cache.json.zst' % dist_name
             _write_cache_file(
-                dist_name, extended_gz_name, _target(extended_gz_name),
-                'extended_gzip', extended_data, compressed=True,
+                dist_name, extended_zstd_name, _target(extended_zstd_name),
+                'extended_zstd', extended_data, compression='zstd',
             )
 
 
