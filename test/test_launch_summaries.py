@@ -23,11 +23,11 @@ from rosdistro import (
     ResourceNotCrawledError,
     get_cached_distribution,
     get_index,
+    load_cache_data,
     load_cache_yaml,
 )
 from rosdistro.distribution_cache import CacheConfig, NO_MAX_LINES_RESOURCES
 from rosdistro.distribution_cache_generator import (
-    CacheYamlDumper,
     generate_distribution_cache,
     generate_distribution_caches,
 )
@@ -243,11 +243,10 @@ def test_launch_summaries_schema_validation_rejections_v2_isolation_and_json_rou
 
     v3_data = cache.get_data(version=3)
     validator.validate(v3_data)
-    dumped = yaml.dump(v3_data, Dumper=CacheYamlDumper)
-    reloaded = yaml.safe_load(dumped)
+    dumped = json.dumps(v3_data, allow_nan=False)
+    reloaded = json.loads(dumped)
     validator.validate(reloaded)
     _assert_all_dict_keys_str(reloaded)
-    json.dumps(reloaded, allow_nan=False)
 
     for empty_val in ({}, None):
         variant = copy.deepcopy(reloaded)
@@ -1054,8 +1053,10 @@ def test_launch_summaries_warm_upgrade_neighbor_pool_and_e2e(tmp_path, monkeypat
         config='extended',
         output_dir=str(out_dir),
     )
-    with gzip.open(out_dir / 'rolling-extended-cache.yaml.gz', 'rb') as f:
-        raw = load_cache_yaml(f.read().decode('utf-8'))
+    raw = load_cache_data(
+        (out_dir / 'rolling-extended-cache.json.zst').read_bytes(),
+        filename='rolling-extended-cache.json.zst',
+    )
     Draft202012Validator(_load_schema()).validate(raw)
     _assert_all_dict_keys_str(raw)
     json.dumps(raw, allow_nan=False)

@@ -271,8 +271,8 @@ def test_parallel_neighbor_pool_loads_once_and_deduplicates_failures(tmp_path, m
         rc = _make_source_cache('shared_%02d' % i)
         rc.set_last_update_time(now)
         neighbor.source_repo_resources['shared_%02d' % i] = rc
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(
-        yaml.safe_dump(neighbor.get_data(version=3))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(
+        json.dumps(neighbor.get_data(version=3))
     )
 
     from rosdistro import distribution_cache_generator as dcg

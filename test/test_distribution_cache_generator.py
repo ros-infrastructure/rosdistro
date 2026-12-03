@@ -8,9 +8,9 @@ from jsonschema import validate
 import pytest
 import yaml
 
+from rosdistro import compress_zstd, decompress_zstd
 from rosdistro.distribution_cache import DistributionCache
 from rosdistro.distribution_cache_generator import (
-    CacheYamlDumper,
     generate_distribution_cache,
     generate_distribution_caches,
 )
@@ -261,12 +261,11 @@ def test_distribution_cache_schema_validation_and_yaml_roundtrip(mock_git):
     assert 'failed_source_repos' not in cache.get_legacy_data(include_source=True)
     validate(instance=in_memory_data, schema=schema)
 
-    # Validate after yaml.safe_dump / yaml.safe_load and CacheYamlDumper round-trip
+    # Validate after JSON round-trip
     for dumped in (
-        yaml.safe_dump(in_memory_data),
-        yaml.dump(in_memory_data, Dumper=CacheYamlDumper),
+        json.dumps(in_memory_data, allow_nan=False),
     ):
-        loaded_data = yaml.safe_load(dumped)
+        loaded_data = json.loads(dumped)
         validate(instance=loaded_data, schema=schema)
 
         reloaded_cache = DistributionCache('rolling', data=loaded_data)
@@ -361,8 +360,8 @@ def test_cli_build_cache_writes_both_legacy_and_extended_files(
     assert not rc_legacy_only
     assert (tmp_path / 'rolling-cache.yaml').exists()
     assert (tmp_path / 'rolling-cache.yaml.gz').exists()
-    assert not (tmp_path / 'rolling-extended-cache.yaml').exists()
-    assert not (tmp_path / 'rolling-extended-cache.yaml.gz').exists()
+    assert not (tmp_path / 'rolling-extended-cache.json').exists()
+    assert not (tmp_path / 'rolling-extended-cache.json.zst').exists()
 
     # With --config (or --extended), both legacy Format 2 and extended Format 3 cache files are written
     rc = main(['index.yaml', 'rolling', '--config', str(config_file)])
@@ -370,15 +369,19 @@ def test_cli_build_cache_writes_both_legacy_and_extended_files(
 
     assert (tmp_path / 'rolling-cache.yaml').exists()
     assert (tmp_path / 'rolling-cache.yaml.gz').exists()
-    assert (tmp_path / 'rolling-extended-cache.yaml').exists()
-    assert (tmp_path / 'rolling-extended-cache.yaml.gz').exists()
+    assert (tmp_path / 'rolling-extended-cache.json').exists()
+    assert (tmp_path / 'rolling-extended-cache.json.zst').exists()
 
     legacy_loaded = yaml.safe_load((tmp_path / 'rolling-cache.yaml').read_text())
     assert legacy_loaded['version'] == 2
     assert legacy_loaded['release_package_xmls'] == {'my_pkg': pkg_xml}
     assert legacy_loaded['source_repo_package_xmls'] == {}
 
-    ext_loaded = yaml.safe_load((tmp_path / 'rolling-extended-cache.yaml').read_text())
+    ext_loaded = json.loads((tmp_path / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
+    ext_zst_loaded = json.loads(
+        decompress_zstd((tmp_path / 'rolling-extended-cache.json.zst').read_bytes()).decode('utf-8')
+    )
+    assert ext_loaded == ext_zst_loaded
     assert ext_loaded['version'] == 3
     validate(instance=ext_loaded, schema=schema)
     assert ext_loaded['config']['release_package_resources']['LICENSE']['enabled'] is True
@@ -656,7 +659,7 @@ def test_generate_distribution_caches_writes_to_output_dir_per_distro_and_reuses
     ]
     for dist_name in ('distro_a', 'distro_b', 'distro_c'):
         assert (out_dir / f'{dist_name}-cache.yaml').exists()
-        assert (out_dir / f'{dist_name}-extended-cache.yaml').exists()
+        assert (out_dir / f'{dist_name}-extended-cache.json').exists()
         assert not (tmp_path / f'{dist_name}-cache.yaml').exists()
 
     # 3. Restarting with the same custom output_dir reuses cached files from output_dir
@@ -694,7 +697,7 @@ def test_generate_distribution_caches_writes_to_output_dir_per_distro_and_reuses
     assert [c[0] for c in rel_calls] == ['distro_b', 'distro_b', 'distro_b']
     assert src_calls == ['pkg_b']
     mock_git.return_value.command.assert_not_called()
-    assert (out_dir_2 / 'distro_b-extended-cache.yaml').exists()
+    assert (out_dir_2 / 'distro_b-extended-cache.json').exists()
 
 
 def test_cli_build_cache_writes_each_distro_before_starting_next(tmp_path, monkeypatch):
@@ -716,13 +719,13 @@ def test_cli_build_cache_writes_each_distro_before_starting_next(tmp_path, monke
             for fname in (
                 'distro_a-cache.yaml',
                 'distro_a-cache.yaml.gz',
-                'distro_a-extended-cache.yaml',
-                'distro_a-extended-cache.yaml.gz',
+                'distro_a-extended-cache.json',
+                'distro_a-extended-cache.json.zst',
             ):
                 p = tmp_path / fname
                 distro_a_files_seen_when_b_started[fname] = p.exists()
             # Verify the already-written files are complete and readable before distro_b finishes
-            loaded = yaml.safe_load((tmp_path / 'distro_a-extended-cache.yaml').read_text())
+            loaded = json.loads((tmp_path / 'distro_a-extended-cache.json').read_text(encoding='utf-8'))
             assert loaded['name'] == 'distro_a'
             assert 'pkg_a' in loaded['release_resources']
             with gzip.open(tmp_path / 'distro_a-cache.yaml.gz', 'rb') as gz:
@@ -745,8 +748,8 @@ def test_cli_build_cache_writes_each_distro_before_starting_next(tmp_path, monke
     assert distro_a_files_seen_when_b_started == {
         'distro_a-cache.yaml': True,
         'distro_a-cache.yaml.gz': True,
-        'distro_a-extended-cache.yaml': True,
-        'distro_a-extended-cache.yaml.gz': True,
+        'distro_a-extended-cache.json': True,
+        'distro_a-extended-cache.json.zst': True,
     }
     assert written_calls == ['distro_a', 'distro_b']
 
@@ -784,19 +787,19 @@ def test_cli_build_cache_preserves_completed_distro_on_crash_and_reuses_on_resta
     for fname in (
         'distro_a-cache.yaml',
         'distro_a-cache.yaml.gz',
-        'distro_a-extended-cache.yaml',
-        'distro_a-extended-cache.yaml.gz',
+        'distro_a-extended-cache.json',
+        'distro_a-extended-cache.json.zst',
     ):
         assert (tmp_path / fname).exists()
     for fname in (
         'distro_b-cache.yaml',
         'distro_b-cache.yaml.gz',
-        'distro_b-extended-cache.yaml',
-        'distro_b-extended-cache.yaml.gz',
+        'distro_b-extended-cache.json',
+        'distro_b-extended-cache.json.zst',
     ):
         assert not (tmp_path / fname).exists()
 
-    ext_a = yaml.safe_load((tmp_path / 'distro_a-extended-cache.yaml').read_text())
+    ext_a = json.loads((tmp_path / 'distro_a-extended-cache.json').read_text(encoding='utf-8'))
     validate(instance=ext_a, schema=schema)
     assert 'pkg_a' in ext_a['release_resources']
     assert 'pkg_a_repo' in ext_a['source_repo_resources']
@@ -828,7 +831,7 @@ def test_cli_build_cache_preserves_completed_distro_on_crash_and_reuses_on_resta
     assert run2_src_calls == ['pkg_b']
     mock_git.return_value.command.assert_not_called()
 
-    ext_b = yaml.safe_load((tmp_path / 'distro_b-extended-cache.yaml').read_text())
+    ext_b = json.loads((tmp_path / 'distro_b-extended-cache.json').read_text(encoding='utf-8'))
     validate(instance=ext_b, schema=schema)
     assert 'pkg_b' in ext_b['release_resources']
     assert 'pkg_b_repo' in ext_b['source_repo_resources']
@@ -862,10 +865,10 @@ def test_cli_build_cache_writes_completed_distros_when_another_distro_errors(tmp
     for ok_dist in ('distro_a', 'distro_c'):
         assert (tmp_path / f'{ok_dist}-cache.yaml').exists()
         assert (tmp_path / f'{ok_dist}-cache.yaml.gz').exists()
-        assert (tmp_path / f'{ok_dist}-extended-cache.yaml').exists()
-        assert (tmp_path / f'{ok_dist}-extended-cache.yaml.gz').exists()
+        assert (tmp_path / f'{ok_dist}-extended-cache.json').exists()
+        assert (tmp_path / f'{ok_dist}-extended-cache.json.zst').exists()
     assert not (tmp_path / 'distro_b-cache.yaml').exists()
-    assert not (tmp_path / 'distro_b-extended-cache.yaml').exists()
+    assert not (tmp_path / 'distro_b-extended-cache.json').exists()
 
 
 def test_cli_build_cache_tolerates_release_package_errors_by_default(tmp_path, monkeypatch, caplog):
@@ -953,12 +956,12 @@ def test_cli_build_cache_tolerates_release_package_errors_by_default(tmp_path, m
     for fname in (
         'hydro-cache.yaml',
         'hydro-cache.yaml.gz',
-        'hydro-extended-cache.yaml',
-        'hydro-extended-cache.yaml.gz',
+        'hydro-extended-cache.json',
+        'hydro-extended-cache.json.zst',
     ):
         assert (tmp_path / fname).exists()
 
-    ext = yaml.safe_load((tmp_path / 'hydro-extended-cache.yaml').read_text())
+    ext = json.loads((tmp_path / 'hydro-extended-cache.json').read_text(encoding='utf-8'))
     validate(instance=ext, schema=schema)
     assert 'pkg_ok' in ext['release_resources']
     assert 'pkg_mismatch' in ext['release_resources']
@@ -999,7 +1002,7 @@ def test_cli_build_cache_fatal_distro_error_still_fails_in_default_mode(tmp_path
     # Unbuildable distro (unknown distribution) still returns exit code 1, while distro_a is written
     assert rc == 1
     assert (tmp_path / 'distro_a-cache.yaml').exists()
-    assert (tmp_path / 'distro_a-extended-cache.yaml').exists()
+    assert (tmp_path / 'distro_a-extended-cache.json').exists()
     assert not (tmp_path / 'nonexistent_distro-cache.yaml').exists()
 
 
@@ -1155,11 +1158,11 @@ def test_cli_build_cache_min_update_delta_override(tmp_path, monkeypatch):
     assert not rc
 
     # Backdate _last_update_time by 2 hours in the on-disk extended cache
-    ext_path = tmp_path / 'distro_a-extended-cache.yaml'
-    ext_data = yaml.safe_load(ext_path.read_text())
+    ext_path = tmp_path / 'distro_a-extended-cache.json'
+    ext_data = json.loads(ext_path.read_text(encoding='utf-8'))
     two_hours_ago = (datetime.datetime.now() - datetime.timedelta(hours=2)).isoformat()
     ext_data['source_repo_resources']['pkg_a_repo']['_last_update_time'] = two_hours_ago
-    ext_path.write_text(yaml.safe_dump(ext_data))
+    ext_path.write_text(json.dumps(ext_data), encoding='utf-8')
 
     ls_remote_result = {'returncode': 0, 'output': '%s\trefs/heads/main' % head_sha}
 
@@ -1171,7 +1174,7 @@ def test_cli_build_cache_min_update_delta_override(tmp_path, monkeypatch):
         rc = main([index_path, 'distro_a', '--extended', '--min-update-delta', '86400'])
     assert not rc
     mock_git.return_value.command.assert_not_called()
-    reloaded_after_2 = yaml.safe_load(ext_path.read_text())
+    reloaded_after_2 = json.loads(ext_path.read_text(encoding='utf-8'))
     validate(instance=reloaded_after_2, schema=schema)
     assert reloaded_after_2['config']['min_update_delta'] == 86400
     assert reloaded_after_2['source_repo_resources']['pkg_a_repo']['_last_update_time'] == two_hours_ago
@@ -1185,7 +1188,7 @@ def test_cli_build_cache_min_update_delta_override(tmp_path, monkeypatch):
         rc = main([index_path, 'distro_a', '--extended', '--min-update-delta', '0'])
     assert not rc
     mock_git.return_value.command.assert_called_once()
-    reloaded_after_3 = yaml.safe_load(ext_path.read_text())
+    reloaded_after_3 = json.loads(ext_path.read_text(encoding='utf-8'))
     assert reloaded_after_3['config']['min_update_delta'] == 0
     refreshed_ts = datetime.datetime.fromisoformat(
         reloaded_after_3['source_repo_resources']['pkg_a_repo']['_last_update_time']
@@ -1336,13 +1339,12 @@ def test_warm_cache_upgrade_and_yaml_aliasing_for_interface_definitions():
             'msg_files': True,
             'msg_definitions': True,
         },
-        'yaml_alias_min_length': 50,
     }))
     assert 'my_pkg' in cache.release_resources
     assert cache.source_repo_resources == {}
     assert cache.is_source_resource_crawled('msg_definitions', pkg_name='my_pkg') is False
 
-    # Re-fetching populates sanitized, untruncated (>100 lines) definitions and deduplicates identical strings
+    # Re-fetching populates sanitized, untruncated (>100 lines) definitions
     shared_big_msg = '\n'.join(
         ['# Header comment with units [m]  '] + [f'float64 field_{i} {i}.0  ' for i in range(115)]
     ) + '\r\n\r\n'
@@ -1368,13 +1370,10 @@ def test_warm_cache_upgrade_and_yaml_aliasing_for_interface_definitions():
     assert 'Truncated content' not in one_str
     assert '\r' not in one_str
     assert not any(line.endswith(' ') for line in one_str.splitlines())
-    assert one_str is two_str
+    assert one_str == two_str
 
-    dumper = CacheYamlDumper.with_min_length(cache.config.yaml_alias_min_length)
-    dumped_yaml = yaml.dump(cache.get_data(version=3), Dumper=dumper)
-    assert '&id' in dumped_yaml
-    assert '*id' in dumped_yaml
-    reloaded = yaml.safe_load(dumped_yaml)
+    dumped_json = json.dumps(cache.get_data(version=3), separators=(',', ':'), sort_keys=True, ensure_ascii=False, allow_nan=False)
+    reloaded = json.loads(dumped_json)
     assert reloaded['source_repo_resources']['my_repo']['pkg_one']['msg_definitions']['msg/Big.msg'] == one_str
     assert reloaded['source_repo_resources']['my_repo']['pkg_two']['msg_definitions']['msg/Copy.msg'] == one_str
 
@@ -1524,10 +1523,11 @@ def test_generate_distribution_cache_populates_and_refreshes_metadata(tmp_path):
     assert caches['jazzy'].distribution_status == 'prerelease'
     assert caches['jazzy'].python_version == 3
 
-    ext_data = yaml.safe_load((out_dir / 'jazzy-extended-cache.yaml').read_text())
-    with gzip.open(out_dir / 'jazzy-extended-cache.yaml.gz', 'rb') as f:
-        ext_gz_data = yaml.safe_load(f.read())
-    assert ext_data == ext_gz_data
+    ext_data = json.loads((out_dir / 'jazzy-extended-cache.json').read_text(encoding='utf-8'))
+    ext_zst_data = json.loads(
+        decompress_zstd((out_dir / 'jazzy-extended-cache.json.zst').read_bytes()).decode('utf-8')
+    )
+    assert ext_data == ext_zst_data
     validator.validate(ext_data)
     assert ext_data['distribution_type'] == 'ros2'
     assert ext_data['distribution_status'] == 'prerelease'
@@ -1561,20 +1561,21 @@ def test_generate_distribution_cache_populates_and_refreshes_metadata(tmp_path):
         assert src_calls == []
         mock_git.return_value.command.assert_not_called()
         assert warm_caches['jazzy'].distribution_status == next_status
-        refreshed = yaml.safe_load((out_dir / 'jazzy-extended-cache.yaml').read_text())
-        with gzip.open(out_dir / 'jazzy-extended-cache.yaml.gz', 'rb') as f:
-            refreshed_gz = yaml.safe_load(f.read())
-        assert refreshed == refreshed_gz
+        refreshed = json.loads((out_dir / 'jazzy-extended-cache.json').read_text(encoding='utf-8'))
+        refreshed_zst = json.loads(
+            decompress_zstd((out_dir / 'jazzy-extended-cache.json.zst').read_bytes()).decode('utf-8')
+        )
+        assert refreshed == refreshed_zst
         validator.validate(refreshed)
         assert refreshed['distribution_status'] == next_status
 
     # 3. Older warm V3 cache lacking metadata gets populated from index-v4.yaml
-    stripped = yaml.safe_load((out_dir / 'jazzy-extended-cache.yaml').read_text())
+    stripped = json.loads((out_dir / 'jazzy-extended-cache.json').read_text(encoding='utf-8'))
     for key in ('distribution_type', 'distribution_status', 'python_version'):
         stripped.pop(key, None)
-    (out_dir / 'jazzy-extended-cache.yaml').write_text(yaml.safe_dump(stripped))
-    with gzip.open(out_dir / 'jazzy-extended-cache.yaml.gz', 'wb') as f:
-        f.write(yaml.safe_dump(stripped).encode('utf-8'))
+    stripped_bytes = json.dumps(stripped).encode('utf-8')
+    (out_dir / 'jazzy-extended-cache.json').write_bytes(stripped_bytes)
+    (out_dir / 'jazzy-extended-cache.json.zst').write_bytes(compress_zstd(stripped_bytes))
 
     with patch('rosdistro.distribution_cache.Git'):
         repopulated = generate_distribution_caches(
@@ -1598,11 +1599,11 @@ def test_generate_distribution_cache_populates_and_refreshes_metadata(tmp_path):
     assert cleared['jazzy'].distribution_type == 'ros2'
     assert cleared['jazzy'].distribution_status is None
     assert cleared['jazzy'].python_version is None
-    cleared_yaml = yaml.safe_load((out_dir / 'jazzy-extended-cache.yaml').read_text())
-    validator.validate(cleared_yaml)
-    assert cleared_yaml['distribution_type'] == 'ros2'
-    assert 'distribution_status' not in cleared_yaml
-    assert 'python_version' not in cleared_yaml
+    cleared_json = json.loads((out_dir / 'jazzy-extended-cache.json').read_text(encoding='utf-8'))
+    validator.validate(cleared_json)
+    assert cleared_json['distribution_type'] == 'ros2'
+    assert 'distribution_status' not in cleared_json
+    assert 'python_version' not in cleared_json
 
 
 @pytest.mark.parametrize('index_version', [2, 3])
@@ -1657,7 +1658,7 @@ def test_generate_distribution_cache_from_legacy_index_versions(tmp_path, index_
     assert cache.distribution_type is None
     assert cache.distribution_status is None
     assert cache.python_version is None
-    ext_data = yaml.safe_load((out_dir / 'indigo-extended-cache.yaml').read_text())
+    ext_data = json.loads((out_dir / 'indigo-extended-cache.json').read_text(encoding='utf-8'))
     validator.validate(ext_data)
     for key in ('distribution_type', 'distribution_status', 'python_version'):
         assert key not in ext_data
@@ -1718,8 +1719,8 @@ def test_neighbor_cache_pool_preserves_distinct_distribution_metadata(tmp_path):
         distribution_status='active',
         python_version=2,
     )
-    (out_dir / 'melodic-extended-cache.yaml').write_text(
-        yaml.safe_dump(stale_melodic.get_data(version=3))
+    (out_dir / 'melodic-extended-cache.json').write_text(
+        json.dumps(stale_melodic.get_data(version=3)), encoding='utf-8'
     )
 
     rel_calls = []
@@ -1754,7 +1755,7 @@ def test_neighbor_cache_pool_preserves_distinct_distribution_metadata(tmp_path):
         assert cache.distribution_type == expected['distribution_type']
         assert cache.distribution_status == expected['distribution_status']
         assert cache.python_version == expected['python_version']
-        written = yaml.safe_load((out_dir / f'{dist_name}-extended-cache.yaml').read_text())
+        written = json.loads((out_dir / f'{dist_name}-extended-cache.json').read_text(encoding='utf-8'))
         validator.validate(written)
         assert written['distribution_type'] == expected['distribution_type']
         assert written['distribution_status'] == expected['distribution_status']
@@ -1947,7 +1948,6 @@ def test_yaml_aliasing_identical_truncated_docs_with_different_total_lines():
         config=CacheConfig({
             'release_package_resources': {'package.xml': True, 'README.md': {'enabled': True, 'max_lines': 100}},
             'source_package_resources': {'package.xml': True, 'README.md': {'enabled': True, 'max_lines': 100}},
-            'yaml_alias_min_length': 50,
         }),
     )
 
@@ -1978,10 +1978,8 @@ def test_yaml_aliasing_identical_truncated_docs_with_different_total_lines():
         'kept_lines': 100, 'total_lines': 200,
     }
 
-    dumped = yaml.dump(cache.get_data(version=3), Dumper=CacheYamlDumper.with_min_length(50))
-    assert '&id' in dumped
-    assert '*id' in dumped
-    reloaded = yaml.safe_load(dumped)
+    dumped = json.dumps(cache.get_data(version=3), separators=(',', ':'), sort_keys=True, ensure_ascii=False, allow_nan=False)
+    reloaded = json.loads(dumped)
     Draft202012Validator(_load_schema()).validate(reloaded)
     assert reloaded['release_resources']['my_pkg']['_truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 150}
     assert reloaded['source_repo_resources']['my_repo']['my_pkg']['_truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 200}

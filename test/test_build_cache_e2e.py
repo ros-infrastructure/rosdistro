@@ -67,6 +67,7 @@ def test_build_cache_e2e_local_interface_definitions(tmp_path, monkeypatch):
     from rosdistro import (
         CacheConfig,
         ResourceNotCrawledError,
+        decompress_zstd,
         get_cached_distribution,
         get_index,
     )
@@ -159,16 +160,17 @@ def test_build_cache_e2e_local_interface_definitions(tmp_path, monkeypatch):
         str(index_path), dist_names=['rolling'], preclean=False,
         config='extended', output_dir=str(out_dir),
     )
-    ext_yaml = yaml.safe_load((out_dir / 'rolling-extended-cache.yaml').read_text(encoding='utf-8'))
-    with gzip.open(out_dir / 'rolling-extended-cache.yaml.gz', 'rb') as f:
-        ext_gz_yaml = yaml.safe_load(f.read().decode('utf-8'))
-    assert ext_yaml == ext_gz_yaml
+    ext_json = json.loads((out_dir / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
+    ext_zst_json = json.loads(
+        decompress_zstd((out_dir / 'rolling-extended-cache.json.zst').read_bytes()).decode('utf-8')
+    )
+    assert ext_json == ext_zst_json
 
     schema = json.loads(pkgutil.get_data('rosdistro', 'rosdistro_cache_3.schema.json').decode('utf-8'))
-    Draft202012Validator(schema).validate(ext_yaml)
-    assert ext_yaml['distribution_type'] == 'ros2'
-    assert ext_yaml['python_version'] == 3
-    assert 'distribution_status' not in ext_yaml
+    Draft202012Validator(schema).validate(ext_json)
+    assert ext_json['distribution_type'] == 'ros2'
+    assert ext_json['python_version'] == 3
+    assert 'distribution_status' not in ext_json
 
     # Legacy V2 cache stays unaffected
     legacy_yaml = yaml.safe_load((out_dir / 'rolling-cache.yaml').read_text(encoding='utf-8'))
@@ -210,7 +212,7 @@ def test_build_cache_e2e_standalone_offline_metadata_and_status_refresh(tmp_path
         CachedSourceManifestProvider,
         Distribution,
         DistributionCache,
-        load_cache_yaml,
+        load_cache_data,
     )
     from . import path_to_url
 
@@ -285,9 +287,11 @@ def test_build_cache_e2e_standalone_offline_metadata_and_status_refresh(tmp_path
             output_dir=str(out_dir),
         )
 
-        # Load strictly from kilted-extended-cache.yaml.gz without any Index
-        with gzip.open(out_dir / 'kilted-extended-cache.yaml.gz', 'rb') as f:
-            raw_data = load_cache_yaml(f.read().decode('utf-8'))
+        # Load strictly from kilted-extended-cache.json.zst without any Index
+        raw_data = load_cache_data(
+            (out_dir / 'kilted-extended-cache.json.zst').read_bytes(),
+            filename='kilted-extended-cache.json.zst',
+        )
         validator.validate(raw_data)
 
         offline_cache = DistributionCache(raw_data['name'], data=raw_data)
@@ -326,7 +330,7 @@ def test_build_cache_e2e_structured_truncation_and_warm_rebuild(tmp_path, monkey
         CachedSourceManifestProvider,
         Distribution,
         DistributionCache,
-        load_cache_yaml,
+        load_cache_data,
     )
     from . import path_to_url
 
@@ -406,12 +410,14 @@ def test_build_cache_e2e_structured_truncation_and_warm_rebuild(tmp_path, monkey
             config='extended',
             output_dir=str(out_dir),
         )
-        ext_text = (out_dir / 'rolling-extended-cache.yaml').read_text(encoding='utf-8')
+        ext_text = (out_dir / 'rolling-extended-cache.json').read_text(encoding='utf-8')
         assert 'Truncated content' not in ext_text
-        raw_data = load_cache_yaml(ext_text)
-        with gzip.open(out_dir / 'rolling-extended-cache.yaml.gz', 'rb') as f:
-            gz_data = load_cache_yaml(f.read().decode('utf-8'))
-        assert raw_data == gz_data
+        raw_data = load_cache_data(ext_text, filename='rolling-extended-cache.json')
+        zst_data = load_cache_data(
+            (out_dir / 'rolling-extended-cache.json.zst').read_bytes(),
+            filename='rolling-extended-cache.json.zst',
+        )
+        assert raw_data == zst_data
         validator.validate(raw_data)
 
         repo_data = raw_data['source_repo_resources']['doc_repo']

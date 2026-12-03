@@ -33,6 +33,9 @@
 
 import copy
 import datetime
+import gzip
+import io
+import json
 import os
 import threading
 import time
@@ -98,6 +101,88 @@ def load_cache_yaml(yaml_str):
     """Safely parse a distribution or release cache YAML payload, tolerating
     legacy Python 2 ``!!python/str`` and ``!!python/unicode`` string tags."""
     return yaml.load(yaml_str, Loader=_LegacyCacheSafeLoader)
+
+
+ZSTD_WINDOW_LOG = 27
+
+
+def compress_zstd(data, level=3):
+    """Compress *data* (bytes or UTF-8 str) into a zstd frame with LDM enabled."""
+    if isinstance(data, str):
+        data = data.encode('utf-8')
+    try:
+        from compression import zstd
+        cp = zstd.CompressionParameter
+        options = {
+            cp.compression_level: level,
+            cp.enable_long_distance_matching: 1,
+            cp.window_log: ZSTD_WINDOW_LOG,
+        }
+        return zstd.compress(data, options=options)
+    except ImportError:
+        import zstandard
+        params = zstandard.ZstdCompressionParameters.from_level(
+            level, enable_ldm=True, window_log=ZSTD_WINDOW_LOG
+        )
+        return zstandard.ZstdCompressor(compression_params=params).compress(data)
+
+
+def decompress_zstd(data):
+    """Decompress zstd *data* (single-shot or streaming frames) into bytes."""
+    try:
+        from compression import zstd
+        return zstd.decompress(data)
+    except ImportError:
+        import zstandard
+        with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
+            return reader.read()
+
+
+def load_cache_data(payload, filename=None):
+    """Load a distribution cache payload from JSON, zstd JSON, YAML, or gzip YAML."""
+    fname = filename.lower() if filename else ''
+    if isinstance(payload, bytes):
+        if fname.endswith('.zst'):
+            payload = decompress_zstd(payload)
+        elif fname.endswith('.gz'):
+            payload = gzip.decompress(payload)
+        payload = payload.decode('utf-8')
+    if fname.endswith('.json') or fname.endswith('.json.zst'):
+        return json.loads(payload)
+    if fname.endswith('.yaml') or fname.endswith('.yaml.gz'):
+        return load_cache_yaml(payload)
+    if payload.lstrip().startswith('{'):
+        return json.loads(payload)
+    return load_cache_yaml(payload)
+
+
+def _ensure_str_keys(obj):
+    """Convert non-string dict keys to strings recursively without mutating *obj*."""
+    if isinstance(obj, dict):
+        out = None
+        for idx, (k, v) in enumerate(obj.items()):
+            nv = _ensure_str_keys(v)
+            if isinstance(k, str):
+                sk = k
+            elif isinstance(k, bool):
+                sk = 'true' if k else 'false'
+            else:
+                sk = str(k)
+            if out is None and (sk is not k or nv is not v):
+                out = {ik: iv for ik, iv in list(obj.items())[:idx]}
+            if out is not None and sk not in out:
+                out[sk] = nv
+        return out if out is not None else obj
+    if isinstance(obj, list):
+        out = None
+        for idx, item in enumerate(obj):
+            nitem = _ensure_str_keys(item)
+            if out is None and nitem is not item:
+                out = list(obj[:idx])
+            if out is not None:
+                out.append(nitem)
+        return out if out is not None else obj
+    return obj
 
 
 def _resolve_git_remote_ref_details(url, version):
@@ -257,7 +342,7 @@ def _normalize_rosdep_config(raw_value, strict=True):
             cfg['platforms'] = p
         elif strict:
             raise ValueError('Invalid rosdep platforms setting: %r' % (p,))
-    for k in ('limit', 'min_update_delta', 'yaml_alias_min_length'):
+    for k in ('limit', 'min_update_delta'):
         if raw_value.get(k) is not None:
             cfg[k] = int(raw_value[k])
         elif k == 'limit' and k in raw_value:
@@ -278,7 +363,6 @@ class CacheConfig(dict):
     DEFAULT_DOC_MAX_LINES = 100
     DEFAULT_FALLBACK_SRC_TO_DOC = True
     DEFAULT_MIN_UPDATE_DELTA = 3600
-    DEFAULT_YAML_ALIAS_MIN_LENGTH = 300
     DEFAULT_PACKAGE_RESOURCES = ('package.xml', 'README.md', 'CHANGELOG.rst')
     DEFAULT_SOURCE_PACKAGE_RESOURCES = (
         'package.xml',
@@ -309,7 +393,6 @@ class CacheConfig(dict):
         'fallback_src_to_doc',
         'min_update_delta',
         'failure_retry_delta',
-        'yaml_alias_min_length',
         'limit',
         'rosdep',
     }
@@ -370,9 +453,6 @@ class CacheConfig(dict):
         self['failure_retry_delta'] = (
             int(failure_delta_val) if failure_delta_val is not None else None
         )
-        self['yaml_alias_min_length'] = int(
-            raw.get('yaml_alias_min_length', self.DEFAULT_YAML_ALIAS_MIN_LENGTH)
-        )
         limit_val = raw.get('limit', None)
         self['limit'] = int(limit_val) if limit_val is not None else None
         self['rosdep'] = _normalize_rosdep_config(raw.get('rosdep'), strict=strict)
@@ -402,10 +482,6 @@ class CacheConfig(dict):
         if self['failure_retry_delta'] is not None:
             return self['failure_retry_delta']
         return self['min_update_delta']
-
-    @property
-    def yaml_alias_min_length(self):
-        return self['yaml_alias_min_length']
 
     @property
     def limit(self):
@@ -1159,7 +1235,7 @@ class DistributionCache(object):
         if self.failed_source_repos:
             data['failed_source_repos'] = self.failed_source_repos
         if self.rosdep_resources:
-            data['rosdep_resources'] = self.rosdep_resources
+            data['rosdep_resources'] = _ensure_str_keys(self.rosdep_resources)
         return data
 
     def _validate_source_repo_entry(

@@ -20,7 +20,7 @@ DEFAULT_ROSDEP_SOURCES = (
 )
 DEFAULT_ROSDEP_CONFIG = {
     'enabled': False, 'sources': list(DEFAULT_ROSDEP_SOURCES), 'platforms': 'all',
-    'limit': None, 'min_update_delta': 86400, 'yaml_alias_min_length': 20,
+    'limit': None, 'min_update_delta': 86400,
     'debian_base_url': 'https://packages.debian.org', 'ubuntu_base_url': 'https://packages.ubuntu.com',
     'pypi_base_url': 'https://pypi.org/pypi', 'debian_fallback_release': 'stable',
 }
@@ -192,36 +192,6 @@ def parse_pypi_metadata(raw_bytes, pkg_name):
     if lic:
         meta['license'] = lic
     return meta
-
-
-def intern_rosdep_data(keys_data, min_str_length=20):
-    """Return ``(interned_copy, reused_ids)`` sharing equal non-empty containers and long strings."""
-    memo, reused_ids = {}, set()
-
-    def _intern(key, val):
-        if key in memo:
-            reused_ids.add(id(memo[key]))
-            return memo[key], key
-        memo[key] = val
-        return val, key
-
-    def _visit(node):
-        if isinstance(node, str):
-            return _intern(('s', node), node) if len(node) >= min_str_length else (node, ('s', node))
-        if isinstance(node, list):
-            parts = [_visit(x) for x in node]
-            vals, k = [v for v, _ in parts], ('l', tuple(ck for _, ck in parts))
-            return _intern(k, vals) if vals else (vals, k)
-        if isinstance(node, dict):
-            out, keys = {}, []
-            for dk, dv in node.items():
-                out[dk], ck = _visit(dv)
-                keys.append((type(dk).__name__, str(dk), ck))
-            k = ('d', tuple(sorted(keys)))
-            return _intern(k, out) if out else (out, k)
-        return node, (type(node).__name__, node)
-
-    return _visit(keys_data)[0], reused_ids
 
 
 def _iter_pkgs(keys_dict, rel_plats, deb_fb):

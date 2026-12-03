@@ -138,7 +138,7 @@ def test_index_extended_distribution_cache_urls():
     url = path_to_url(os.path.join(FILES_DIR, 'index_v4.yaml'))
     i = get_index(url)
     assert i.distributions['foo']['distribution_cache'].endswith('foo/release-cache.yaml')
-    assert i.distributions['foo']['extended_distribution_cache'].endswith('foo/release-extended-cache.yaml')
+    assert i.distributions['foo']['extended_distribution_cache'].endswith('foo/release-extended-cache.json')
 
     # Explicit extended_distribution_cache in index data
     explicit_index = Index(

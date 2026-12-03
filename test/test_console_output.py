@@ -1,4 +1,5 @@
 import datetime
+import json
 from unittest.mock import patch
 
 import yaml
@@ -212,8 +213,8 @@ def test_homogenized_console_output_across_datatypes_and_modes(tmp_path, monkeyp
     assert 'source fetch summary [distro_b]' in out
 
     # Persist distro_a cache to disk and rebuild with debug=True -> cache hits & skipped entries reported
-    (tmp_path / 'distro_a-extended-cache.yaml').write_text(
-        yaml.safe_dump(caches['distro_a'].get_data(version=3))
+    (tmp_path / 'distro_a-extended-cache.json').write_text(
+        json.dumps(caches['distro_a'].get_data(version=3))
     )
     with patch('rosdistro.Distribution.default_manifest_providers', [gh_rel, gl_rel]), \
             patch('rosdistro.Distribution.default_source_manifest_providers', [gh_src]):
@@ -281,7 +282,8 @@ def test_custom_resource_uses_generic_reporting_without_custom_code(tmp_path, mo
     assert '[rolling] [release:LICENSE] custom_pkg via=github (ok,' in out
     assert '[rolling] [source:repo] custom_repo via=github (ok,' in out
     assert '[rolling] [cache:write] rolling-cache.yaml via=legacy_yaml (ok,' in out
-    assert '[rolling] [cache:write] rolling-extended-cache.yaml via=extended_yaml (ok,' in out
+    assert '[rolling] [cache:write] rolling-extended-cache.json via=extended_json (ok,' in out
+    assert '[rolling] [cache:write] rolling-extended-cache.json.zst via=extended_zstd (ok,' in out
 
 
 def test_update_distribution_validation_console_output(capsys):
