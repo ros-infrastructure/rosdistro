@@ -367,3 +367,130 @@ def test_rosdep_overlay_numeric_vs_quoted_key_collision_and_previous_cache_norma
     assert fallback['keys']['my-dep']['raw'] == {'rhel': {'8': ['pkg-a']}, 'opensuse': {'15.5': ['pkg-d']}}
     assert fallback['keys']['my-dep']['resolved'] == {'rhel': {'8': {'dnf': {'packages': {'pkg-a': {}}}}}}
 
+
+def test_rosdep_progress_and_summary_reporting(monkeypatch, capsys):
+    from rosdistro import CacheProfiler, FetchReporter, use_profiler, use_reporter
+    import rosdistro.cache_profiler as cache_profiler_mod
+    import rosdistro.rosdep_cache as rosdep_cache_mod
+
+    base_yaml = (
+        'ace:\n'
+        '  debian:\n'
+        '    bullseye: [libace-dev]\n'
+        '    "*": [libace-dev]\n'
+        '  ubuntu:\n'
+        '    trusty: [libace-dev]\n'
+        'py-deps:\n'
+        '  "*":\n'
+        '    pip: [pkg-a, pkg-b, missing-py, bad-py]\n'
+    )
+    deb_all = gzip.compress(b'libace-dev (7.0-1) ACE dev package description\n')
+
+    def fake_open(url, timeout=30):
+        if url.endswith('base.yaml'):
+            return _resp(base_yaml)
+        if 'bullseye/allpackages' in url or 'trusty/allpackages' in url or url.endswith('/missing-py/json'):
+            raise _err(url, 404)
+        if url.endswith('/bad-py/json'):
+            raise _err(url, 503)
+        if 'bookworm/allpackages' in url or 'stable/allpackages' in url:
+            return _resp(deb_all)
+        if url.endswith('/pkg-a/json') or url.endswith('/pkg-b/json'):
+            return _resp(json.dumps({'info': {'summary': 'A pip tool', 'version': '1.0'}}))
+        raise AssertionError('unexpected URL: %s' % url)
+
+    cfg = {'sources': ['rosdep/base.yaml'], 'min_update_delta': 86400}
+    df = DistributionFile('rolling', _dist({'debian': ['bookworm']}))
+
+    # 1. Standalone call without active reporter stays quiet on stdout
+    with patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        build_rosdep_cache(_idx(), cfg, distribution_file=df, now=_NOW)
+    assert capsys.readouterr().out == ''
+
+    # 2. Cold run with active FetchReporter (debug=False): header, source, apt, periodic pip progress, summary
+    monkeypatch.setattr(rosdep_cache_mod, 'DEFAULT_PIP_PROGRESS_STEP', 2)
+    with use_reporter(FetchReporter(debug=False)), patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        r1 = build_rosdep_cache(_idx(), cfg, distribution_file=df, now=_NOW, dist_name='rolling')
+    cold_out = capsys.readouterr().out
+    assert '- fetch rosdep resources (1 source, platforms=all)' in cold_out
+    assert '[rolling] [rosdep:source] rosdep/base.yaml via=http (ok,' in cold_out
+    assert 'keys=2)' in cold_out
+    assert (
+        '- rosdep resolved 2 keys (3 apt suites: 3 to fetch, 0 cached; 4 pip packages: 4 to fetch, 0 cached)'
+        in cold_out
+    )
+    assert '[rolling] [rosdep:apt] debian:bookworm via=apt (ok,' in cold_out
+    assert 'packages=1/1)' in cold_out
+    assert '[rolling] [rosdep:apt] debian:bullseye via=apt (ok,' in cold_out
+    assert 'packages=1/1, fallback=stable)' in cold_out
+    assert '[rolling] [rosdep:apt] ubuntu:trusty via=apt (not_found,' in cold_out
+    assert '- fetch rosdep PyPI metadata (4 packages)' in cold_out
+    # Intermediate progress at 2/4 and final completion at 4/4
+    assert '[rolling] [rosdep:pip] 2/4 (' in cold_out
+    assert 'remaining)' in cold_out
+    assert '[rolling] [rosdep:pip] 4/4 (ok=2, not_found=1, failed=1,' in cold_out
+    # Non-debug mode must not emit per-package pip fetch lines
+    assert '[rosdep:pip] pkg-a via=pypi' not in cold_out
+    assert '- rosdep fetch summary [rolling]: 8 item(s) in ' in cold_out
+    assert 'pypi=4' in cold_out and 'apt=3' in cold_out and 'http=1' in cold_out
+
+    # 3. Warm rebuild within TTL (debug=False): skips live apt/pip lines for cached items, fetches only failed bad-py
+    with use_reporter(FetchReporter(debug=False)), patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        build_rosdep_cache(
+            _idx(), cfg, distribution_file=df, previous_cache=r1,
+            now=_NOW + datetime.timedelta(hours=1), dist_name='rolling',
+        )
+    warm_out = capsys.readouterr().out
+    assert (
+        '- rosdep resolved 2 keys (3 apt suites: 0 to fetch, 3 cached; 4 pip packages: 1 to fetch, 3 cached)'
+        in warm_out
+    )
+    assert '[rosdep:apt]' not in warm_out
+    assert '- fetch rosdep PyPI metadata (1 of 4 packages to fetch)' in warm_out
+    assert '[rolling] [rosdep:pip] 1/1 (ok=0, not_found=0, failed=1,' in warm_out
+    assert 'cache=6' in warm_out
+
+    # 4. Warm rebuild with debug=True surfaces individual cached apt & pip entries
+    with use_reporter(FetchReporter(debug=True)), patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        build_rosdep_cache(
+            _idx(), cfg, distribution_file=df, previous_cache=r1,
+            now=_NOW + datetime.timedelta(hours=1), dist_name='rolling',
+        )
+    debug_out = capsys.readouterr().out
+    assert '[rolling] [rosdep:apt] debian:bookworm via=cache (ok,' in debug_out
+    assert '[rolling] [rosdep:pip] pkg-a via=cache (ok,' in debug_out
+    assert '[rolling] [rosdep:pip] bad-py via=pypi (failed,' in debug_out
+
+    # 5. Session cache reuse across distros reports session_cache without spamming live lines
+    session = {}
+    with use_reporter(FetchReporter(debug=False)), patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        build_rosdep_cache(_idx(), cfg, distribution_file=df, session_cache=session, now=_NOW, dist_name='distro_a')
+        capsys.readouterr()
+        build_rosdep_cache(_idx(), cfg, distribution_file=df, session_cache=session, now=_NOW, dist_name='distro_b')
+    sess_out = capsys.readouterr().out
+    assert (
+        '- rosdep resolved 2 keys (3 apt suites: 0 to fetch, 3 cached; 4 pip packages: 0 to fetch, 4 cached)'
+        in sess_out
+    )
+    assert '[rosdep:source]' not in sess_out
+    assert '[rosdep:apt]' not in sess_out
+    assert '- fetch rosdep PyPI metadata' not in sess_out
+    assert '- rosdep fetch summary [distro_b]: 8 item(s) in ' in sess_out
+    assert 'session_cache=8' in sess_out
+
+    # 6. Profiler records rosdep fetch resource/fetch types when OpenTelemetry is available
+    if cache_profiler_mod.HAS_OTEL_API and cache_profiler_mod.HAS_OTEL_SDK:
+        profiler = CacheProfiler(enabled=True, record_spans=True, debug=False)
+        with use_profiler(profiler), patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+            with profiler.span('phase:rosdep_fetch', kind='phase', dist_name='rolling'):
+                build_rosdep_cache(_idx(), cfg, distribution_file=df, now=_NOW, dist_name='rolling')
+        capsys.readouterr()
+        prof = profiler.to_dict(include_trace_events=False)['rosdistroProfile']
+        profiler.shutdown()
+        assert 'rosdep:source' in prof['by_resource_type']
+        assert 'rosdep:apt' in prof['by_resource_type']
+        assert 'rosdep:pip' in prof['by_resource_type']
+        assert 'pypi' in prof['by_fetch_type']
+        assert 'apt' in prof['by_fetch_type']
+        assert 'http' in prof['by_fetch_type']
+

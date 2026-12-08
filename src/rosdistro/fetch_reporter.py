@@ -205,7 +205,7 @@ class FetchReporter(object):
             return True
         if resource_type == 'cache:validate_source_ref':
             return fetch_type == 'git_ls_remote' or status in ('dropped', 'failed')
-        return fetch_type not in ('cache', 'skipped')
+        return fetch_type not in ('cache', 'skipped', 'session_cache')
 
     def report_fetch(
         self,
@@ -284,6 +284,15 @@ def use_reporter(reporter):
         yield reporter
     finally:
         _active_reporter_local.reporter = prev
+
+
+def emit_console(line):
+    """Write a status or summary line to console via the active reporter, or log at debug level."""
+    reporter = get_active_reporter()
+    if reporter is not None:
+        reporter._write_console(line)
+    else:
+        logger.debug(line)
 
 
 def report_fetch(

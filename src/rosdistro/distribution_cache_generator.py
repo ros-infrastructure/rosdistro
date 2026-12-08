@@ -1302,7 +1302,7 @@ def _generate_distribution_cache_impl(
             prev_rosdep = None if preclean else getattr(cache, 'rosdep_resources', None)
             cache.rosdep_resources = build_rosdep_cache(
                 index, cache_config['rosdep'], distribution_file=getattr(cache, 'distribution_file', None),
-                previous_cache=prev_rosdep, session_cache=session_cache)
+                previous_cache=prev_rosdep, session_cache=session_cache, dist_name=dist_name)
 
     if errors:
         if strict:

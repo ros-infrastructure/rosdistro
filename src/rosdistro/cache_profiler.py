@@ -333,7 +333,7 @@ class RosdistroSpanProcessor(SpanProcessor):
         if self.slowest_limit <= 0:
             return
         if ft in (
-            'cache', 'skipped', 'ttl_skip', 'pinned_hash', 'known_remote_ref', 'github_graphql'
+            'cache', 'skipped', 'session_cache', 'ttl_skip', 'pinned_hash', 'known_remote_ref', 'github_graphql'
         ) and dur_s < 0.005:
             return
         self._slowest_seq += 1
