@@ -1,0 +1,72 @@
+---
+name: Publish rosdistro cache to GitHub Pages
+
+on:  # yamllint disable-line rule:truthy
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: 'Name of the staged cache artifact to publish'
+        type: string
+        required: false
+        default: 'rosdistro-cache'
+      pages-artifact-name:
+        description: 'Name of the intermediate GitHub Pages tar artifact'
+        type: string
+        required: false
+        default: 'github-pages'
+      retention-days:
+        description: 'Retention period in days for the Pages artifact'
+        type: number
+        required: false
+        default: 1
+    outputs:
+      page-url:
+        description: 'URL of the deployed GitHub Pages site'
+        value: ${{ jobs.deploy.outputs.page-url }}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Package GitHub Pages artifact
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+    steps:
+      - name: Download staged cache artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: _site
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          name: ${{ inputs.pages-artifact-name }}
+          path: _site
+          retention-days: ${{ inputs.retention-days }}
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: [package]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      page-url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ inputs.pages-artifact-name }}

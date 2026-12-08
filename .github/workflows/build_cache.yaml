@@ -1,0 +1,368 @@
+---
+name: Build rosdistro cache
+
+on:  # yamllint disable-line rule:truthy
+  workflow_call:
+    inputs:
+      index:
+        description: 'Local path or URL to index-v4.yaml'
+        type: string
+        required: false
+        default: 'index-v4.yaml'
+      distros:
+        description: 'Space-separated distro names to build (empty = all)'
+        type: string
+        required: false
+        default: ''
+      config:
+        description: >-
+          Optional CacheConfig YAML path or preset (empty uses --extended)
+        type: string
+        required: false
+        default: ''
+      rosdep-base-url:
+        description: >-
+          Optional base URL used to resolve relative rosdep.sources entries
+          (useful for standalone index-v4.yaml repos without rosdep/ files)
+        type: string
+        required: false
+        default: ''
+      min-update-delta:
+        description: 'Minimum source cache age in seconds before revalidation'
+        type: string
+        required: false
+        default: ''
+      jobs:
+        description: 'Parallel worker threads for source repo queries'
+        type: string
+        required: false
+        default: ''
+      limit:
+        description: 'Optional repo/package scan limit for testing'
+        type: string
+        required: false
+        default: ''
+      preclean:
+        description: 'Ignore saved cache and rebuild from scratch'
+        type: boolean
+        required: false
+        default: false
+      strict:
+        description: 'Fail if any release package.xml has errors'
+        type: boolean
+        required: false
+        default: false
+      debug:
+        description: 'Enable debug logging in rosdistro_build_cache'
+        type: boolean
+        required: false
+        default: false
+      profile:
+        description: 'Install profiling extras and upload timing artifacts'
+        type: boolean
+        required: false
+        default: false
+      include-legacy-cache:
+        description: 'Include *-cache.yaml.gz files in published artifact'
+        type: boolean
+        required: false
+        default: true
+      include-uncompressed:
+        description: 'Include uncompressed .json/.yaml files in artifact'
+        type: boolean
+        required: false
+        default: false
+      include-index:
+        description: 'Copy local index file into published artifact root'
+        type: boolean
+        required: false
+        default: true
+      cache-key-prefix:
+        description: 'Prefix for GitHub Actions cache keys'
+        type: string
+        required: false
+        default: 'rosdistro-extended-cache-v3-json-zst'
+      artifact-name:
+        description: 'Name of the uploaded staged cache artifact'
+        type: string
+        required: false
+        default: 'rosdistro-cache'
+      artifact-retention-days:
+        description: 'Retention period in days for uploaded artifacts'
+        type: number
+        required: false
+        default: 1
+      python-version:
+        description: 'Python version used to run rosdistro_build_cache'
+        type: string
+        required: false
+        default: '3.12'
+      rosdistro-repository:
+        description: 'Override rosdistro repo (defaults to workflow repo)'
+        type: string
+        required: false
+        default: ''
+      rosdistro-ref:
+        description: 'Override rosdistro ref (defaults to workflow SHA)'
+        type: string
+        required: false
+        default: ''
+      timeout-minutes:
+        description: 'Job timeout in minutes (leaves headroom for cache save)'
+        type: number
+        required: false
+        default: 300
+    secrets:
+      github-token:
+        description: 'Optional GitHub token with higher API rate limit'
+        required: false
+    outputs:
+      artifact-name:
+        description: 'Name of the uploaded staged cache artifact'
+        value: ${{ jobs.build.outputs.artifact-name }}
+      artifact-id:
+        description: 'ID of the uploaded staged cache artifact'
+        value: ${{ jobs.build.outputs.artifact-id }}
+
+concurrency:
+  group: rosdistro-cache-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build rosdistro cache
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    outputs:
+      artifact-name: ${{ inputs.artifact-name }}
+      artifact-id: ${{ steps.upload-cache.outputs.artifact-id }}
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout rosdistro
+        uses: actions/checkout@v7
+        with:
+          repository: >-
+            ${{ inputs.rosdistro-repository || job.workflow_repository }}
+          ref: ${{ inputs.rosdistro-ref || job.workflow_sha }}
+          path: _rosdistro_src
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install rosdistro
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          if [ "${PROFILE}" = "true" ]; then
+            python3 -m pip install "./_rosdistro_src[profile]"
+          else
+            python3 -m pip install "./_rosdistro_src"
+          fi
+
+      - name: Compute cache key
+        id: cache-key
+        env:
+          PREFIX: ${{ inputs.cache-key-prefix }}
+          INDEX: ${{ inputs.index }}
+          CONFIG: ${{ inputs.config }}
+          ROSDEP_BASE_URL: ${{ inputs.rosdep-base-url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          hash_input() {
+            printf 'index=%s\n' "${INDEX}"
+            if [ -f "${INDEX}" ]; then
+              sha256sum "${INDEX}" | awk '{print $1}'
+            fi
+            printf 'config=%s\n' "${CONFIG}"
+            if [ -n "${CONFIG}" ] && [ -f "${CONFIG}" ]; then
+              sha256sum "${CONFIG}" | awk '{print $1}'
+            fi
+            printf 'rosdep_base_url=%s\n' "${ROSDEP_BASE_URL}"
+          }
+          h="$(hash_input | sha256sum | cut -c1-16)"
+          {
+            echo "hash=${h}"
+            echo "key=${PREFIX}-${h}-${RUN_ID}-${RUN_ATTEMPT}"
+            echo "restore_exact=${PREFIX}-${h}-"
+            echo "restore_any=${PREFIX}-"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Restore rosdistro extended cache
+        if: ${{ !inputs.preclean }}
+        uses: actions/cache/restore@v6
+        with:
+          path: _cache/*-extended-cache.json.zst
+          key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.cache-key.outputs.restore_exact }}
+            ${{ steps.cache-key.outputs.restore_any }}
+
+      - name: Build rosdistro caches
+        env:
+          GITHUB_TOKEN: ${{ secrets.github-token || github.token }}
+          INDEX: ${{ inputs.index }}
+          DISTROS: ${{ inputs.distros }}
+          CONFIG: ${{ inputs.config }}
+          ROSDEP_BASE_URL: ${{ inputs.rosdep-base-url }}
+          MIN_UPDATE_DELTA: ${{ inputs.min-update-delta }}
+          JOBS: ${{ inputs.jobs }}
+          LIMIT: ${{ inputs.limit }}
+          PRECLEAN: ${{ inputs.preclean }}
+          STRICT: ${{ inputs.strict }}
+          DEBUG: ${{ inputs.debug }}
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          mkdir -p _cache
+          index_arg="${INDEX}"
+          if [ -f "${INDEX}" ]; then
+            index_arg="$(realpath "${INDEX}")"
+          fi
+
+          args=()
+          if [ -n "${ROSDEP_BASE_URL}" ]; then
+            python3 - <<'PY'
+          import os
+          import yaml
+          from rosdistro.distribution_cache import CacheConfig
+          from rosdistro.rosdep_cache import resolve_source_url
+
+          raw_cfg = os.environ['CONFIG'] or 'extended'
+          base_url = os.environ['ROSDEP_BASE_URL']
+          cfg = CacheConfig.from_input(raw_cfg)
+          sources = cfg['rosdep'].get('sources') or []
+          cfg['rosdep']['sources'] = [
+              resolve_source_url(s, base_url) for s in sources
+          ]
+          with open('_generated_cache_config.yaml', 'w', encoding='utf-8') as f:
+              yaml.safe_dump(cfg.to_dict(), f, sort_keys=False)
+          PY
+            args+=(--config "$(realpath _generated_cache_config.yaml)")
+          elif [ -n "${CONFIG}" ]; then
+            config_arg="${CONFIG}"
+            if [ -f "${CONFIG}" ]; then
+              config_arg="$(realpath "${CONFIG}")"
+            fi
+            args+=(--config "${config_arg}")
+          else
+            args+=(--extended)
+          fi
+
+          [ -n "${MIN_UPDATE_DELTA}" ] && \
+            args+=(--min-update-delta "${MIN_UPDATE_DELTA}")
+          [ -n "${JOBS}" ] && args+=(--jobs "${JOBS}")
+          [ -n "${LIMIT}" ] && args+=(--limit "${LIMIT}")
+          [ "${PRECLEAN}" = "true" ] && args+=(--preclean)
+          [ "${STRICT}" = "true" ] && args+=(--strict)
+          [ "${DEBUG}" = "true" ] && args+=(--debug)
+          if [ "${PROFILE}" = "true" ]; then
+            mkdir -p _profile
+            args+=(--profile-dir "$(realpath _profile)")
+          fi
+
+          args+=("${index_arg}")
+          if [ -n "${DISTROS}" ]; then
+            read -r -a distro_list <<< "${DISTROS}"
+            args+=("${distro_list[@]}")
+          fi
+
+          (cd _cache && rosdistro_build_cache "${args[@]}")
+
+      - name: Check cache files before saving
+        id: check-cache
+        if: always()
+        run: |
+          if compgen -G "_cache/*-extended-cache.json.zst" > /dev/null; then
+            echo "has_files=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_files=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Save rosdistro extended cache
+        if: always() && steps.check-cache.outputs.has_files == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: _cache/*-extended-cache.json.zst
+          key: ${{ steps.cache-key.outputs.key }}
+
+      - name: Upload profiling artifact
+        if: always() && inputs.profile
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-name }}-profile
+          path: _profile
+          retention-days: ${{ inputs.artifact-retention-days }}
+          if-no-files-found: ignore
+
+      - name: Stage publishable cache files
+        env:
+          INDEX: ${{ inputs.index }}
+          INCLUDE_LEGACY: ${{ inputs.include-legacy-cache }}
+          INCLUDE_UNCOMPRESSED: ${{ inputs.include-uncompressed }}
+          INCLUDE_INDEX: ${{ inputs.include-index }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import shutil
+          from rosdistro import get_index
+          from rosdistro.common import path_to_url
+
+          index_arg = os.environ['INDEX']
+          is_local = os.path.isfile(index_arg)
+          index_url = path_to_url(index_arg) if is_local else index_arg
+          index = get_index(index_url)
+
+          include_legacy = os.environ['INCLUDE_LEGACY'] == 'true'
+          include_uncomp = os.environ['INCLUDE_UNCOMPRESSED'] == 'true'
+          include_index = os.environ['INCLUDE_INDEX'] == 'true'
+
+          suffixes = ['-extended-cache.json.zst']
+          if include_legacy:
+              suffixes.append('-cache.yaml.gz')
+          if include_uncomp:
+              suffixes.append('-extended-cache.json')
+              if include_legacy:
+                  suffixes.append('-cache.yaml')
+
+          os.makedirs('_publish', exist_ok=True)
+          copied = 0
+          for dist in sorted(index.distributions):
+              for suffix in suffixes:
+                  src = os.path.join('_cache', f'{dist}{suffix}')
+                  if os.path.isfile(src):
+                      dst = os.path.join('_publish', f'{dist}{suffix}')
+                      shutil.copy2(src, dst)
+                      copied += 1
+
+          if copied == 0:
+              raise SystemExit('No cache files found to stage in _publish/')
+
+          if include_index and is_local:
+              dest = os.path.join('_publish', os.path.basename(index_arg))
+              shutil.copy2(index_arg, dest)
+          PY
+          ls -lh _publish
+
+      - name: Upload staged cache artifact
+        id: upload-cache
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: _publish
+          retention-days: ${{ inputs.artifact-retention-days }}
+          compression-level: ${{ inputs.include-uncompressed && 6 || 0 }}
+          if-no-files-found: error

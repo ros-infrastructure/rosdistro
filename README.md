@@ -69,3 +69,84 @@ Because spans are emitted through `opentelemetry.trace` with `rosdistro.*` attri
 
 - Run `rosdistro_build_cache` under `opentelemetry-instrument` (with `OTEL_EXPORTER_OTLP_ENDPOINT` configured), or
 - Pass your own `opentelemetry.sdk.trace.TracerProvider` into `CacheProfiler(tracer_provider=...)` (or attach `RosdistroSpanProcessor` directly to an existing provider).
+
+## Reusable Cache Build & Publish Workflows
+
+This repository provides two decoupled reusable GitHub Actions workflows (`on: workflow_call` only — they do not run or deploy in `ros-infrastructure/rosdistro` itself):
+
+- `.github/workflows/build_cache.yaml`: Installs the matching `rosdistro` commit (via `job.workflow_repository` and `job.workflow_sha`), restores and saves `_cache/*-extended-cache.json.zst` in the caller repository's GitHub Actions cache (`if: always()` so partial per-distro progress is retained on failures or timeouts), runs `rosdistro_build_cache`, stages files for distributions listed in the index, and uploads a backend-agnostic workflow artifact (`rosdistro-cache` by default). Requires only `contents: read`.
+- `.github/workflows/publish_cache_pages.yaml`: Downloads the staged cache artifact by `artifact-name`, packages it with `actions/upload-pages-artifact`, and deploys it in a separate job with `actions/deploy-pages` (requires `contents: read`, `pages: write`, and `id-token: write`). Replace this job (or add a sibling job consuming the same `artifact-name`) when publishing to external flat-file hosting such as `ros.org`.
+
+### Example Caller Repository Setup
+
+GitHub Actions reusable workflows cannot propagate `push` or `schedule` triggers to calling repositories, so declare those triggers in the caller repo (e.g. `.github/workflows/update_cache.yaml`). For GitHub Pages deployment, configure **Settings → Pages → Build and deployment → Source: GitHub Actions** once on the caller repository.
+
+```yaml
+name: Build and publish rosdistro cache
+
+on:
+  push:
+    branches: ['main']
+  schedule:
+    - cron: '17 * * * *'  # hourly; offset from :00 to reduce queue delay
+  workflow_dispatch:
+    inputs:
+      preclean:
+        description: 'Rebuild cache from scratch'
+        type: boolean
+        default: false
+
+concurrency:
+  group: rosdistro-cache-pipeline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    uses: ros-infrastructure/rosdistro/.github/workflows/build_cache.yaml@extended_cache_refactor
+    with:
+      index: index-v4.yaml
+      rosdep-base-url: https://raw.githubusercontent.com/ros/rosdistro/master
+      preclean: ${{ inputs.preclean || false }}
+
+  publish:
+    needs: [build]
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ros-infrastructure/rosdistro/.github/workflows/publish_cache_pages.yaml@extended_cache_refactor
+    with:
+      artifact-name: ${{ needs.build.outputs.artifact-name }}
+```
+
+### Standalone `index-v4.yaml` Notes
+
+- Use **absolute** URLs for `distribution`, `distribution_cache`, and `extended_distribution_cache` so the index resolves consistently whether fetched from GitHub Pages, `raw.githubusercontent.com`, or a local `file://` checkout (including cold-start remote cache fallback):
+
+  ```yaml
+  distributions:
+    rolling:
+      distribution:
+        - https://raw.githubusercontent.com/ros/rosdistro/master/rolling/distribution.yaml
+      distribution_cache: https://<owner>.github.io/<repo>/rolling-cache.yaml.gz
+      extended_distribution_cache: https://<owner>.github.io/<repo>/rolling-extended-cache.json.zst
+      distribution_status: rolling
+      distribution_type: ros2
+      python_version: 3
+  type: index
+  version: 4
+  ```
+
+- **`rosdep-base-url`**: By default (`''`), relative `rosdep.sources` entries (such as `rosdep/base.yaml`) resolve relative to the index file's base URL. For standalone repositories that hold only `index-v4.yaml` without a `rosdep/` directory, pass `rosdep-base-url: https://raw.githubusercontent.com/ros/rosdistro/master` so relative sources resolve against upstream (already-absolute entries in a custom `config` are left untouched). This input can be removed once rosdep resolution is carried in rosdistro definitions directly.
+- **Common optional inputs & secrets**:
+  - `distros`: Space-separated subset of distributions to build (defaults to all in `index`).
+  - `config`: Custom `CacheConfig` YAML path or preset (`extended` / `minimal`; defaults to `--extended`).
+  - `min-update-delta`, `jobs`, `limit`, `strict`, `debug`: Forwarded directly to `rosdistro_build_cache`.
+  - `profile`: Set `true` to install `rosdistro[profile]` and upload profiling outputs (`<artifact-name>-profile`).
+  - `include-legacy-cache` (default `true`), `include-uncompressed` (default `false`), `include-index` (default `true`): Control which files are staged into the uploaded artifact.
+  - `rosdistro-repository` / `rosdistro-ref`: Override the installed `rosdistro` source (defaults to the reusable workflow's own repository and commit SHA).
+  - `secrets.github-token`: Optional token with a higher GitHub API rate limit than the default `GITHUB_TOKEN`.
+- **Scheduled runs**: GitHub only runs `schedule` triggers on the caller repository's default branch (`main`) and automatically pauses scheduled workflows in public repositories with no commits for 60 days.
+
