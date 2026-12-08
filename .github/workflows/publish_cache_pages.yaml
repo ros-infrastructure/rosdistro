@@ -19,6 +19,12 @@ on:  # yamllint disable-line rule:truthy
         type: number
         required: false
         default: 1
+      generate-index:
+        description: >-
+          Generate an index.html directory listing for directories without one
+        type: boolean
+        required: false
+        default: true
     outputs:
       page-url:
         description: 'URL of the deployed GitHub Pages site'
@@ -43,7 +49,158 @@ jobs:
           path: _site
 
       - name: Configure GitHub Pages
+        id: pages
         uses: actions/configure-pages@v6
+
+      - name: Generate directory index
+        if: ${{ inputs.generate-index }}
+        env:
+          BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          REPO_NAME: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import html
+          import os
+          from datetime import datetime, timezone
+          from urllib.parse import quote
+
+          root = '_site'
+          base = os.environ.get('BASE_PATH', '').strip('/')
+          prefix = f'/{base}' if base else ''
+          repo = os.environ.get('REPO_NAME', '')
+          server = os.environ.get('SERVER_URL', '').rstrip('/')
+          now = datetime.now(timezone.utc).strftime(
+              '%Y-%m-%d %H:%M:%S UTC'
+          )
+
+          def fmt_size(size):
+              if size < 1024:
+                  return f'{size} B'
+              val = float(size)
+              for unit in ('KiB', 'MiB', 'GiB', 'TiB'):
+                  val /= 1024.0
+                  if val < 1024.0 or unit == 'TiB':
+                      return f'{val:.1f} {unit}'
+
+          def fmt_mtime(path):
+              ts = os.path.getmtime(path)
+              dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+              return dt.strftime('%Y-%m-%d %H:%M:%S')
+
+          css = (
+              ':root{color-scheme:light dark}'
+              'body{font:15px/1.5 system-ui,sans-serif;'
+              'max-width:56rem;margin:2rem auto;padding:0 1rem}'
+              'h1{font-size:1.3rem;margin:0 0 .75rem}'
+              'table{border-collapse:collapse;width:100%}'
+              'th,td{text-align:left;padding:.35rem .6rem;'
+              'border-bottom:1px solid #8884}'
+              '.num{text-align:right;white-space:nowrap}'
+              '.name{font-family:ui-monospace,monospace;'
+              'word-break:break-all}'
+              'footer{margin-top:1.2rem;font-size:.85rem;opacity:.75}'
+          )
+
+          for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = sorted(
+                  d for d in dirnames if not d.startswith('.')
+              )
+              index_path = os.path.join(dirpath, 'index.html')
+              if os.path.exists(index_path):
+                  continue
+
+              rel = os.path.relpath(dirpath, root)
+              if rel == '.':
+                  display_path = f'{prefix}/'
+              else:
+                  sub = rel.replace(os.sep, '/')
+                  display_path = f'{prefix}/{sub}/'
+
+              rows = []
+              if rel != '.':
+                  rows.append(
+                      '<tr><td class="name"><a href="../">../</a></td>'
+                      '<td class="num">-</td>'
+                      '<td class="num">-</td></tr>'
+                  )
+              for d in dirnames:
+                  href = html.escape(quote(d, safe='') + '/', quote=True)
+                  label = html.escape(d) + '/'
+                  mtime = fmt_mtime(os.path.join(dirpath, d))
+                  rows.append(
+                      f'<tr><td class="name">'
+                      f'<a href="{href}">{label}</a></td>'
+                      f'<td class="num">-</td>'
+                      f'<td class="num">{mtime}</td></tr>'
+                  )
+              files = sorted(
+                  f for f in filenames
+                  if f != 'index.html' and not f.startswith('.')
+              )
+              for f in files:
+                  full = os.path.join(dirpath, f)
+                  size = os.path.getsize(full)
+                  href = html.escape(quote(f, safe=''), quote=True)
+                  label = html.escape(f)
+                  mtime = fmt_mtime(full)
+                  rows.append(
+                      f'<tr><td class="name">'
+                      f'<a href="{href}">{label}</a></td>'
+                      f'<td class="num" title="{size} bytes">'
+                      f'{fmt_size(size)}</td>'
+                      f'<td class="num">{mtime}</td></tr>'
+                  )
+
+              esc_path = html.escape(display_path)
+              title = f'Index of {esc_path}'
+              if repo:
+                  title += f' - {html.escape(repo)}'
+              meta = []
+              if repo and server:
+                  repo_url = html.escape(
+                      f'{server}/{quote(repo, safe="/")}', quote=True
+                  )
+                  meta.append(
+                      f'Source: <a href="{repo_url}">'
+                      f'{html.escape(repo)}</a>'
+                  )
+              elif repo:
+                  meta.append(f'Source: {html.escape(repo)}')
+              meta.append(f'Generated {now}')
+              footer = ' &middot; '.join(meta)
+              body_rows = '\n'.join(rows) or (
+                  '<tr><td colspan="3">(empty)</td></tr>'
+              )
+              doc = (
+                  '<!DOCTYPE html>\n'
+                  '<html lang="en">\n'
+                  '<head>\n'
+                  '<meta charset="utf-8">\n'
+                  '<meta name="viewport" '
+                  'content="width=device-width,initial-scale=1">\n'
+                  f'<title>{title}</title>\n'
+                  f'<style>{css}</style>\n'
+                  '</head>\n'
+                  '<body>\n'
+                  f'<h1>Index of {esc_path}</h1>\n'
+                  '<table>\n'
+                  '<thead><tr><th>Name</th>'
+                  '<th class="num">Size</th>'
+                  '<th class="num">Modified (UTC)</th></tr></thead>\n'
+                  '<tbody>\n'
+                  f'{body_rows}\n'
+                  '</tbody>\n'
+                  '</table>\n'
+                  f'<footer>{footer}</footer>\n'
+                  '</body>\n'
+                  '</html>\n'
+              )
+              with open(index_path, 'w', encoding='utf-8') as out:
+                  out.write(doc)
+              print(f'Generated {index_path}')
+          PY
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v5
