@@ -88,7 +88,8 @@ class Git(object):
     def version_gte(cls, version):
         if not cls._client_version:
             result = cls().command('--version')
-            cls._client_version = result['output'].split()[-1]
+            # Apple Git appends a build identifier after "git version <version>".
+            cls._client_version = result['output'].split()[2]
 
         return _version_gte(cls._client_version, version)
 
