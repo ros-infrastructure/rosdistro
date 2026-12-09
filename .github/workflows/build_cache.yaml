@@ -47,6 +47,11 @@ on:  # yamllint disable-line rule:truthy
         type: boolean
         required: false
         default: false
+      ignore-remote:
+        description: 'Ignore remotely published cache URLs from index'
+        type: boolean
+        required: false
+        default: false
       strict:
         description: 'Fail if any release package.xml has errors'
         type: boolean
@@ -221,6 +226,7 @@ jobs:
           JOBS: ${{ inputs.jobs }}
           LIMIT: ${{ inputs.limit }}
           PRECLEAN: ${{ inputs.preclean }}
+          IGNORE_REMOTE: ${{ inputs.ignore-remote }}
           STRICT: ${{ inputs.strict }}
           DEBUG: ${{ inputs.debug }}
           PROFILE: ${{ inputs.profile }}
@@ -266,6 +272,7 @@ jobs:
           [ -n "${JOBS}" ] && args+=(--jobs "${JOBS}")
           [ -n "${LIMIT}" ] && args+=(--limit "${LIMIT}")
           [ "${PRECLEAN}" = "true" ] && args+=(--preclean)
+          [ "${IGNORE_REMOTE}" = "true" ] && args+=(--ignore-remote)
           [ "${STRICT}" = "true" ] && args+=(--strict)
           [ "${DEBUG}" = "true" ] && args+=(--debug)
           if [ "${PROFILE}" = "true" ]; then

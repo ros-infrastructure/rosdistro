@@ -672,7 +672,7 @@ def test_expired_git_neighbor_verified_via_ls_remote_same_and_moved(tmp_path, mo
     cache_b = caches['distro_b']
     assert cache_b.source_repo_resources['unchanged_repo'].ref() == old_sha
     # Verified via ls-remote just now -> _last_update_time refreshed
-    assert (datetime.datetime.now() - cache_b.source_repo_resources['unchanged_repo'].last_update_time()).total_seconds() < 60
+    assert (datetime.datetime.now(datetime.timezone.utc) - cache_b.source_repo_resources['unchanged_repo'].last_update_time()).total_seconds() < 60
     assert cache_b.source_repo_resources['moved_repo'].ref() == new_sha
     assert cache_b.source_repo_resources['moved_repo']['pkg_moved']['README.md'] == '# Updated!'
 

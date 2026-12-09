@@ -31,7 +31,7 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-from datetime import datetime
+from datetime import datetime, timezone
 import posixpath
 import re
 
@@ -158,6 +158,12 @@ class SourceRepositoryCache(object):
                 if not isinstance(self._data[pkg_name], _PackageResourceDict):
                     self._data[pkg_name] = _PackageResourceDict(self._data[pkg_name])
 
+    @staticmethod
+    def _parse_iso_datetime(value):
+        if isinstance(value, str) and value.endswith('Z'):
+            value = value[:-1] + '+00:00'
+        return datetime.fromisoformat(value)
+
     @property
     def _last_update_time(self):
         val = self._data.get('_last_update_time')
@@ -165,7 +171,7 @@ class SourceRepositoryCache(object):
             return None
         if isinstance(val, datetime):
             return val
-        return datetime.fromisoformat(val)
+        return self._parse_iso_datetime(val)
 
     @_last_update_time.setter
     def _last_update_time(self, value):
@@ -174,7 +180,7 @@ class SourceRepositoryCache(object):
         elif isinstance(value, datetime):
             self._data['_last_update_time'] = value.isoformat()
         elif isinstance(value, str):
-            datetime.fromisoformat(value)
+            self._parse_iso_datetime(value)
             self._data['_last_update_time'] = value
         else:
             raise TypeError("Expected datetime, ISO-8601 str, or None for _last_update_time")
@@ -416,7 +422,7 @@ class SourceRepositoryCache(object):
         self._data[package_name][payload_type] = payload_string
         self._package_names.add(package_name)
         if increment_update_time:
-            self._last_update_time = datetime.now()
+            self._last_update_time = datetime.now(timezone.utc)
 
     def __iter__(self):
         """

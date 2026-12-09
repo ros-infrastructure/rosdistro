@@ -222,15 +222,23 @@ def _iter_pkgs(keys_dict, rel_plats, deb_fb):
                     yield ('pip', None, None, insts['pip'].get('packages') or {})
 
 
-def _is_fresh(state, ttl, now):
-    ts = state.get('last_update_time') if isinstance(state, dict) else None
-    if ttl <= 0 or not isinstance(ts, str):
-        return False
+def _parse_utc_timestamp(ts):
+    if not isinstance(ts, str):
+        return None
     try:
         dt = datetime.datetime.fromisoformat(ts[:-1] + '+00:00' if ts.endswith('Z') else ts)
     except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+
+
+def _is_fresh(state, ttl, now):
+    if ttl <= 0 or not isinstance(state, dict):
         return False
-    return (now - (dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc))).total_seconds() < ttl
+    dt = _parse_utc_timestamp(state.get('last_update_time'))
+    if dt is None:
+        return False
+    return (now - dt).total_seconds() < ttl
 
 
 def _fetch_url(url, cache, key, timeout, label):
@@ -274,6 +282,170 @@ def _is_pip_prev_fresh(prior, pkg, prev_pip, ttl, now_dt):
     )
 
 
+def _prepare_rosdep_candidates(
+    previous_cache, extra_previous_caches, rel_plats, apt_bases, pypi_base, deb_fb
+):
+    raw_items = []
+    if previous_cache is not None:
+        raw_items.append(previous_cache)
+    for item in (extra_previous_caches or ()):
+        if item is not None:
+            raw_items.append(item)
+
+    candidates = []
+    seen_ids = set()
+    for priority, item in enumerate(raw_items):
+        if isinstance(item, tuple) and len(item) == 2:
+            raw_data, cand_cfg = item
+        else:
+            raw_data, cand_cfg = item, None
+        if not isinstance(raw_data, dict) or not raw_data:
+            continue
+        if id(raw_data) in seen_ids:
+            continue
+        seen_ids.add(id(raw_data))
+        data = _stringify_dict_keys(raw_data)
+        if isinstance(cand_cfg, dict):
+            deb_url = str(cand_cfg.get('debian_base_url', DEFAULT_ROSDEP_CONFIG['debian_base_url'])).rstrip('/')
+            ubu_url = str(cand_cfg.get('ubuntu_base_url', DEFAULT_ROSDEP_CONFIG['ubuntu_base_url'])).rstrip('/')
+            py_url = str(cand_cfg.get('pypi_base_url', DEFAULT_ROSDEP_CONFIG['pypi_base_url'])).rstrip('/')
+            cand_deb_fb = cand_cfg.get('debian_fallback_release', DEFAULT_ROSDEP_CONFIG['debian_fallback_release'])
+            apt_compat = {
+                'debian': (deb_url == apt_bases['debian'] and cand_deb_fb == deb_fb),
+                'ubuntu': (ubu_url == apt_bases['ubuntu']),
+            }
+            pip_compat = (py_url == pypi_base)
+        else:
+            apt_compat = {'debian': True, 'ubuntu': True}
+            pip_compat = True
+
+        state = data.get('provider_state') if isinstance(data.get('provider_state'), dict) else {}
+        pip_state = state.get('pip') if isinstance(state.get('pip'), dict) else {}
+        prev_apt, prev_pip = {}, {}
+        for kind, os_n, code, pkgs in _iter_pkgs(data.get('keys'), rel_plats, deb_fb):
+            bucket = prev_apt.setdefault((os_n, code), {}) if kind == 'apt' else prev_pip
+            for p, m in pkgs.items():
+                if isinstance(m, dict) and (p not in bucket or (not bucket[p] and m)):
+                    bucket[p] = copy.deepcopy(m)
+
+        candidates.append({
+            'priority': priority,
+            'data': data,
+            'cfg': cand_cfg,
+            'state': state,
+            'pip_state': pip_state,
+            'apt': prev_apt,
+            'pip': prev_pip,
+            'apt_compat': apt_compat,
+            'pip_compat': pip_compat,
+        })
+    return candidates
+
+
+def _select_fresh_apt(candidates, os_n, code, pkgs, ttl, now_dt):
+    skey = 'apt:%s:%s' % (os_n, code)
+    compat = [c for c in candidates if c['apt_compat'].get(os_n, True)]
+    single_hits = []
+    fresh_ok = []
+    for c in compat:
+        prior = c['state'].get(skey)
+        cached = c['apt'].get((os_n, code), {})
+        if _is_apt_prev_fresh(prior, cached, pkgs, ttl, now_dt):
+            dt = _parse_utc_timestamp(prior.get('last_update_time'))
+            single_hits.append(((dt.timestamp(), -c['priority']), prior, cached))
+        elif _is_fresh(prior, ttl, now_dt) and prior.get('status') == 'ok':
+            dt = _parse_utc_timestamp(prior.get('last_update_time'))
+            fresh_ok.append(((dt.timestamp(), -c['priority']), dt, prior, cached))
+
+    if single_hits:
+        _, prior, cached = max(single_hits, key=lambda item: item[0])
+        return dict(prior), cached
+
+    if len(fresh_ok) > 1:
+        union_keys = set()
+        for _, _, _, cached in fresh_ok:
+            union_keys.update(cached.keys())
+        if pkgs <= union_keys:
+            merged_cached = {}
+            for _, _, _, cached in sorted(fresh_ok, key=lambda item: item[0], reverse=True):
+                for p, m in cached.items():
+                    if p not in merged_cached or (not merged_cached[p] and m):
+                        merged_cached[p] = m
+            oldest = min(fresh_ok, key=lambda item: item[1])
+            return {'last_update_time': oldest[2]['last_update_time'], 'status': 'ok'}, merged_cached
+    return None, None
+
+
+def _fallback_apt(candidates, os_n, code):
+    skey = 'apt:%s:%s' % (os_n, code)
+    compat = [c for c in candidates if c['apt_compat'].get(os_n, True)]
+    ranked = []
+    for c in compat:
+        prior = c['state'].get(skey)
+        cached = c['apt'].get((os_n, code), {})
+        if not cached and not isinstance(prior, dict):
+            continue
+        dt = _parse_utc_timestamp(prior.get('last_update_time')) if isinstance(prior, dict) else None
+        key = (1 if dt is not None else 0, dt.timestamp() if dt is not None else float('-inf'), -c['priority'])
+        ranked.append((key, prior, cached))
+    if not ranked:
+        return None, {}
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    best_prior = next((dict(p) for _, p, _ in ranked if isinstance(p, dict)), None)
+    merged_cached = {}
+    for _, _, cached in ranked:
+        for p, m in cached.items():
+            if p not in merged_cached or (not merged_cached[p] and m):
+                merged_cached[p] = m
+    return best_prior, merged_cached
+
+
+def _select_fresh_pip(candidates, pkg, ttl, now_dt):
+    hits = []
+    for c in candidates:
+        if not c['pip_compat']:
+            continue
+        prior = c['pip_state'].get(pkg)
+        if _is_pip_prev_fresh(prior, pkg, c['pip'], ttl, now_dt):
+            dt = _parse_utc_timestamp(prior.get('last_update_time'))
+            hits.append(((dt.timestamp(), -c['priority']), prior, c['pip'].get(pkg)))
+    if not hits:
+        return None, None
+    _, prior, meta = max(hits, key=lambda item: item[0])
+    return dict(prior), meta
+
+
+def _fallback_pip(candidates, pkg):
+    ranked = []
+    for c in candidates:
+        if not c['pip_compat']:
+            continue
+        prior = c['pip_state'].get(pkg)
+        has_meta = pkg in c['pip']
+        if not has_meta and not isinstance(prior, dict):
+            continue
+        dt = _parse_utc_timestamp(prior.get('last_update_time')) if isinstance(prior, dict) else None
+        key = (1 if has_meta else 0, 1 if dt is not None else 0, dt.timestamp() if dt is not None else float('-inf'), -c['priority'])
+        ranked.append((key, prior, c['pip'].get(pkg) if has_meta else None, has_meta))
+    if not ranked:
+        return None, None, False
+    _, prior, meta, has_meta = max(ranked, key=lambda item: item[0])
+    return (dict(prior) if isinstance(prior, dict) else None), meta, has_meta
+
+
+def _select_offline_fallback(candidates, resolved_urls):
+    if not candidates:
+        return {}
+    matching = [c for c in candidates if c['data'].get('sources') == resolved_urls]
+    pool = matching if matching else candidates
+
+    def _sort_key(c):
+        dt = _parse_utc_timestamp(c['data'].get('_last_update_time'))
+        return (1 if dt is not None else 0, dt.timestamp() if dt is not None else float('-inf'), -c['priority'])
+
+    return max(pool, key=_sort_key)['data']
+
+
 def _format_platforms_desc(platforms):
     if isinstance(platforms, dict):
         return ','.join(sorted(str(k) for k in platforms)) or 'none'
@@ -283,6 +455,7 @@ def _format_platforms_desc(platforms):
 def build_rosdep_cache(
     index, rosdep_config, distribution_file=None, previous_cache=None,
     session_cache=None, now=None, timeout=30, dist_name=None,
+    extra_previous_caches=None,
 ):
     """Load, merge, resolve, and enrich rosdep rules for Format 3 ``rosdep_resources``."""
     cfg = dict(DEFAULT_ROSDEP_CONFIG, **(rosdep_config or {}))
@@ -362,27 +535,21 @@ def build_rosdep_cache(
         if src_cache[url] is not None:
             merged, loaded_any = deep_merge_rosdep(merged, src_cache[url]), True
 
-    prev = _stringify_dict_keys(previous_cache) if isinstance(previous_cache, dict) else {}
+    rp = getattr(distribution_file, 'release_platforms', None)
+    rel_plats = rp if isinstance(rp, dict) else {}
+    target_plats = rel_plats if cfg['platforms'] == 'release_platforms' else cfg['platforms']
+    apt_bases = {'debian': cfg['debian_base_url'].rstrip('/'), 'ubuntu': cfg['ubuntu_base_url'].rstrip('/')}
+    pypi_base, deb_fb = cfg['pypi_base_url'].rstrip('/'), cfg['debian_fallback_release']
+    candidates = _prepare_rosdep_candidates(
+        previous_cache, extra_previous_caches, rel_plats, apt_bases, pypi_base, deb_fb
+    )
     if not loaded_any:
         emit_console(
             format_phase_summary(
                 'rosdep fetch', counts, durations, time.perf_counter() - phase_start, dist_name=effective_dist
             )
         )
-        return prev if prev else {}
-
-    rp = getattr(distribution_file, 'release_platforms', None)
-    rel_plats = rp if isinstance(rp, dict) else {}
-    target_plats = rel_plats if cfg['platforms'] == 'release_platforms' else cfg['platforms']
-    apt_bases = {'debian': cfg['debian_base_url'].rstrip('/'), 'ubuntu': cfg['ubuntu_base_url'].rstrip('/')}
-    pypi_base, deb_fb = cfg['pypi_base_url'].rstrip('/'), cfg['debian_fallback_release']
-    prev_state = prev.get('provider_state') if isinstance(prev.get('provider_state'), dict) else {}
-    prev_apt, prev_pip = {}, {}
-    for kind, os_n, code, pkgs in _iter_pkgs(prev.get('keys'), rel_plats, deb_fb):
-        bucket = prev_apt.setdefault((os_n, code), {}) if kind == 'apt' else prev_pip
-        for p, m in pkgs.items():
-            if isinstance(m, dict) and (p not in bucket or (not bucket[p] and m)):
-                bucket[p] = copy.deepcopy(m)
+        return _select_offline_fallback(candidates, resolved_urls)
 
     names = sorted(merged)[:int(cfg['limit'])] if cfg['limit'] is not None else sorted(merged)
     keys_out = {
@@ -397,22 +564,30 @@ def build_rosdep_cache(
         (needed_apt.setdefault((os_n, code), set()) if kind == 'apt' else needed_pip).update(pkgs)
 
     provider_state, apt_meta, apt_http = {}, {}, session.setdefault('apt_http', {})
-    prev_pip_state = prev_state.get('pip') if isinstance(prev_state.get('pip'), dict) else {}
     pip_cache, pip_state, pip_meta = session.setdefault('pip', {}), {}, {}
 
     apt_items = [(os_n, code, pkgs) for (os_n, code), pkgs in sorted(needed_apt.items()) if pkgs]
     apt_total = len(apt_items)
+    fresh_apt_by_suite = {
+        (os_n, code): _select_fresh_apt(candidates, os_n, code, pkgs, ttl, now_dt)
+        for os_n, code, pkgs in apt_items
+    }
     apt_to_fetch = sum(
         1 for os_n, code, pkgs in apt_items
-        if not _is_apt_prev_fresh(prev_state.get('apt:%s:%s' % (os_n, code)), prev_apt.get((os_n, code), {}), pkgs, ttl, now_dt)
+        if fresh_apt_by_suite[(os_n, code)][0] is None
         and not _is_apt_session_cached(apt_http, apt_bases[os_n], os_n, code, deb_fb)
     )
     pip_sorted = sorted(needed_pip)
     pip_total = len(pip_sorted)
+    fresh_pip_by_pkg = {
+        pkg: _select_fresh_pip(candidates, pkg, ttl, now_dt)
+        for pkg in pip_sorted
+        if (pypi_base, pkg) not in pip_cache
+    }
     pip_to_fetch = sum(
         1 for pkg in pip_sorted
         if (pypi_base, pkg) not in pip_cache
-        and not _is_pip_prev_fresh(prev_pip_state.get(pkg), pkg, prev_pip, ttl, now_dt)
+        and fresh_pip_by_pkg[pkg][0] is None
     )
     limit_note = (
         ' (limited to %d of %d)' % (len(names), len(merged))
@@ -429,7 +604,8 @@ def build_rosdep_cache(
 
     for os_n, code, pkgs in apt_items:
         target = '%s:%s' % (os_n, code)
-        skey, cached, prior = 'apt:%s:%s' % (os_n, code), prev_apt.get((os_n, code), {}), prev_state.get('apt:%s:%s' % (os_n, code))
+        skey = 'apt:%s:%s' % (os_n, code)
+        fresh_prior, fresh_cached = fresh_apt_by_suite[(os_n, code)]
         with trace_span(
             'rosdep:apt',
             kind='fetch',
@@ -438,12 +614,12 @@ def build_rosdep_cache(
             dist_name=effective_dist,
             deferred_label=True,
         ) as aspan:
-            if _is_apt_prev_fresh(prior, cached, pkgs, ttl, now_dt):
-                provider_state[skey], apt_meta[(os_n, code)] = dict(prior), cached
+            if fresh_prior is not None:
+                provider_state[skey], apt_meta[(os_n, code)] = fresh_prior, fresh_cached
                 aspan.fetch_type = 'cache'
-                aspan.status = prior.get('status') or 'ok'
+                aspan.status = fresh_prior.get('status') or 'ok'
                 if aspan.status == 'ok':
-                    matched = sum(1 for p in pkgs if cached.get(p))
+                    matched = sum(1 for p in pkgs if fresh_cached.get(p))
                     aspan.detail = 'packages=%d/%d' % (matched, len(pkgs))
             else:
                 eff, base = code, apt_bases[os_n]
@@ -475,9 +651,10 @@ def build_rosdep_cache(
                     parsed_ok = True
                 if not parsed_ok:
                     aspan.status = 'failed'
-                    apt_meta[(os_n, code)] = cached
-                    if isinstance(prior, dict):
-                        provider_state[skey] = dict(prior)
+                    fb_prior, fb_cached = _fallback_apt(candidates, os_n, code)
+                    apt_meta[(os_n, code)] = fb_cached
+                    if isinstance(fb_prior, dict):
+                        provider_state[skey] = fb_prior
         report_fetch(
             'rosdep:apt',
             target,
@@ -512,7 +689,8 @@ def build_rosdep_cache(
     dist_prefix = '[%s] ' % effective_dist if effective_dist else ''
 
     for pkg in pip_sorted:
-        prior, skey = prev_pip_state.get(pkg), (pypi_base, pkg)
+        skey = (pypi_base, pkg)
+        fresh_prior, fresh_meta = fresh_pip_by_pkg.get(pkg, (None, None))
         was_live_fetch = False
         with trace_span(
             'rosdep:pip',
@@ -522,12 +700,12 @@ def build_rosdep_cache(
             dist_name=effective_dist,
             deferred_label=True,
         ) as pspan:
-            if skey not in pip_cache and _is_pip_prev_fresh(prior, pkg, prev_pip, ttl, now_dt):
-                pip_state[pkg] = dict(prior)
-                if pkg in prev_pip:
-                    pip_meta[pkg] = prev_pip[pkg]
+            if skey not in pip_cache and fresh_prior is not None:
+                pip_state[pkg] = fresh_prior
+                if fresh_meta is not None:
+                    pip_meta[pkg] = fresh_meta
                 pspan.fetch_type = 'cache'
-                pspan.status = prior.get('status') or 'ok'
+                pspan.status = fresh_prior.get('status') or 'ok'
             else:
                 was_session_cached = skey in pip_cache
                 was_live_fetch = not was_session_cached
@@ -550,10 +728,11 @@ def build_rosdep_cache(
                     handled = True
                 if not handled:
                     pspan.status = 'failed'
-                    if pkg in prev_pip:
-                        pip_meta[pkg] = prev_pip[pkg]
-                    if isinstance(prior, dict):
-                        pip_state[pkg] = dict(prior)
+                    fb_prior, fb_meta, fb_has_meta = _fallback_pip(candidates, pkg)
+                    if fb_has_meta:
+                        pip_meta[pkg] = fb_meta
+                    if isinstance(fb_prior, dict):
+                        pip_state[pkg] = fb_prior
         report_fetch(
             'rosdep:pip',
             pkg,
