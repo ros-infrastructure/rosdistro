@@ -129,7 +129,7 @@ def test_graphql_batching_chunking_ttl_refresh_and_console_quiet(monkeypatch, ca
             gql_calls.append(query)
         return _build_graphql_response_from_query(query, ref_table)
 
-    before = datetime.datetime.now()
+    before = datetime.datetime.now(datetime.timezone.utc)
     reporter = FetchReporter(debug=False)
     with use_reporter(reporter), \
             patch('rosdistro.manifest_provider.github.urlopen', side_effect=fake_urlopen), \

@@ -695,7 +695,7 @@ class CachedSourceManifestProvider(_CachedProviderBase):
                 repo_cache = outcome.result
                 fetched_provider = outcome.provider_name
                 if hasattr(repo_cache, 'last_update_time') and repo_cache.last_update_time() is None:
-                    repo_cache.set_last_update_time(datetime.datetime.now())
+                    repo_cache.set_last_update_time(datetime.datetime.now(datetime.timezone.utc))
                 with cache_lock:
                     self._distribution_cache.source_repo_resources[repo.name] = repo_cache
                     if hasattr(self._distribution_cache, 'clear_source_repo_failure'):

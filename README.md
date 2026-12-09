@@ -3,6 +3,15 @@ rosdistro
 
 Tools to work with catkinized rosdistro files.
 
+## Merging Local and Remote Caches
+
+When building a warm cache (`--preclean` not set), `rosdistro_build_cache` loads both the local cache file (if present) and the remote cache referenced by the index (`extended_distribution_cache`, falling back to `distribution_cache`), and merges them against the target `distribution.yaml` so upstream hosts are only queried for items out of date in **both** caches:
+
+- **Release resources**: Validated and merged per package and per resource (preserving truncation metadata), reusing entries from whichever cache matches the target release version, URL, and tag.
+- **Source repositories**: Both local and remote candidates are evaluated together; TTL-fresh entries skip ref checks in favor of the most recent timestamp, and expired entries run a single batched GraphQL / `git ls-remote` check and reuse whichever cache matches the upstream commit hash without re-crawling.
+- **Rosdep enrichment**: Apt suite and per-package PyPI metadata are reused from whichever cache holds fresh entries for the configured mirrors (even when CI uses resolved `rosdep-base-url` URLs and local runs use relative `rosdep/*.yaml` paths).
+- **Control flags**: Use `--ignore-local` to pull only the remote cache, `--ignore-remote` for local-only/offline builds, or `--preclean` to rebuild from scratch.
+
 ## Parallel Source Queries & Rate Limiting
 
 `rosdistro_build_cache` runs source repository queries and warm-cache `git ls-remote` ref validation concurrently across a thread pool (default `4` workers) while coordinating per-host pacing and rate-limit backoff across all worker threads:

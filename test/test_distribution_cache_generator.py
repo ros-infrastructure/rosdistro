@@ -172,7 +172,7 @@ def test_distribution_cache_update_distribution_ttl_expired_same_hash(mock_git):
         'output': 'deadbeef\trefs/heads/main',
     }
 
-    before = datetime.datetime.now()
+    before = datetime.datetime.now(datetime.timezone.utc)
     cache.update_distribution([dist_file_data])
 
     mock_git.return_value.command.assert_called_once_with(
@@ -490,7 +490,7 @@ def test_distribution_cache_update_distribution_doc_only_repo(mock_git):
 
     repo_cache = SourceRepositoryCache.from_ref('deadbeef')
     repo_cache.add('soar_ros', '', '<package><name>soar_ros</name></package>', 'package.xml')
-    expired_time = datetime.datetime.now() - datetime.timedelta(hours=2)
+    expired_time = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
     repo_cache.set_last_update_time(expired_time)
     cache.source_repo_resources['soar_ros'] = repo_cache
 
@@ -1024,7 +1024,7 @@ def test_distribution_cache_refreshes_missing_known_ref_and_preserves_pinned(moc
     assert repo_cache.last_update_time() is None
     cache.source_repo_resources['my_repo'] = repo_cache
 
-    before = datetime.datetime.now()
+    before = datetime.datetime.now(datetime.timezone.utc)
     cache.update_distribution([dist_file_data])
     mock_git.return_value.command.assert_called_once()
     assert cache.source_repo_resources['my_repo'].last_update_time() >= before
@@ -1043,7 +1043,7 @@ def test_distribution_cache_refreshes_missing_known_ref_and_preserves_pinned(moc
     cache2.source_repo_resources['my_repo'] = repo_cache2
 
     known_refs = {('https://example.com/my_repo.git', 'main'): 'deadbeef'}
-    before2 = datetime.datetime.now()
+    before2 = datetime.datetime.now(datetime.timezone.utc)
     cache2.update_distribution([dist_file_data], known_remote_refs=known_refs)
     mock_git.return_value.command.assert_not_called()
     assert cache2.source_repo_resources['my_repo'].last_update_time() >= before2
@@ -1180,7 +1180,7 @@ def test_cli_build_cache_min_update_delta_override(tmp_path, monkeypatch):
     assert reloaded_after_2['source_repo_resources']['pkg_a_repo']['_last_update_time'] == two_hours_ago
 
     # Run 3: --min-update-delta 0 forces ls-remote and refreshes _last_update_time on disk
-    before_run3 = datetime.datetime.now()
+    before_run3 = datetime.datetime.now(datetime.timezone.utc)
     with patch('rosdistro.Distribution.default_manifest_providers', [fake_release_mp]), \
          patch('rosdistro.Distribution.default_source_manifest_providers', [fake_source_mp]), \
          patch('rosdistro.distribution_cache.Git') as mock_git:

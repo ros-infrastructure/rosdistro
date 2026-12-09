@@ -40,12 +40,22 @@ import os
 import re
 import threading
 import time
+from urllib.error import HTTPError
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from catkin_pkg.package import InvalidPackage, parse_package_string
 
 import yaml
 
-from . import _get_dist_file_data, get_cached_distribution, get_distribution_cache, get_index, logger
+from . import (
+    _get_dist_file_data,
+    _get_distribution_cache_url,
+    get_cached_distribution,
+    get_distribution_cache,
+    get_index,
+    logger,
+)
 from .cache_profiler import (
     CacheProfiler,
     get_active_profiler,
@@ -59,18 +69,17 @@ from .distribution_cache import (
     DistributionCache,
     NO_MAX_LINES_RESOURCES,
     _age_seconds,
+    _effective_source_repo,
     _ensure_str_keys,
+    _is_source_entry_complete,
     _run_parallel,
+    _utc_now,
     compress_zstd,
     decompress_zstd,
     load_cache_data,
     resolve_git_remote_ref,
 )
 from .fetch_reporter import format_phase_summary, report_fetch
-from .manifest_provider.cache import (
-    PACKAGE_ASSET_LIST_RESOURCES,
-    PACKAGE_DICT_RESOURCES,
-)
 from .manifest_provider.sanitize import (
     DOC_METADATA_KEYS,
     TRUNCATION_KEY,
@@ -139,13 +148,54 @@ def _load_local_cache_file(dist_name, path=None):
     return DistributionCache(dist_name, data), candidate
 
 
-def _effective_source_repo(dist_file, repo_name, fallback_src_to_doc):
-    repo_entry = dist_file.repositories.get(repo_name)
-    if repo_entry is None:
-        return None
-    if repo_entry.source_repository is not None or not fallback_src_to_doc:
-        return repo_entry.source_repository
-    return repo_entry.doc_repository
+def _has_remote_cache_url(index, dist_name):
+    distributions = getattr(index, 'distributions', None)
+    if not isinstance(distributions, dict) or dist_name not in distributions:
+        return False
+    dist_info = distributions[dist_name]
+    if not isinstance(dist_info, dict):
+        return False
+    return 'extended_distribution_cache' in dist_info or 'distribution_cache' in dist_info
+
+
+def _is_same_local_file(url, local_path):
+    if not url or not local_path:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme != 'file' or parsed.netloc not in ('', 'localhost'):
+        return False
+    try:
+        remote_fs_path = url2pathname(parsed.path)
+        return os.path.normcase(os.path.realpath(remote_fs_path)) == os.path.normcase(os.path.realpath(local_path))
+    except OSError:
+        return False
+
+
+def _load_remote_cache(index, dist_name, local_path=None):
+    """Fetch a remote distribution cache (extended preferred, legacy fallback).
+
+    Returns ``(cache, variant, skipped_reason)`` where ``variant`` is ``'extended'`` or
+    ``'legacy'``, and ``skipped_reason`` is ``'same_file'`` when the remote URL points
+    to the same file as *local_path*.
+    """
+    ext_url = _get_distribution_cache_url(index, dist_name, extended=True)
+    if _is_same_local_file(ext_url, local_path):
+        return None, None, 'same_file'
+    try:
+        return get_distribution_cache(index, dist_name, extended=True), 'extended', None
+    except Exception as ext_err:
+        dist_info = index.distributions.get(dist_name, {})
+        if 'distribution_cache' not in dist_info:
+            raise
+        legacy_url = _get_distribution_cache_url(index, dist_name, extended=False)
+        if legacy_url == ext_url:
+            raise
+        if _is_same_local_file(legacy_url, local_path):
+            return None, None, 'same_file'
+        try:
+            return get_distribution_cache(index, dist_name, extended=False), 'legacy', None
+        except Exception:
+            raise ext_err
 
 
 def _is_max_lines_projectable(source_max, target_max):
@@ -218,33 +268,13 @@ def _is_source_config_compatible(source_config, target_config):
     return True
 
 
-def _is_source_entry_complete(repo_cache, target_config):
-    enabled_resources = target_config.enabled_source_resources()
-    required_assets = [r for r in enabled_resources if r in PACKAGE_ASSET_LIST_RESOURCES]
-    required_defs = [r for r in enabled_resources if r in PACKAGE_DICT_RESOURCES]
-    require_pkg_xml = target_config.is_source_resource_enabled('package.xml')
-    for pkg_name in repo_cache:
-        pkg_data = repo_cache[pkg_name]
-        if not isinstance(pkg_data, dict):
-            return False
-        if require_pkg_xml and not (isinstance(pkg_data.get('package.xml'), str) and pkg_data['package.xml']):
-            return False
-        for asset_key in required_assets:
-            if asset_key not in pkg_data or not isinstance(pkg_data[asset_key], list):
-                return False
-        for def_key in required_defs:
-            if def_key not in pkg_data or not isinstance(pkg_data[def_key], dict):
-                return False
-    return True
-
-
 def _project_source_repo_cache(source_cache, source_config, target_config, verified_now=False):
     enabled_resources = set(target_config.enabled_source_resources())
     enabled_metadata = set(target_config.enabled_source_metadata())
 
     new_data = {'_ref': source_cache.ref()}
     if verified_now:
-        new_data['_last_update_time'] = datetime.datetime.now().isoformat()
+        new_data['_last_update_time'] = _utc_now().isoformat()
     else:
         last_update = source_cache.last_update_time()
         if last_update is not None:
@@ -1007,7 +1037,7 @@ def generate_distribution_caches(
     index, dist_names=None, preclean=False,
     ignore_local=False, include_source=False, debug=False, limit=None, config=None,
     output_dir=None, profiler=None, strict=False, min_update_delta=None,
-    max_workers=None, rate_limiter=None,
+    max_workers=None, rate_limiter=None, ignore_remote=False,
 ):
     effective_workers = _resolve_max_workers(max_workers)
     active_profiler = profiler
@@ -1046,6 +1076,9 @@ def generate_distribution_caches(
             for dist_name in dist_names:
                 with active_profiler.span('distro:%s' % dist_name, kind='distro', dist_name=dist_name):
                     try:
+                        gen_kwargs = {}
+                        if ignore_remote:
+                            gen_kwargs['ignore_remote'] = True
                         cache = generate_distribution_cache(
                             index, dist_name, preclean=preclean,
                             ignore_local=ignore_local, include_source=include_source,
@@ -1053,7 +1086,8 @@ def generate_distribution_caches(
                             neighbor_caches=neighbor_pool, cache_dir=output_dir,
                             profiler=active_profiler, strict=strict,
                             min_update_delta=min_update_delta, max_workers=effective_workers,
-                            rate_limiter=active_limiter, session_cache=session_cache)
+                            rate_limiter=active_limiter, session_cache=session_cache,
+                            **gen_kwargs)
                     except RuntimeError as e:
                         errors.append(str(e))
                         continue
@@ -1078,7 +1112,7 @@ def generate_distribution_cache(
     include_source=False, debug=False, limit=None, config=None,
     neighbor_caches=None, cache_dir=None, profiler=None, strict=False,
     min_update_delta=None, max_workers=None, rate_limiter=None,
-    session_cache=None,
+    session_cache=None, ignore_remote=False,
 ):
     effective_workers = _resolve_max_workers(max_workers)
     active_profiler = profiler
@@ -1104,7 +1138,7 @@ def generate_distribution_cache(
                 include_source=include_source, debug=debug, limit=limit, config=config,
                 neighbor_caches=neighbor_caches, cache_dir=cache_dir, active_profiler=active_profiler,
                 strict=strict, min_update_delta=min_update_delta, max_workers=effective_workers,
-                session_cache=session_cache,
+                session_cache=session_cache, ignore_remote=ignore_remote,
             )
 
 
@@ -1131,6 +1165,7 @@ def _generate_distribution_cache_impl(
     include_source=False, debug=False, limit=None, config=None,
     neighbor_caches=None, cache_dir=None, active_profiler=None, strict=False,
     min_update_delta=None, max_workers=None, session_cache=None,
+    ignore_remote=False,
 ):
     effective_workers = _resolve_max_workers(max_workers)
     cache_config = CacheConfig.from_input(
@@ -1156,6 +1191,8 @@ def _generate_distribution_cache_impl(
             get_cached_kwargs['preloaded_cache'] = preloaded
     if effective_workers > 1:
         get_cached_kwargs['max_workers'] = effective_workers
+    if ignore_remote:
+        get_cached_kwargs['ignore_remote'] = True
     dist, cache = _get_cached_distribution(
         index, dist_name, preclean=preclean, ignore_local=ignore_local,
         include_source=include_source, config=cache_config, **get_cached_kwargs)
@@ -1299,10 +1336,24 @@ def _generate_distribution_cache_impl(
     if cache is not None and cache_config['rosdep'].get('enabled'):
         from .rosdep_cache import build_rosdep_cache
         with active_profiler.span('phase:rosdep_fetch', kind='phase', dist_name=dist_name):
-            prev_rosdep = None if preclean else getattr(cache, 'rosdep_resources', None)
+            merge_candidates = None if preclean else getattr(cache, '_rosdep_merge_candidates', None)
+            if hasattr(cache, '_rosdep_merge_candidates'):
+                cache._rosdep_merge_candidates = None
+            prev_rosdep_attr = None if preclean else getattr(cache, 'rosdep_resources', None)
+            if isinstance(merge_candidates, (list, tuple)) and merge_candidates:
+                prev_rosdep = merge_candidates[0]
+                extra_rosdep = list(merge_candidates[1:])
+                if isinstance(prev_rosdep_attr, dict) and prev_rosdep_attr:
+                    extra_rosdep.append(prev_rosdep_attr)
+            else:
+                prev_rosdep = prev_rosdep_attr
+                extra_rosdep = None
             cache.rosdep_resources = build_rosdep_cache(
                 index, cache_config['rosdep'], distribution_file=getattr(cache, 'distribution_file', None),
-                previous_cache=prev_rosdep, session_cache=session_cache, dist_name=dist_name)
+                previous_cache=prev_rosdep, extra_previous_caches=extra_rosdep,
+                session_cache=session_cache, dist_name=dist_name)
+    elif cache is not None and hasattr(cache, '_rosdep_merge_candidates'):
+        cache._rosdep_merge_candidates = None
 
     if errors:
         if strict:
@@ -1429,68 +1480,183 @@ def write_distribution_cache(
 def _get_cached_distribution(
     index, dist_name, preclean=False, ignore_local=False,
     include_source=False, config=None, known_remote_refs=None, preloaded_cache=None,
-    cache_dir=None, max_workers=None
+    cache_dir=None, max_workers=None, ignore_remote=False,
 ):
     print('Build cache for "%s"' % dist_name, flush=True)
     cache_config = CacheConfig.from_input(config, include_source=include_source)
-    cache = None
-    load_fetch_type = 'scratch'
-    load_detail = None
+    local_cache = None
+    local_path = None
+    remote_cache = None
+    last_error = None
+
     with trace_span('phase:load_cache', kind='phase', dist_name=dist_name):
-        with trace_span(
-            'cache:load',
-            kind='fetch',
-            resource_type='cache:load',
-            target=dist_name,
-            dist_name=dist_name,
-            deferred_label=True,
-        ) as load_span:
-            try:
-                if not preclean:
-                    if not ignore_local:
-                        if preloaded_cache is not None:
-                            cache, candidate = preloaded_cache
-                            load_fetch_type = 'local_preloaded'
-                            load_detail = 'path=%s' % candidate
+        if not preclean:
+            # 1. Load local cache (if available and not ignored)
+            if not ignore_local:
+                if preloaded_cache is not None:
+                    with trace_span(
+                        'cache:load',
+                        kind='fetch',
+                        resource_type='cache:load',
+                        fetch_type='local_preloaded',
+                        target=dist_name,
+                        dist_name=dist_name,
+                    ) as local_span:
+                        local_cache, local_path = preloaded_cache
+                        local_span.detail = 'path=%s' % local_path
+                    report_fetch(
+                        'cache:load',
+                        dist_name,
+                        'local_preloaded',
+                        status='ok',
+                        duration_s=local_span.duration_s,
+                        dist_name=dist_name,
+                        detail=local_span.detail,
+                        level='top',
+                    )
+                else:
+                    candidate = _find_local_cache_file(dist_name, cache_dir=cache_dir)
+                    if candidate is not None:
+                        local_path = candidate
+                        with trace_span(
+                            'cache:load',
+                            kind='fetch',
+                            resource_type='cache:load',
+                            fetch_type='local_file',
+                            target=dist_name,
+                            dist_name=dist_name,
+                            deferred_label=True,
+                        ) as local_span:
+                            try:
+                                local_cache, _ = _load_local_cache_file(dist_name, path=candidate)
+                                local_span.status = 'ok'
+                                local_span.detail = 'path=%s' % candidate
+                            except Exception as e:
+                                last_error = e
+                                local_span.status = 'failed'
+                                local_span.detail = 'path=%s (%s)' % (candidate, e)
+                                logger.warning(
+                                    'Failed to load local cache "%s" for "%s": %s'
+                                    % (candidate, dist_name, e)
+                                )
+                        report_fetch(
+                            'cache:load',
+                            dist_name,
+                            'local_file',
+                            status=local_span.status,
+                            duration_s=local_span.duration_s,
+                            dist_name=dist_name,
+                            detail=local_span.detail,
+                            level='top',
+                        )
+
+            # 2. Load remote cache (if configured in index and not ignored)
+            if not ignore_remote and _has_remote_cache_url(index, dist_name):
+                skipped_remote = False
+                with trace_span(
+                    'cache:load',
+                    kind='fetch',
+                    resource_type='cache:load',
+                    fetch_type='remote_cache',
+                    target=dist_name,
+                    dist_name=dist_name,
+                    deferred_label=True,
+                ) as remote_span:
+                    try:
+                        remote_cache, remote_variant, skipped_reason = _load_remote_cache(
+                            index, dist_name, local_path=local_path
+                        )
+                        if skipped_reason == 'same_file':
+                            skipped_remote = True
+                            remote_span.status = 'skipped'
+                            remote_span.detail = 'same_file'
+                        elif remote_cache is not None:
+                            remote_span.status = 'ok'
+                            remote_span.detail = remote_variant
                         else:
-                            candidate = _find_local_cache_file(dist_name, cache_dir=cache_dir)
-                            if candidate is not None:
-                                cache, _ = _load_local_cache_file(dist_name, path=candidate)
-                                load_fetch_type = 'local_file'
-                                load_detail = 'path=%s' % candidate
-                    if not cache:
-                        try:
-                            cache = get_distribution_cache(index, dist_name, extended=True)
-                            load_fetch_type = 'remote_cache'
-                            load_detail = 'extended'
-                        except Exception:
-                            cache = get_distribution_cache(index, dist_name, extended=False)
-                            load_fetch_type = 'remote_cache'
-                            load_detail = 'legacy'
-            except Exception as e:
-                load_fetch_type = 'scratch'
-                load_detail = 'fallback (%s)' % e
-                logger.debug('Failed to fetch old cache for "%s": %s' % (dist_name, e))
+                            skipped_remote = True
+                            remote_span.status = 'not_found'
+                    except Exception as e:
+                        last_error = e
+                        is_404 = isinstance(e, HTTPError) and getattr(e, 'code', None) == 404
+                        remote_span.status = 'not_found' if is_404 else 'failed'
+                        if local_cache is not None:
+                            remote_span.detail = 'fallback to local (%s)' % e
+                            logger.debug(
+                                'Failed to fetch remote cache for "%s", using local cache only: %s'
+                                % (dist_name, e)
+                            )
+                        else:
+                            remote_span.detail = 'fallback (%s)' % e
+                            logger.debug('Failed to fetch remote cache for "%s": %s' % (dist_name, e))
+                if not skipped_remote and (remote_cache is not None or local_cache is not None):
+                    report_fetch(
+                        'cache:load',
+                        dist_name,
+                        'remote_cache',
+                        status=remote_span.status,
+                        duration_s=remote_span.duration_s,
+                        dist_name=dist_name,
+                        detail=remote_span.detail,
+                        level='top',
+                    )
 
-            load_span.fetch_type = load_fetch_type
-            load_span.status = 'ok'
-            load_span.detail = load_detail
-
-        report_fetch(
-            'cache:load',
-            dist_name,
-            load_fetch_type,
-            status='ok',
-            duration_s=load_span.duration_s,
-            dist_name=dist_name,
-            detail=load_detail,
-            level='top',
-        )
+        if local_cache is None and remote_cache is None:
+            scratch_detail = ('fallback (%s)' % last_error) if last_error is not None else None
+            with trace_span(
+                'cache:load',
+                kind='fetch',
+                resource_type='cache:load',
+                fetch_type='scratch',
+                target=dist_name,
+                dist_name=dist_name,
+                status='ok',
+                detail=scratch_detail,
+            ) as scratch_span:
+                pass
+            report_fetch(
+                'cache:load',
+                dist_name,
+                'scratch',
+                status='ok',
+                duration_s=scratch_span.duration_s,
+                dist_name=dist_name,
+                detail=scratch_detail,
+                level='top',
+            )
 
     with trace_span('phase:update_cache', kind='phase', dist_name=dist_name):
-        if cache:
+        rosdep_candidates = []
+        if cache_config['rosdep'].get('enabled'):
+            for cand in (local_cache, remote_cache):
+                if (
+                    cand is not None
+                    and isinstance(getattr(cand, 'rosdep_resources', None), dict)
+                    and cand.rosdep_resources
+                ):
+                    rosdep_candidates.append(
+                        (cand.rosdep_resources, copy.deepcopy(cand.config['rosdep']))
+                    )
+
+        if local_cache is not None and remote_cache is not None:
+            primary_cache = local_cache
+            secondary_caches = [('remote', remote_cache)]
+        elif local_cache is not None:
+            primary_cache = local_cache
+            secondary_caches = None
+        elif remote_cache is not None:
+            primary_cache = remote_cache
+            secondary_caches = None
+        else:
+            primary_cache = None
+            secondary_caches = None
+
+        if primary_cache is not None:
             with trace_operation('cache:apply_config', target=dist_name):
-                cache.apply_config(cache_config)
+                primary_cache.apply_config(cache_config)
+                if secondary_caches:
+                    for _, sec_cache in secondary_caches:
+                        sec_cache.apply_config(cache_config)
             # get current distribution file
             with trace_operation('cache:fetch_dist_file', target=dist_name):
                 rel_file_data = _get_dist_file_data(index, dist_name, 'distribution')
@@ -1500,12 +1666,23 @@ def _get_cached_distribution(
             # if we're not including the source portion of the cache, strip it out of the existing cache
             # in order to skip the potentially lengthy cache invalidation process.
             if not (include_source or cache_config.has_any_source_enabled()):
-                cache.source_repo_resources = {}
-                cache.failed_source_repos = {}
-            # update cache with current distribution file, which filters existing cache by validity.
-            cache.update_distribution(
-                rel_file_data, known_remote_refs=known_remote_refs, max_workers=max_workers
-            )
+                primary_cache.source_repo_resources = {}
+                primary_cache.failed_source_repos = {}
+                if secondary_caches:
+                    for _, sec_cache in secondary_caches:
+                        sec_cache.source_repo_resources = {}
+                        sec_cache.failed_source_repos = {}
+            # update cache with current distribution file, validating and merging candidates.
+            update_kwargs = {
+                'known_remote_refs': known_remote_refs,
+                'max_workers': max_workers,
+            }
+            if secondary_caches:
+                update_kwargs['secondary_caches'] = secondary_caches
+            primary_cache.update_distribution(rel_file_data, **update_kwargs)
+            cache = primary_cache
+            if rosdep_candidates:
+                cache._rosdep_merge_candidates = rosdep_candidates
         else:
             # get empty cache with distribution file
             with trace_operation('cache:fetch_dist_file', target=dist_name):
