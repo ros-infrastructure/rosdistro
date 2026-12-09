@@ -2024,6 +2024,281 @@ class DistributionCache(object):
         # remove packages which are not in the new distribution file
         self._remove_obsolete_entries()
 
+    @classmethod
+    def _latest_cache_timestamp(cls, cache):
+        """Return the latest UTC timestamp found anywhere inside *cache*, or None."""
+        latest = None
+        for rc in (getattr(cache, 'source_repo_resources', None) or {}).values():
+            if isinstance(rc, SourceRepositoryCache):
+                ts = _to_utc_datetime(rc.last_update_time())
+                if ts is not None and (latest is None or ts > latest):
+                    latest = ts
+        for entry in (getattr(cache, 'failed_source_repos', None) or {}).values():
+            if isinstance(entry, dict):
+                ts = _to_utc_datetime(cls._parse_timestamp(entry.get('failed_at')))
+                if ts is not None and (latest is None or ts > latest):
+                    latest = ts
+        rosdep = getattr(cache, 'rosdep_resources', None)
+        if isinstance(rosdep, dict) and rosdep.get('_last_update_time'):
+            ts = _to_utc_datetime(cls._parse_timestamp(rosdep.get('_last_update_time')))
+            if ts is not None and (latest is None or ts > latest):
+                latest = ts
+        return latest
+
+    @classmethod
+    def merge_caches(cls, local_cache, remote_cache):
+        """Merge *local_cache* and *remote_cache* purely offline without any upstream queries.
+
+        Returns a new :class:`DistributionCache` combining the most up-to-date cached
+        content across release resources, source repositories, failed source records,
+        and rosdep enrichment without dropping expired entries or mutating inputs.
+        """
+        if local_cache is None and remote_cache is None:
+            return None
+        if remote_cache is None:
+            return copy.deepcopy(local_cache)
+        if local_cache is None:
+            return copy.deepcopy(remote_cache)
+
+        dist_name = local_cache.distribution_file.name
+        merge_start = time.perf_counter()
+
+        local_ts = cls._latest_cache_timestamp(local_cache)
+        remote_ts = cls._latest_cache_timestamp(remote_cache)
+        if remote_ts is not None and (local_ts is None or remote_ts > local_ts):
+            base, other = remote_cache, local_cache
+            base_label, other_label = 'remote', 'local'
+        elif local_ts is not None and (remote_ts is None or local_ts > remote_ts):
+            base, other = local_cache, remote_cache
+            base_label, other_label = 'local', 'remote'
+        else:
+            local_richness = (
+                1 if local_cache.config.has_any_source_enabled() else 0,
+                len(local_cache.source_repo_resources),
+                len(local_cache.release_resources),
+            )
+            remote_richness = (
+                1 if remote_cache.config.has_any_source_enabled() else 0,
+                len(remote_cache.source_repo_resources),
+                len(remote_cache.release_resources),
+            )
+            if remote_richness > local_richness:
+                base, other = remote_cache, local_cache
+                base_label, other_label = 'remote', 'local'
+            else:
+                base, other = local_cache, remote_cache
+                base_label, other_label = 'local', 'remote'
+
+        merged_config = CacheConfig(base.config.to_dict())
+        if not merged_config.has_any_source_enabled() and other.config.has_any_source_enabled():
+            merged_config['source_package_resources'] = copy.deepcopy(other.config['source_package_resources'])
+            merged_config['source_repo_metadata'] = copy.deepcopy(other.config['source_repo_metadata'])
+            merged_config['fallback_src_to_doc'] = other.config.fallback_src_to_doc
+        if not base.rosdep_resources and other.rosdep_resources:
+            merged_config['rosdep'] = copy.deepcopy(other.config['rosdep'])
+
+        merged = cls(
+            dist_name,
+            distribution_file_data=copy.deepcopy(base._distribution_file_data),
+            config=merged_config,
+            distribution_type=(
+                base.distribution_type if base.distribution_type is not None else other.distribution_type
+            ),
+            distribution_status=(
+                base.distribution_status if base.distribution_status is not None else other.distribution_status
+            ),
+            python_version=(
+                base.python_version if base.python_version is not None else other.python_version
+            ),
+        )
+        target_dist_file = merged.distribution_file
+
+        # 1. Merge release_resources (per package, per resource) against base's distribution_file
+        rel_counts = {'local': 0, 'remote': 0, 'merged': 0}
+
+        def _valid_release(cand, pkg_name, target_identity):
+            pkg_data = cand.release_resources.get(pkg_name)
+            if not isinstance(pkg_data, dict) or pkg_name not in cand.distribution_file.release_packages:
+                return None
+            if cls._get_release_identity(cand.distribution_file, pkg_name) != target_identity:
+                return None
+            target_ver = target_identity[2]
+            if pkg_data.get('version') is not None and target_ver is not None and pkg_data.get('version') != target_ver:
+                return None
+            return pkg_data
+
+        for pkg_name in sorted(target_dist_file.release_packages.keys()):
+            target_identity = cls._get_release_identity(target_dist_file, pkg_name)
+            if target_identity is None:
+                continue
+            base_pkg = _valid_release(base, pkg_name, target_identity)
+            other_pkg = _valid_release(other, pkg_name, target_identity)
+            if base_pkg is None and other_pkg is None:
+                continue
+            if base_pkg is None:
+                merged.release_resources[pkg_name] = copy.deepcopy(other_pkg)
+                for res_key in other_pkg.keys():
+                    if res_key not in ('version', TRUNCATION_KEY):
+                        if other.config.is_release_resource_enabled(res_key) and not merged.config.is_release_resource_enabled(res_key):
+                            merged.config['release_package_resources'][res_key] = copy.deepcopy(
+                                other.config['release_package_resources'][res_key]
+                            )
+                rel_counts[other_label] += 1
+                continue
+
+            entry = copy.deepcopy(base_pkg)
+            filled_from_other = False
+            if other_pkg is not None:
+                for res_key in other_pkg.keys():
+                    if res_key in ('version', TRUNCATION_KEY):
+                        continue
+                    if res_key == 'package.xml':
+                        base_has = isinstance(entry.get('package.xml'), str) and bool(entry['package.xml'])
+                        other_has = isinstance(other_pkg.get('package.xml'), str) and bool(other_pkg['package.xml'])
+                        if not base_has and other_has:
+                            entry['package.xml'] = other_pkg['package.xml']
+                            filled_from_other = True
+                    else:
+                        base_has = res_key in entry
+                        if not base_has or (entry[res_key] is None and other_pkg[res_key] is not None):
+                            entry[res_key] = copy.deepcopy(other_pkg[res_key])
+                            set_truncation_entry(entry, res_key, get_truncation_entry(other_pkg, res_key))
+                            filled_from_other = True
+                            if other.config.is_release_resource_enabled(res_key) and not merged.config.is_release_resource_enabled(res_key):
+                                merged.config['release_package_resources'][res_key] = copy.deepcopy(
+                                    other.config['release_package_resources'][res_key]
+                                )
+            merged.release_resources[pkg_name] = entry
+            if filled_from_other:
+                rel_counts['merged'] += 1
+            else:
+                rel_counts[base_label] += 1
+
+        # 2. Merge source_repo_resources without TTL invalidation or network ref checks
+        src_counts = {'local': 0, 'remote': 0}
+        url_indexes = {}
+
+        def _get_url_index(cand):
+            cid = id(cand)
+            idx = url_indexes.get(cid)
+            if idx is None:
+                idx = {}
+                fb = cand.config.fallback_src_to_doc
+                for r_name, rc in (cand.source_repo_resources or {}).items():
+                    if not isinstance(rc, SourceRepositoryCache):
+                        continue
+                    old_repo = _effective_source_repo(cand.distribution_file, r_name, fb)
+                    if old_repo is None or not old_repo.url:
+                        continue
+                    idx.setdefault((old_repo.type, old_repo.url), []).append((r_name, old_repo, rc))
+                url_indexes[cid] = idx
+            return idx
+
+        def _find_offline_cands(cand, label, priority, repo_name, target_repo):
+            direct = (cand.source_repo_resources or {}).get(repo_name)
+            if isinstance(direct, SourceRepositoryCache):
+                old_repo = _effective_source_repo(
+                    cand.distribution_file, repo_name, cand.config.fallback_src_to_doc
+                )
+                if old_repo is not None and old_repo.type == target_repo.type and old_repo.url == target_repo.url:
+                    return [
+                        _SourceCandidate(
+                            label, priority, direct,
+                            branch_matches=(old_repo.version == target_repo.version),
+                            complete=_is_source_entry_complete(direct, merged.config),
+                        )
+                    ]
+            if target_repo.url:
+                matches = _get_url_index(cand).get((target_repo.type, target_repo.url), ())
+                if matches:
+                    return [
+                        _SourceCandidate(
+                            label, priority, rc,
+                            branch_matches=(old_repo.version == target_repo.version),
+                            complete=_is_source_entry_complete(rc, merged.config),
+                        )
+                        for _, old_repo, rc in matches
+                    ]
+            return []
+
+        for repo_name in sorted(target_dist_file.repositories.keys()):
+            target_repo = _effective_source_repo(
+                target_dist_file, repo_name, merged.config.fallback_src_to_doc
+            )
+            if target_repo is None:
+                continue
+            cands = []
+            cands.extend(_find_offline_cands(base, base_label, 0, repo_name, target_repo))
+            cands.extend(_find_offline_cands(other, other_label, 1, repo_name, target_repo))
+            if not cands:
+                continue
+            if target_repo.version and ref_is_hash(target_repo.version):
+                cands = [c for c in cands if c.repo_cache.ref() == target_repo.version]
+                if not cands:
+                    continue
+            cands = [c for c in cands if c.branch_matches]
+            if not cands:
+                continue
+            winner = max(cands, key=cls._candidate_sort_key)
+            merged.source_repo_resources[repo_name] = copy.deepcopy(winner.repo_cache)
+            src_counts[winner.source] += 1
+
+        # 3. Merge failed_source_repos (success always beats failure; newest failed_at wins)
+        for repo_name in sorted(set(base.failed_source_repos) | set(other.failed_source_repos)):
+            if repo_name in merged.source_repo_resources:
+                continue
+            target_repo = _effective_source_repo(
+                target_dist_file, repo_name, merged.config.fallback_src_to_doc
+            )
+            if target_repo is None:
+                continue
+            best_key = None
+            best_entry = None
+            for priority, fmap in ((0, base.failed_source_repos), (1, other.failed_source_repos)):
+                entry = fmap.get(repo_name)
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get('url') != target_repo.url or entry.get('version') != target_repo.version:
+                    continue
+                ts = _to_utc_datetime(cls._parse_timestamp(entry.get('failed_at')))
+                key = (1 if ts is not None else 0, ts.timestamp() if ts is not None else float('-inf'), -priority)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_entry = entry
+            if best_entry is not None:
+                merged.failed_source_repos[repo_name] = copy.deepcopy(best_entry)
+
+        # 4. Merge rosdep_resources purely offline
+        from .rosdep_cache import merge_rosdep_caches_offline
+        merged.rosdep_resources = merge_rosdep_caches_offline(
+            base.rosdep_resources,
+            other.rosdep_resources,
+            distribution_file=target_dist_file,
+            primary_config=base.config['rosdep'],
+            secondary_config=other.config['rosdep'],
+        )
+
+        merged.distribution_file.source_packages = merged.get_source_packages()
+        merge_dur = time.perf_counter() - merge_start
+        print(
+            '- merged cache in cache-only mode (base=%s, release=%d [local=%d, remote=%d, merged=%d], '
+            'source=%d [local=%d, remote=%d], rosdep_keys=%d, %.2fs)'
+            % (
+                base_label,
+                len(merged.release_resources),
+                rel_counts['local'],
+                rel_counts['remote'],
+                rel_counts['merged'],
+                len(merged.source_repo_resources),
+                src_counts['local'],
+                src_counts['remote'],
+                len((merged.rosdep_resources or {}).get('keys') or {}),
+                merge_dur,
+            ),
+            flush=True,
+        )
+        return merged
+
     def get_source_packages(self):
         """ Returns dictionary mapping source package names to Package() objects. """
         package_dict = {}

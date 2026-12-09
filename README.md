@@ -10,7 +10,7 @@ When building a warm cache (`--preclean` not set), `rosdistro_build_cache` loads
 - **Release resources**: Validated and merged per package and per resource (preserving truncation metadata), reusing entries from whichever cache matches the target release version, URL, and tag.
 - **Source repositories**: Both local and remote candidates are evaluated together; TTL-fresh entries skip ref checks in favor of the most recent timestamp, and expired entries run a single batched GraphQL / `git ls-remote` check and reuse whichever cache matches the upstream commit hash without re-crawling.
 - **Rosdep enrichment**: Apt suite and per-package PyPI metadata are reused from whichever cache holds fresh entries for the configured mirrors (even when CI uses resolved `rosdep-base-url` URLs and local runs use relative `rosdep/*.yaml` paths).
-- **Control flags**: Use `--ignore-local` to pull only the remote cache, `--ignore-remote` for local-only/offline builds, or `--preclean` to rebuild from scratch.
+- **Control flags**: Use `--ignore-local` to pull only the remote cache, `--ignore-remote` for local-only/offline builds, `--preclean` to rebuild from scratch, or `--cache-only` (alias `--no-crawl`) to load and merge the most up-to-date local/remote cached content without performing any upstream queries (no `distribution.yaml`, release manifest, source repository, `git ls-remote`/GraphQL, or rosdep fetches — intended for downstream consumers of prebuilt caches such as `rosindex` or MCP servers).
 
 ## Parallel Source Queries & Rate Limiting
 

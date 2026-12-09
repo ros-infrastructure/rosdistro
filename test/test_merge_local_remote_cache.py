@@ -9,22 +9,30 @@ from unittest.mock import patch
 from urllib.error import URLError
 
 from jsonschema import Draft202012Validator
+import pytest
 import yaml
 
 from rosdistro import (
     CacheConfig,
     DistributionCache,
+    ResourceNotCrawledError,
     compress_zstd,
     get_index,
 )
 from rosdistro.cli.rosdistro_build_cache import main as build_cache_main
-from rosdistro.distribution_cache_generator import generate_distribution_caches
+from rosdistro.distribution_cache_generator import (
+    _get_cached_distribution,
+    generate_distribution_caches,
+)
 from rosdistro.distribution_file import DistributionFile
 from rosdistro.manifest_provider.sanitize import (
     set_truncation_entry,
     truncate_doc_with_metadata,
 )
-from rosdistro.rosdep_cache import build_rosdep_cache
+from rosdistro.rosdep_cache import (
+    build_rosdep_cache,
+    merge_rosdep_caches_offline,
+)
 from rosdistro.source_repository_cache import SourceRepositoryCache
 
 from . import path_to_url
@@ -1435,4 +1443,591 @@ def test_direct_update_distribution_secondary_config_projection_and_non_mutation
     assert '_description' not in src._data
     assert len(src['my_pkg']['README.md'].splitlines()) == 20
     assert src.get_resource_truncation('my_pkg', 'README.md') == {'kept_lines': 20, 'total_lines': 80}
+
+
+def test_cache_only_merges_local_and_remote_without_any_upstream_queries(tmp_path, monkeypatch, capsys):
+    validator = _load_validator()
+    local_dir = tmp_path / 'local'
+    remote_dir = tmp_path / 'remote'
+    local_dir.mkdir()
+    remote_dir.mkdir()
+    monkeypatch.chdir(local_dir)
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    t_5h = now_utc - datetime.timedelta(hours=5)
+    t_3h = now_utc - datetime.timedelta(hours=3)
+    t_2h = now_utc - datetime.timedelta(hours=2)
+    t_1h = now_utc - datetime.timedelta(hours=1)
+
+    sha_l_old, sha_l_new = '1' * 40, '2' * 40
+    sha_r_old, sha_r_new = '3' * 40, '4' * 40
+    sha_ok, sha_jazzy = '5' * 40, '6' * 40
+
+    base_repos = {
+        'pkg_merged': _rel_stanza('pkg_merged', '1.0.0-1'),
+        'pkg_local_only': _rel_stanza('pkg_local_only', '1.0.0-1'),
+        'pkg_remote_only': _rel_stanza('pkg_remote_only', '1.0.0-1'),
+        'pkg_missing': _rel_stanza('pkg_missing', '1.0.0-1'),
+        'repo_local_newer': _src_stanza('https://github.com/org/local_newer.git', 'rolling'),
+        'repo_remote_newer': _src_stanza('https://github.com/org/remote_newer.git', 'rolling'),
+        'repo_missing': _src_stanza('https://github.com/org/missing.git', 'rolling'),
+        'repo_fail_vs_ok': _src_stanza('https://github.com/org/fail_vs_ok.git', 'rolling'),
+        'repo_fail_both': _src_stanza('https://github.com/org/fail_both.git', 'rolling'),
+        'repo_branch_changed': _src_stanza('https://github.com/org/branch_changed.git', 'rolling'),
+    }
+    remote_dist_data = {
+        'type': 'distribution',
+        'version': 2,
+        'release_platforms': {'ubuntu': ['noble'], 'debian': ['bookworm']},
+        'repositories': base_repos,
+    }
+    local_dist_data = copy.deepcopy(remote_dist_data)
+    local_dist_data['repositories']['repo_branch_changed']['source']['version'] = 'jazzy'
+
+    cfg = CacheConfig.extended()
+    trunc_readme, trunc_meta = truncate_doc_with_metadata('\n'.join('L%d' % i for i in range(60)), 10)
+
+    # Local cache (older overall: latest ts = t_2h, expired!)
+    local_cache = DistributionCache('rolling', distribution_file_data=local_dist_data, config=cfg)
+    local_cache.release_resources['pkg_merged'] = {
+        'version': '1.0.0-1',
+        'package.xml': _pkg_xml('pkg_merged', '1.0.0'),
+    }
+    local_cache.release_resources['pkg_local_only'] = {
+        'version': '1.0.0-1',
+        'package.xml': _pkg_xml('pkg_local_only', '1.0.0'),
+        'README.md': '# local only',
+        'CHANGELOG.rst': None,
+    }
+    local_cache.source_repo_resources['repo_local_newer'] = _make_source_repo_cache(
+        sha_l_new, pkg_name='p_ln', last_update_time=t_2h
+    )
+    local_cache.source_repo_resources['repo_remote_newer'] = _make_source_repo_cache(
+        sha_l_old, pkg_name='p_rn', last_update_time=t_5h
+    )
+    local_cache.source_repo_resources['repo_branch_changed'] = _make_source_repo_cache(
+        sha_jazzy, pkg_name='p_bc', last_update_time=t_2h
+    )
+    local_cache.failed_source_repos['repo_fail_vs_ok'] = {
+        'url': 'https://github.com/org/fail_vs_ok.git',
+        'version': 'rolling',
+        'failed_at': t_2h.isoformat(),
+        'error': 'transient error',
+    }
+    local_cache.failed_source_repos['repo_fail_both'] = {
+        'url': 'https://github.com/org/fail_both.git',
+        'version': 'rolling',
+        'failed_at': t_2h.isoformat(),
+        'error': 'newer failure in local',
+    }
+    local_cache.rosdep_resources = {
+        '_last_update_time': t_3h.isoformat(),
+        'sources': ['rosdep/base.yaml'],
+        'provider_state': {
+            'apt:ubuntu:noble': {'status': 'ok', 'last_update_time': t_1h.isoformat()},
+            'apt:debian:bookworm': {'status': 'ok', 'last_update_time': t_3h.isoformat()},
+            'pip': {
+                'numpy': {'status': 'ok', 'last_update_time': t_5h.isoformat()},
+            },
+        },
+        'keys': {
+            'foo-apt': {
+                'raw': {'ubuntu': ['libfoo-dev'], 'debian': ['libfoo-dev']},
+                'resolved': {
+                    'ubuntu': {'noble': {'apt': {'packages': {'libfoo-dev': {'version': '2.0-local-newer'}}}}},
+                    'debian': {'bookworm': {'apt': {'packages': {'libfoo-dev': {'version': '1.5-local-ok'}}}}},
+                },
+            },
+            'python3-numpy': {
+                'raw': {'ubuntu': {'pip': {'packages': ['numpy']}}},
+                'resolved': {
+                    'ubuntu': {'*': {'pip': {'packages': {'numpy': {'version': '1.24.0'}}}}},
+                },
+            },
+        },
+    }
+    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', local_cache)
+
+    # Remote cache (newer overall: latest ts = t_1h, still expired for min_update_delta=0!)
+    remote_cache = DistributionCache('rolling', distribution_file_data=remote_dist_data, config=cfg)
+    remote_merged_entry = {
+        'version': '1.0.0-1',
+        'README.md': trunc_readme,
+        'CHANGELOG.rst': '1.0.0\n* remote',
+    }
+    set_truncation_entry(remote_merged_entry, 'README.md', trunc_meta)
+    remote_cache.release_resources['pkg_merged'] = remote_merged_entry
+    remote_cache.release_resources['pkg_remote_only'] = {
+        'version': '1.0.0-1',
+        'package.xml': _pkg_xml('pkg_remote_only', '1.0.0'),
+        'README.md': '# remote only',
+        'CHANGELOG.rst': None,
+    }
+    remote_cache.source_repo_resources['repo_local_newer'] = _make_source_repo_cache(
+        sha_r_old, pkg_name='p_ln', last_update_time=t_5h
+    )
+    remote_cache.source_repo_resources['repo_remote_newer'] = _make_source_repo_cache(
+        sha_r_new, pkg_name='p_rn', last_update_time=t_1h
+    )
+    remote_cache.source_repo_resources['repo_fail_vs_ok'] = _make_source_repo_cache(
+        sha_ok, pkg_name='p_ok', last_update_time=t_3h
+    )
+    remote_cache.failed_source_repos['repo_fail_both'] = {
+        'url': 'https://github.com/org/fail_both.git',
+        'version': 'rolling',
+        'failed_at': t_5h.isoformat(),
+        'error': 'older failure in remote',
+    }
+    remote_cache.rosdep_resources = {
+        '_last_update_time': t_2h.isoformat(),
+        'sources': ['https://raw.githubusercontent.com/ros/rosdistro/master/rosdep/base.yaml'],
+        'provider_state': {
+            'apt:ubuntu:noble': {'status': 'ok', 'last_update_time': t_5h.isoformat()},
+            'apt:debian:bookworm': {'status': 'error', 'last_update_time': t_1h.isoformat(), 'error': '503'},
+            'pip': {
+                'numpy': {'status': 'ok', 'last_update_time': t_1h.isoformat()},
+            },
+        },
+        'keys': {
+            'foo-apt': {
+                'raw': {'ubuntu': ['libfoo-dev'], 'debian': ['libfoo-dev']},
+                'resolved': {
+                    'ubuntu': {'noble': {'apt': {'packages': {'libfoo-dev': {'version': '1.0-remote-old'}}}}},
+                    'debian': {'bookworm': {'apt': {'packages': {'libfoo-dev': {}}}}},
+                },
+            },
+            'python3-numpy': {
+                'raw': {'ubuntu': {'pip': {'packages': ['numpy']}}},
+                'resolved': {
+                    'ubuntu': {'*': {'pip': {'packages': {'numpy': {'version': '2.1.0'}}}}},
+                },
+            },
+        },
+    }
+    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
+    _write_extended_cache_zst(remote_zst, remote_cache)
+
+    # Point distribution.yaml at an unreachable URL to prove cache-only never fetches it
+    index_path = _write_index(tmp_path, {
+        'rolling': {
+            'distribution': ['https://example.invalid/rolling/distribution.yaml'],
+            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'distribution_type': 'ros2',
+            'distribution_status': 'rolling',
+            'python_version': 3,
+        },
+    })
+
+    rel_calls, src_calls = [], []
+
+    def fail_rel(*a, **kw):
+        rel_calls.append(a)
+        raise AssertionError('Unexpected release provider call')
+
+    def fail_src(*a, **kw):
+        src_calls.append(a)
+        raise AssertionError('Unexpected source provider call')
+
+    with patch('rosdistro.distribution_cache_generator._get_dist_file_data', side_effect=AssertionError('should not fetch distribution.yaml')), \
+         patch('rosdistro.Distribution.default_manifest_providers', [fail_rel]), \
+         patch('rosdistro.Distribution.default_source_manifest_providers', [fail_src]), \
+         patch('rosdistro.distribution_cache.Git') as mock_git, \
+         patch('rosdistro.manifest_provider.github.resolve_github_remote_refs', side_effect=AssertionError('should not call GraphQL')), \
+         patch('rosdistro.rosdep_cache.build_rosdep_cache', side_effect=AssertionError('should not crawl rosdep')):
+        caches = generate_distribution_caches(
+            index_path,
+            dist_names=['rolling'],
+            config='extended',
+            min_update_delta=0,
+            cache_only=True,
+            output_dir=str(local_dir),
+        )
+        # Also verify _get_cached_distribution returns allow_lazy_load=False
+        dist, _ = _get_cached_distribution(get_index(path_to_url(index_path)), 'rolling', cache_dir=str(local_dir), cache_only=True)
+        assert not dist._has_lazy_release_providers()
+        assert dist.get_release_package_xml('pkg_missing') is None
+
+    assert rel_calls == []
+    assert src_calls == []
+    mock_git.return_value.command.assert_not_called()
+
+    merged = caches['rolling']
+    # Release merge assertions
+    assert merged.release_resources['pkg_merged']['package.xml'] == _pkg_xml('pkg_merged', '1.0.0')
+    assert merged.release_resources['pkg_merged']['README.md'] == trunc_readme
+    assert merged.release_resources['pkg_merged']['_truncation'] == {'README.md': trunc_meta}
+    assert merged.release_resources['pkg_merged']['CHANGELOG.rst'] == '1.0.0\n* remote'
+    assert merged.release_resources['pkg_local_only']['README.md'] == '# local only'
+    assert merged.release_resources['pkg_remote_only']['README.md'] == '# remote only'
+    assert 'pkg_missing' not in merged.release_resources
+
+    # Source merge assertions (expired entries kept, newest chosen, branch mismatch rejected)
+    assert merged.source_repo_resources['repo_local_newer'].ref() == sha_l_new
+    assert merged.source_repo_resources['repo_remote_newer'].ref() == sha_r_new
+    assert merged.source_repo_resources['repo_fail_vs_ok'].ref() == sha_ok
+    assert 'repo_fail_vs_ok' not in merged.failed_source_repos
+    assert merged.failed_source_repos['repo_fail_both']['error'] == 'newer failure in local'
+    assert 'repo_missing' not in merged.source_repo_resources
+    assert 'repo_branch_changed' not in merged.source_repo_resources
+
+    # Rosdep offline merge assertions (newer suite + newer pip + ok beats newer error)
+    assert merged.rosdep_resources['keys']['foo-apt']['resolved']['ubuntu']['noble']['apt']['packages']['libfoo-dev']['version'] == '2.0-local-newer'
+    assert merged.rosdep_resources['keys']['foo-apt']['resolved']['debian']['bookworm']['apt']['packages']['libfoo-dev']['version'] == '1.5-local-ok'
+    assert merged.rosdep_resources['provider_state']['apt:debian:bookworm']['status'] == 'ok'
+    assert merged.rosdep_resources['keys']['python3-numpy']['resolved']['ubuntu']['*']['pip']['packages']['numpy']['version'] == '2.1.0'
+
+    # REP-153 metadata synced from index
+    assert merged.distribution_type == 'ros2'
+    assert merged.distribution_status == 'rolling'
+    assert merged.python_version == 3
+
+    # Schema validation on written extended cache
+    ext_json_path = local_dir / 'rolling-extended-cache.json'
+    assert ext_json_path.exists()
+    assert (local_dir / 'rolling-extended-cache.json.zst').exists()
+    assert (local_dir / 'rolling-cache.yaml.gz').exists()
+    validator.validate(json.loads(ext_json_path.read_text(encoding='utf-8')))
+
+    out = capsys.readouterr().out
+    assert 'Load cache for "rolling" (cache-only)' in out
+    assert 'merged cache in cache-only mode' in out
+
+
+def test_cache_only_single_cache_remote_pull_and_local_only_cli(tmp_path, monkeypatch):
+    local_dir = tmp_path / 'local'
+    remote_dir = tmp_path / 'remote'
+    local_dir.mkdir()
+    remote_dir.mkdir()
+    monkeypatch.chdir(local_dir)
+
+    expired = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)
+    sha_remote = 'a' * 40
+    dist_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'my_repo': {
+                **_rel_stanza('my_pkg', '1.0.0-1'),
+                **_src_stanza('https://example.com/my_repo.git'),
+            },
+        },
+    }
+    cfg = _extended_no_rosdep_config()
+    remote_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
+    remote_cache.release_resources['my_pkg'] = {
+        'version': '1.0.0-1',
+        'package.xml': _pkg_xml('my_pkg'),
+        'README.md': '# prebuilt remote',
+        'CHANGELOG.rst': None,
+    }
+    remote_cache.source_repo_resources['my_repo'] = _make_source_repo_cache(
+        sha_remote, pkg_name='my_pkg', last_update_time=expired
+    )
+    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
+    _write_extended_cache_zst(remote_zst, remote_cache)
+
+    index_path = _write_index(tmp_path, {
+        'rolling': {
+            'distribution': ['https://example.invalid/rolling/distribution.yaml'],
+            'extended_distribution_cache': path_to_url(str(remote_zst)),
+        },
+    })
+
+    # 1. Cold remote pull via CLI `--cache-only` WITHOUT `--extended` still writes extended cache files!
+    with patch('rosdistro.distribution_cache_generator._get_dist_file_data', side_effect=AssertionError('no dist fetch')), \
+         patch('rosdistro.Distribution.default_manifest_providers', [lambda *a: (_ for _ in ()).throw(AssertionError('no rel'))]), \
+         patch('rosdistro.Distribution.default_source_manifest_providers', [lambda *a, **kw: (_ for _ in ()).throw(AssertionError('no src'))]), \
+         patch('rosdistro.distribution_cache.Git') as mock_git:
+        rc = build_cache_main([index_path, 'rolling', '--cache-only'])
+    assert not rc
+    mock_git.return_value.command.assert_not_called()
+    assert (local_dir / 'rolling-extended-cache.json').exists()
+    assert (local_dir / 'rolling-extended-cache.json.zst').exists()
+    assert (local_dir / 'rolling-cache.yaml.gz').exists()
+    reloaded = json.loads((local_dir / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
+    assert reloaded['source_repo_resources']['my_repo']['_ref'] == sha_remote
+    assert reloaded['release_resources']['my_pkg']['README.md'] == '# prebuilt remote'
+
+    # 2. Local-only via CLI `--no-crawl --ignore-remote` keeps expired local data without touching remote
+    with patch('rosdistro.distribution_cache_generator.get_distribution_cache', side_effect=AssertionError('no remote fetch')), \
+         patch('rosdistro.distribution_cache_generator._get_dist_file_data', side_effect=AssertionError('no dist fetch')), \
+         patch('rosdistro.distribution_cache.Git') as mock_git:
+        rc = build_cache_main([index_path, 'rolling', '--no-crawl', '--ignore-remote'])
+    assert not rc
+    mock_git.return_value.command.assert_not_called()
+    reloaded2 = json.loads((local_dir / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
+    assert reloaded2['source_repo_resources']['my_repo']['_ref'] == sha_remote
+
+
+def test_cache_only_preserves_older_cache_config_without_wiping_source_data(tmp_path, monkeypatch):
+    local_dir = tmp_path / 'local'
+    remote_dir = tmp_path / 'remote'
+    local_dir.mkdir()
+    remote_dir.mkdir()
+    monkeypatch.chdir(local_dir)
+
+    expired = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)
+    sha = 'b' * 40
+    dist_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'my_repo': _src_stanza('https://example.com/my_repo.git'),
+        },
+    }
+    # Older remote cache config does NOT have README.md or launch_summaries enabled
+    older_cfg = CacheConfig({
+        'release_package_resources': {'package.xml': True},
+        'source_package_resources': {'package.xml': True},
+        'source_repo_metadata': {'stars': True},
+        'rosdep': False,
+    })
+    remote_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=older_cfg)
+    rc_entry = SourceRepositoryCache.from_ref(sha)
+    rc_entry.set_stars(42)
+    rc_entry.add('my_pkg', 'my_pkg', _pkg_xml('my_pkg'), 'package.xml')
+    rc_entry.set_last_update_time(expired)
+    remote_cache.source_repo_resources['my_repo'] = rc_entry
+    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
+    _write_extended_cache_zst(remote_zst, remote_cache)
+
+    index_path = _write_index(tmp_path, {
+        'rolling': {
+            'distribution': ['https://example.invalid/rolling/distribution.yaml'],
+            'extended_distribution_cache': path_to_url(str(remote_zst)),
+        },
+    })
+
+    # Passing config='extended' with cache_only=True must NOT call apply_config() or wipe source_repo_resources!
+    with patch('rosdistro.distribution_cache_generator._get_dist_file_data', side_effect=AssertionError('no dist fetch')), \
+         patch('rosdistro.distribution_cache.Git') as mock_git:
+        caches = generate_distribution_caches(
+            index_path, dist_names=['rolling'], config='extended', cache_only=True, output_dir=str(local_dir)
+        )
+    mock_git.return_value.command.assert_not_called()
+
+    cache = caches['rolling']
+    assert 'my_repo' in cache.source_repo_resources
+    assert cache.source_repo_resources['my_repo'].ref() == sha
+    assert cache.source_repo_resources['my_repo'].stars() == 42
+    # Config truthfully reflects what was actually crawled in the prebuilt cache
+    assert cache.is_source_resource_crawled('package.xml', pkg_name='my_pkg') is True
+    assert cache.is_source_resource_crawled('README.md', pkg_name='my_pkg') is False
+    dist, _ = _get_cached_distribution(
+        get_index(path_to_url(index_path)), 'rolling', cache_dir=str(local_dir), cache_only=True
+    )
+    with pytest.raises(ResourceNotCrawledError):
+        dist.get_source_resource('my_pkg', 'README.md', require_crawled=True)
+
+
+def test_cache_only_mixed_v2_v3_and_error_handling(tmp_path, monkeypatch, capsys):
+    local_dir = tmp_path / 'local'
+    remote_dir = tmp_path / 'remote'
+    local_dir.mkdir()
+    remote_dir.mkdir()
+    monkeypatch.chdir(local_dir)
+
+    dist_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'pkg_a': _rel_stanza('pkg_a', '1.0.0-1'),
+            'pkg_b': {
+                **_rel_stanza('pkg_b', '1.0.0-1'),
+                **_src_stanza('https://example.com/pkg_b.git'),
+            },
+        },
+    }
+    v2_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=CacheConfig.minimal())
+    v2_cache.release_resources['pkg_a'] = {'version': '1.0.0-1', 'package.xml': _pkg_xml('pkg_a')}
+
+    v3_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=_extended_no_rosdep_config())
+    v3_cache.release_resources['pkg_b'] = {
+        'version': '1.0.0-1', 'package.xml': _pkg_xml('pkg_b'), 'README.md': '# pkg_b', 'CHANGELOG.rst': None,
+    }
+    v3_cache.source_repo_resources['pkg_b'] = _make_source_repo_cache(
+        'c' * 40, pkg_name='pkg_b', last_update_time=datetime.datetime.now(datetime.timezone.utc)
+    )
+
+    # 1. Local v2 + Remote v3 -> merged keeps both pkg_a and pkg_b + source repo
+    _write_legacy_cache_gz(local_dir / 'rolling-cache.yaml.gz', v2_cache)
+    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
+    _write_extended_cache_zst(remote_zst, v3_cache)
+
+    index_path = _write_index(tmp_path, {
+        'rolling': {
+            'distribution': ['https://example.invalid/rolling/distribution.yaml'],
+            'extended_distribution_cache': path_to_url(str(remote_zst)),
+        },
+        'missing_distro': {
+            'distribution': ['https://example.invalid/missing/distribution.yaml'],
+        },
+    })
+
+    caches = generate_distribution_caches(
+        index_path, dist_names=['rolling'], cache_only=True, output_dir=str(local_dir)
+    )
+    assert caches['rolling'].release_resources['pkg_a']['package.xml'] == _pkg_xml('pkg_a')
+    assert caches['rolling'].release_resources['pkg_b']['README.md'] == '# pkg_b'
+    assert caches['rolling'].source_repo_resources['pkg_b'].ref() == 'c' * 40
+
+    # 2. Local v3 + Remote v2 -> merged keeps v3 source repo and fills pkg_a from remote v2
+    remote_v2_dir = tmp_path / 'remote_v2'
+    remote_v2_dir.mkdir()
+    remote_v2_gz = remote_v2_dir / 'rolling-cache.yaml.gz'
+    _write_legacy_cache_gz(remote_v2_gz, v2_cache)
+    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', v3_cache)
+    (local_dir / 'rolling-extended-cache.json').unlink(missing_ok=True)
+    v2_remote_index = _write_index(tmp_path, {
+        'rolling': {
+            'distribution': ['https://example.invalid/rolling/distribution.yaml'],
+            'distribution_cache': path_to_url(str(remote_v2_gz)),
+        },
+    }, filename='v2-remote-index.yaml')
+    caches_rev = generate_distribution_caches(
+        v2_remote_index, dist_names=['rolling'], cache_only=True, output_dir=str(local_dir)
+    )
+    assert caches_rev['rolling'].release_resources['pkg_a']['package.xml'] == _pkg_xml('pkg_a')
+    assert caches_rev['rolling'].source_repo_resources['pkg_b'].ref() == 'c' * 40
+
+    # 3. Contradictory flag combinations fail fast with ValueError / CLI exit 1
+    with pytest.raises(ValueError, match='Cannot combine preclean and cache_only'):
+        generate_distribution_caches(index_path, dist_names=['rolling'], preclean=True, cache_only=True)
+    assert build_cache_main([index_path, 'rolling', '--preclean', '--cache-only']) == 1
+    assert 'Cannot combine preclean and cache_only' in capsys.readouterr().err
+
+    with pytest.raises(ValueError, match='Cannot combine ignore_local, ignore_remote, and cache_only'):
+        generate_distribution_caches(
+            index_path, dist_names=['rolling'], ignore_local=True, ignore_remote=True, cache_only=True
+        )
+    assert build_cache_main([index_path, 'rolling', '--ignore-local', '--ignore-remote', '--cache-only']) == 1
+
+    # 4. Neither local nor remote cache available -> RuntimeError / CLI exit 1, no empty file written,
+    #    while valid sibling distro in the same multi-distro run is still written.
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    with pytest.raises(RuntimeError, match='No local or remote cache available for "missing_distro"'):
+        generate_distribution_caches(
+            index_path, dist_names=['rolling', 'missing_distro'], cache_only=True, output_dir=str(out_dir)
+        )
+    assert (out_dir / 'rolling-extended-cache.json.zst').exists()
+    assert not (out_dir / 'missing_distro-cache.yaml').exists()
+    assert not (out_dir / 'missing_distro-extended-cache.json').exists()
+    assert build_cache_main([index_path, 'missing_distro', '--cache-only']) == 1
+    assert 'No local or remote cache available for "missing_distro"' in capsys.readouterr().err
+
+
+def test_merge_caches_and_merge_rosdep_offline_non_mutation_and_mirror_isolation():
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    t_old = (now_utc - datetime.timedelta(hours=4)).isoformat()
+    t_new = (now_utc - datetime.timedelta(hours=1)).isoformat()
+
+    dist_data = {
+        'type': 'distribution',
+        'version': 2,
+        'release_platforms': {'ubuntu': ['noble']},
+        'repositories': {
+            'my_repo': _src_stanza('https://example.com/my_repo.git'),
+        },
+    }
+    dist_file = DistributionFile('rolling', dist_data)
+    cfg = _extended_no_rosdep_config()
+
+    local_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
+    local_cache.source_repo_resources['my_repo'] = _make_source_repo_cache(
+        'd' * 40, pkg_name='my_pkg', last_update_time=now_utc - datetime.timedelta(hours=4)
+    )
+    remote_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
+    remote_cache.source_repo_resources['my_repo'] = _make_source_repo_cache(
+        'e' * 40, pkg_name='my_pkg', last_update_time=now_utc - datetime.timedelta(hours=1)
+    )
+
+    local_snap = copy.deepcopy(local_cache.get_data(version=3))
+    remote_snap = copy.deepcopy(remote_cache.get_data(version=3))
+
+    merged = DistributionCache.merge_caches(local_cache, remote_cache)
+    assert merged.source_repo_resources['my_repo'].ref() == 'e' * 40
+    assert local_cache.get_data(version=3) == local_snap
+    assert remote_cache.get_data(version=3) == remote_snap
+    assert DistributionCache.merge_caches(None, None) is None
+    assert DistributionCache.merge_caches(local_cache, None) is not local_cache
+    assert DistributionCache.merge_caches(None, remote_cache) is not remote_cache
+
+    # merge_rosdep_caches_offline: mirror mismatch isolates apt/pip, limit base backfills extra keys
+    primary_rosdep = {
+        '_last_update_time': t_new,
+        'sources': ['rosdep/base.yaml'],
+        'provider_state': {
+            'apt:ubuntu:noble': {'status': 'ok', 'last_update_time': t_old},
+            'pip': {'numpy': {'status': 'ok', 'last_update_time': t_old}},
+        },
+        'keys': {
+            'k1': {
+                'raw': {'ubuntu': ['libk1']},
+                'resolved': {
+                    'ubuntu': {
+                        'noble': {'apt': {'packages': {'libk1': {'version': '1.0-mirror-a'}}}},
+                        '*': {'pip': {'packages': {'numpy': {'version': '1.0-pypi-a'}}}},
+                    },
+                },
+            },
+        },
+    }
+    secondary_rosdep = {
+        '_last_update_time': t_old,
+        'sources': ['rosdep/base.yaml'],
+        'provider_state': {
+            'apt:ubuntu:noble': {'status': 'ok', 'last_update_time': t_new},
+            'pip': {'numpy': {'status': 'ok', 'last_update_time': t_new}},
+        },
+        'keys': {
+            'k1': {
+                'raw': {'ubuntu': ['libk1']},
+                'resolved': {
+                    'ubuntu': {
+                        'noble': {'apt': {'packages': {'libk1': {'version': '9.9-mirror-b'}}}},
+                        '*': {'pip': {'packages': {'numpy': {'version': '9.9-pypi-b'}}}},
+                    },
+                },
+            },
+            'k2_extra': {
+                'raw': {'ubuntu': ['libk2']},
+                'resolved': {
+                    'ubuntu': {'noble': {'apt': {'packages': {'libk2': {'version': '2.0'}}}}},
+                },
+            },
+        },
+    }
+    merged_rosdep = merge_rosdep_caches_offline(
+        primary_rosdep,
+        secondary_rosdep,
+        distribution_file=dist_file,
+        primary_config={
+            'limit': 1,
+            'ubuntu_base_url': 'http://mirror-a.example/ubuntu',
+            'pypi_base_url': 'https://pypi-a.example/pypi',
+        },
+        secondary_config={
+            'limit': None,
+            'ubuntu_base_url': 'http://mirror-b.example/ubuntu',
+            'pypi_base_url': 'https://pypi-b.example/pypi',
+        },
+    )
+    # Mirror mismatch: k1 must keep mirror-a / pypi-a even though mirror-b / pypi-b had newer timestamps
+    assert merged_rosdep['keys']['k1']['resolved']['ubuntu']['noble']['apt']['packages']['libk1']['version'] == '1.0-mirror-a'
+    assert merged_rosdep['keys']['k1']['resolved']['ubuntu']['*']['pip']['packages']['numpy']['version'] == '1.0-pypi-a'
+    # Base had explicit limit=1 -> extra key k2_extra backfilled from secondary
+    assert 'k2_extra' in merged_rosdep['keys']
+
+    # Compatible mirrors DO overlay newer apt and pip enrichment from secondary!
+    merged_compat = merge_rosdep_caches_offline(
+        primary_rosdep,
+        secondary_rosdep,
+        distribution_file=dist_file,
+        primary_config={'limit': None},
+        secondary_config={'limit': None},
+    )
+    assert merged_compat['keys']['k1']['resolved']['ubuntu']['noble']['apt']['packages']['libk1']['version'] == '9.9-mirror-b'
+    assert merged_compat['keys']['k1']['resolved']['ubuntu']['*']['pip']['packages']['numpy']['version'] == '9.9-pypi-b'
+    assert 'k2_extra' not in merged_compat['keys']
 
