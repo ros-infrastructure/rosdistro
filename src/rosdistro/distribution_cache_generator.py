@@ -1037,8 +1037,12 @@ def generate_distribution_caches(
     index, dist_names=None, preclean=False,
     ignore_local=False, include_source=False, debug=False, limit=None, config=None,
     output_dir=None, profiler=None, strict=False, min_update_delta=None,
-    max_workers=None, rate_limiter=None, ignore_remote=False,
+    max_workers=None, rate_limiter=None, ignore_remote=False, cache_only=False,
 ):
+    if preclean and cache_only:
+        raise ValueError('Cannot combine preclean and cache_only')
+    if ignore_local and ignore_remote and cache_only:
+        raise ValueError('Cannot combine ignore_local, ignore_remote, and cache_only')
     effective_workers = _resolve_max_workers(max_workers)
     active_profiler = profiler
     if active_profiler is None:
@@ -1066,7 +1070,7 @@ def generate_distribution_caches(
                 dist_names = sorted(index.distributions.keys())
 
             neighbor_pool = (
-                None if preclean
+                None if (preclean or cache_only)
                 else _NeighborCachePool(index=index, ignore_local=ignore_local, cache_dir=output_dir)
             )
 
@@ -1079,6 +1083,8 @@ def generate_distribution_caches(
                         gen_kwargs = {}
                         if ignore_remote:
                             gen_kwargs['ignore_remote'] = True
+                        if cache_only:
+                            gen_kwargs['cache_only'] = True
                         cache = generate_distribution_cache(
                             index, dist_name, preclean=preclean,
                             ignore_local=ignore_local, include_source=include_source,
@@ -1095,11 +1101,18 @@ def generate_distribution_caches(
                     if neighbor_pool is not None and cache is not None:
                         neighbor_pool.add_cache(dist_name, cache)
                     if output_dir is not None and cache is not None:
+                        write_extended = (config is not None) or (
+                            cache_only and (
+                                cache.config != CacheConfig.minimal()
+                                or bool(getattr(cache, 'source_repo_resources', None))
+                                or bool(getattr(cache, 'rosdep_resources', None))
+                            )
+                        )
                         write_distribution_cache(
                             dist_name,
                             cache,
                             include_source=include_source,
-                            write_extended=(config is not None),
+                            write_extended=write_extended,
                             output_dir=output_dir,
                         )
             if errors:
@@ -1112,8 +1125,12 @@ def generate_distribution_cache(
     include_source=False, debug=False, limit=None, config=None,
     neighbor_caches=None, cache_dir=None, profiler=None, strict=False,
     min_update_delta=None, max_workers=None, rate_limiter=None,
-    session_cache=None, ignore_remote=False,
+    session_cache=None, ignore_remote=False, cache_only=False,
 ):
+    if preclean and cache_only:
+        raise ValueError('Cannot combine preclean and cache_only')
+    if ignore_local and ignore_remote and cache_only:
+        raise ValueError('Cannot combine ignore_local, ignore_remote, and cache_only')
     effective_workers = _resolve_max_workers(max_workers)
     active_profiler = profiler
     if active_profiler is None:
@@ -1138,7 +1155,7 @@ def generate_distribution_cache(
                 include_source=include_source, debug=debug, limit=limit, config=config,
                 neighbor_caches=neighbor_caches, cache_dir=cache_dir, active_profiler=active_profiler,
                 strict=strict, min_update_delta=min_update_delta, max_workers=effective_workers,
-                session_cache=session_cache, ignore_remote=ignore_remote,
+                session_cache=session_cache, ignore_remote=ignore_remote, cache_only=cache_only,
             )
 
 
@@ -1165,13 +1182,17 @@ def _generate_distribution_cache_impl(
     include_source=False, debug=False, limit=None, config=None,
     neighbor_caches=None, cache_dir=None, active_profiler=None, strict=False,
     min_update_delta=None, max_workers=None, session_cache=None,
-    ignore_remote=False,
+    ignore_remote=False, cache_only=False,
 ):
+    if preclean and cache_only:
+        raise ValueError('Cannot combine preclean and cache_only')
+    if ignore_local and ignore_remote and cache_only:
+        raise ValueError('Cannot combine ignore_local, ignore_remote, and cache_only')
     effective_workers = _resolve_max_workers(max_workers)
     cache_config = CacheConfig.from_input(
         config, include_source=include_source, limit=limit, min_update_delta=min_update_delta
     )
-    if preclean:
+    if preclean or cache_only:
         neighbor_pool = None
     elif isinstance(neighbor_caches, _NeighborCachePool):
         neighbor_pool = neighbor_caches
@@ -1193,9 +1214,15 @@ def _generate_distribution_cache_impl(
         get_cached_kwargs['max_workers'] = effective_workers
     if ignore_remote:
         get_cached_kwargs['ignore_remote'] = True
+    if cache_only:
+        get_cached_kwargs['cache_only'] = True
     dist, cache = _get_cached_distribution(
         index, dist_name, preclean=preclean, ignore_local=ignore_local,
         include_source=include_source, config=cache_config, **get_cached_kwargs)
+    if cache_only:
+        if cache is not None:
+            _sync_distribution_metadata(cache, index, dist_name)
+        return cache
     if cache is not None:
         cache.config = cache_config
         _sync_distribution_metadata(cache, index, dist_name)
@@ -1480,9 +1507,16 @@ def write_distribution_cache(
 def _get_cached_distribution(
     index, dist_name, preclean=False, ignore_local=False,
     include_source=False, config=None, known_remote_refs=None, preloaded_cache=None,
-    cache_dir=None, max_workers=None, ignore_remote=False,
+    cache_dir=None, max_workers=None, ignore_remote=False, cache_only=False,
 ):
-    print('Build cache for "%s"' % dist_name, flush=True)
+    if preclean and cache_only:
+        raise ValueError('Cannot combine preclean and cache_only')
+    if ignore_local and ignore_remote and cache_only:
+        raise ValueError('Cannot combine ignore_local, ignore_remote, and cache_only')
+    if cache_only:
+        print('Load cache for "%s" (cache-only)' % dist_name, flush=True)
+    else:
+        print('Build cache for "%s"' % dist_name, flush=True)
     cache_config = CacheConfig.from_input(config, include_source=include_source)
     local_cache = None
     local_path = None
@@ -1589,7 +1623,7 @@ def _get_cached_distribution(
                         else:
                             remote_span.detail = 'fallback (%s)' % e
                             logger.debug('Failed to fetch remote cache for "%s": %s' % (dist_name, e))
-                if not skipped_remote and (remote_cache is not None or local_cache is not None):
+                if not skipped_remote and (remote_cache is not None or local_cache is not None or cache_only):
                     report_fetch(
                         'cache:load',
                         dist_name,
@@ -1602,6 +1636,11 @@ def _get_cached_distribution(
                     )
 
         if local_cache is None and remote_cache is None:
+            if cache_only:
+                msg = 'No local or remote cache available for "%s" in cache-only mode' % dist_name
+                if last_error is not None:
+                    msg += ' (%s)' % last_error
+                raise RuntimeError(msg)
             scratch_detail = ('fallback (%s)' % last_error) if last_error is not None else None
             with trace_span(
                 'cache:load',
@@ -1626,70 +1665,78 @@ def _get_cached_distribution(
             )
 
     with trace_span('phase:update_cache', kind='phase', dist_name=dist_name):
-        rosdep_candidates = []
-        if cache_config['rosdep'].get('enabled'):
-            for cand in (local_cache, remote_cache):
-                if (
-                    cand is not None
-                    and isinstance(getattr(cand, 'rosdep_resources', None), dict)
-                    and cand.rosdep_resources
-                ):
-                    rosdep_candidates.append(
-                        (cand.rosdep_resources, copy.deepcopy(cand.config['rosdep']))
-                    )
-
-        if local_cache is not None and remote_cache is not None:
-            primary_cache = local_cache
-            secondary_caches = [('remote', remote_cache)]
-        elif local_cache is not None:
-            primary_cache = local_cache
-            secondary_caches = None
-        elif remote_cache is not None:
-            primary_cache = remote_cache
-            secondary_caches = None
+        if cache_only:
+            if local_cache is not None and remote_cache is not None:
+                with trace_operation('cache:merge_offline', target=dist_name):
+                    cache = DistributionCache.merge_caches(local_cache, remote_cache)
+            else:
+                cache = local_cache if local_cache is not None else remote_cache
+            _sync_distribution_metadata(cache, index, dist_name)
         else:
-            primary_cache = None
-            secondary_caches = None
+            rosdep_candidates = []
+            if cache_config['rosdep'].get('enabled'):
+                for cand in (local_cache, remote_cache):
+                    if (
+                        cand is not None
+                        and isinstance(getattr(cand, 'rosdep_resources', None), dict)
+                        and cand.rosdep_resources
+                    ):
+                        rosdep_candidates.append(
+                            (cand.rosdep_resources, copy.deepcopy(cand.config['rosdep']))
+                        )
 
-        if primary_cache is not None:
-            with trace_operation('cache:apply_config', target=dist_name):
-                primary_cache.apply_config(cache_config)
-                if secondary_caches:
-                    for _, sec_cache in secondary_caches:
-                        sec_cache.apply_config(cache_config)
-            # get current distribution file
-            with trace_operation('cache:fetch_dist_file', target=dist_name):
-                rel_file_data = _get_dist_file_data(index, dist_name, 'distribution')
-            # since format 2 of the index file might contain a single value rather than a list
-            if not isinstance(rel_file_data, list):
-                rel_file_data = [rel_file_data]
-            # if we're not including the source portion of the cache, strip it out of the existing cache
-            # in order to skip the potentially lengthy cache invalidation process.
-            if not (include_source or cache_config.has_any_source_enabled()):
-                primary_cache.source_repo_resources = {}
-                primary_cache.failed_source_repos = {}
-                if secondary_caches:
-                    for _, sec_cache in secondary_caches:
-                        sec_cache.source_repo_resources = {}
-                        sec_cache.failed_source_repos = {}
-            # update cache with current distribution file, validating and merging candidates.
-            update_kwargs = {
-                'known_remote_refs': known_remote_refs,
-                'max_workers': max_workers,
-            }
-            if secondary_caches:
-                update_kwargs['secondary_caches'] = secondary_caches
-            primary_cache.update_distribution(rel_file_data, **update_kwargs)
-            cache = primary_cache
-            if rosdep_candidates:
-                cache._rosdep_merge_candidates = rosdep_candidates
-        else:
-            # get empty cache with distribution file
-            with trace_operation('cache:fetch_dist_file', target=dist_name):
-                distribution_file_data = _get_dist_file_data(index, dist_name, 'distribution')
-            cache = DistributionCache(dist_name, distribution_file_data=distribution_file_data, config=cache_config)
+            if local_cache is not None and remote_cache is not None:
+                primary_cache = local_cache
+                secondary_caches = [('remote', remote_cache)]
+            elif local_cache is not None:
+                primary_cache = local_cache
+                secondary_caches = None
+            elif remote_cache is not None:
+                primary_cache = remote_cache
+                secondary_caches = None
+            else:
+                primary_cache = None
+                secondary_caches = None
 
-        _sync_distribution_metadata(cache, index, dist_name)
+            if primary_cache is not None:
+                with trace_operation('cache:apply_config', target=dist_name):
+                    primary_cache.apply_config(cache_config)
+                    if secondary_caches:
+                        for _, sec_cache in secondary_caches:
+                            sec_cache.apply_config(cache_config)
+                # get current distribution file
+                with trace_operation('cache:fetch_dist_file', target=dist_name):
+                    rel_file_data = _get_dist_file_data(index, dist_name, 'distribution')
+                # since format 2 of the index file might contain a single value rather than a list
+                if not isinstance(rel_file_data, list):
+                    rel_file_data = [rel_file_data]
+                # if we're not including the source portion of the cache, strip it out of the existing cache
+                # in order to skip the potentially lengthy cache invalidation process.
+                if not (include_source or cache_config.has_any_source_enabled()):
+                    primary_cache.source_repo_resources = {}
+                    primary_cache.failed_source_repos = {}
+                    if secondary_caches:
+                        for _, sec_cache in secondary_caches:
+                            sec_cache.source_repo_resources = {}
+                            sec_cache.failed_source_repos = {}
+                # update cache with current distribution file, validating and merging candidates.
+                update_kwargs = {
+                    'known_remote_refs': known_remote_refs,
+                    'max_workers': max_workers,
+                }
+                if secondary_caches:
+                    update_kwargs['secondary_caches'] = secondary_caches
+                primary_cache.update_distribution(rel_file_data, **update_kwargs)
+                cache = primary_cache
+                if rosdep_candidates:
+                    cache._rosdep_merge_candidates = rosdep_candidates
+            else:
+                # get empty cache with distribution file
+                with trace_operation('cache:fetch_dist_file', target=dist_name):
+                    distribution_file_data = _get_dist_file_data(index, dist_name, 'distribution')
+                cache = DistributionCache(dist_name, distribution_file_data=distribution_file_data, config=cache_config)
+
+            _sync_distribution_metadata(cache, index, dist_name)
 
     # get distribution
-    return get_cached_distribution(index, dist_name, cache=cache, allow_lazy_load=True), cache
+    return get_cached_distribution(index, dist_name, cache=cache, allow_lazy_load=not cache_only), cache

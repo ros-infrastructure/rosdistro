@@ -93,6 +93,10 @@ def parse_args(args=None):
         '--ignore-remote', action='store_true', default=False,
         help='Ignore remotely available cache')
     add(
+        '--cache-only', '--no-crawl', dest='cache_only', action='store_true', default=False,
+        help='Load and merge available local/remote caches without crawling upstream repositories, '
+             'release manifests, or rosdep sources')
+    add(
         '-c', '--config', default=None,
         help='Path to a YAML configuration file (or preset "minimal"/"extended") specifying cache elements to index')
     add(
@@ -168,7 +172,7 @@ def main(args=None):
                     generate_distribution_caches(
                         args.index, dist_names=args.dist_names, preclean=args.preclean,
                         ignore_local=args.ignore_local, ignore_remote=args.ignore_remote,
-                        include_source=args.include_source,
+                        cache_only=args.cache_only, include_source=args.include_source,
                         debug=args.debug, limit=args.limit, config=config,
                         output_dir='.', strict=args.strict,
                         min_update_delta=args.min_update_delta, max_workers=args.jobs)

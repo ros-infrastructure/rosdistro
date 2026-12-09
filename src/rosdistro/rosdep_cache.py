@@ -802,3 +802,153 @@ def build_rosdep_cache(
         )
     )
     return {'_last_update_time': now_iso, 'sources': resolved_urls, 'provider_state': provider_state, 'keys': keys_out}
+
+
+def merge_rosdep_caches_offline(
+    primary_rosdep,
+    secondary_rosdep,
+    distribution_file=None,
+    primary_config=None,
+    secondary_config=None,
+):
+    """Merge two cached ``rosdep_resources`` dicts purely offline without network queries.
+
+    Uses the fresher cache (by ``_last_update_time``) as the base for rules and
+    sources, then overlays any newer per-suite apt or per-package PyPI enrichment
+    from the other cache when mirror URLs are compatible.
+    """
+    has_primary = isinstance(primary_rosdep, dict) and bool(primary_rosdep)
+    has_secondary = isinstance(secondary_rosdep, dict) and bool(secondary_rosdep)
+    if not has_primary and not has_secondary:
+        return {}
+    if not has_secondary:
+        return _stringify_dict_keys(copy.deepcopy(primary_rosdep))
+    if not has_primary:
+        return _stringify_dict_keys(copy.deepcopy(secondary_rosdep))
+
+    p_ts = _parse_utc_timestamp(primary_rosdep.get('_last_update_time'))
+    s_ts = _parse_utc_timestamp(secondary_rosdep.get('_last_update_time'))
+    if s_ts is not None and (p_ts is None or s_ts > p_ts):
+        base_raw, other_raw = secondary_rosdep, primary_rosdep
+        base_cfg, other_cfg = secondary_config, primary_config
+        base_ts, other_ts = s_ts, p_ts
+    else:
+        base_raw, other_raw = primary_rosdep, secondary_rosdep
+        base_cfg, other_cfg = primary_config, secondary_config
+        base_ts, other_ts = p_ts, s_ts
+
+    merged = _stringify_dict_keys(copy.deepcopy(base_raw))
+    other = _stringify_dict_keys(other_raw)
+
+    base_eff = dict(DEFAULT_ROSDEP_CONFIG, **(base_cfg or {})) if isinstance(base_cfg, dict) else dict(DEFAULT_ROSDEP_CONFIG)
+    other_eff = dict(DEFAULT_ROSDEP_CONFIG, **(other_cfg or {})) if isinstance(other_cfg, dict) else dict(DEFAULT_ROSDEP_CONFIG)
+    deb_fb = base_eff.get('debian_fallback_release')
+
+    if isinstance(base_cfg, dict) and isinstance(other_cfg, dict):
+        apt_compat = {
+            'debian': (
+                str(base_eff.get('debian_base_url', '')).rstrip('/') == str(other_eff.get('debian_base_url', '')).rstrip('/')
+                and base_eff.get('debian_fallback_release') == other_eff.get('debian_fallback_release')
+            ),
+            'ubuntu': (
+                str(base_eff.get('ubuntu_base_url', '')).rstrip('/') == str(other_eff.get('ubuntu_base_url', '')).rstrip('/')
+            ),
+        }
+        pip_compat = (
+            str(base_eff.get('pypi_base_url', '')).rstrip('/') == str(other_eff.get('pypi_base_url', '')).rstrip('/')
+        )
+    else:
+        apt_compat = {'debian': True, 'ubuntu': True}
+        pip_compat = True
+
+    rp = getattr(distribution_file, 'release_platforms', None)
+    rel_plats = rp if isinstance(rp, dict) else {}
+
+    # If base was built with an explicit rosdep limit and other has extra keys, fill missing keys
+    if isinstance(base_cfg, dict) and base_cfg.get('limit') is not None:
+        merged_keys = merged.setdefault('keys', {})
+        for k, v in (other.get('keys') or {}).items():
+            if k not in merged_keys:
+                merged_keys[k] = copy.deepcopy(v)
+
+    other_apt, other_pip = {}, {}
+    for kind, os_n, code, pkgs in _iter_pkgs(other.get('keys'), rel_plats, deb_fb):
+        bucket = other_apt.setdefault((os_n, code), {}) if kind == 'apt' else other_pip
+        for p, m in pkgs.items():
+            if isinstance(m, dict) and (p not in bucket or (not bucket[p] and m)):
+                bucket[p] = copy.deepcopy(m)
+
+    merged_state = merged.setdefault('provider_state', {})
+    other_state = other.get('provider_state') if isinstance(other.get('provider_state'), dict) else {}
+
+    updated_apt = {}
+    for skey, ost in other_state.items():
+        if not isinstance(skey, str) or not skey.startswith('apt:') or not isinstance(ost, dict):
+            continue
+        parts = skey.split(':', 2)
+        if len(parts) != 3:
+            continue
+        _, os_n, code = parts
+        if not apt_compat.get(os_n, True):
+            continue
+        bst = merged_state.get(skey)
+        ots = _parse_utc_timestamp(ost.get('last_update_time'))
+        bts = _parse_utc_timestamp(bst.get('last_update_time')) if isinstance(bst, dict) else None
+        b_ok = isinstance(bst, dict) and bst.get('status') == 'ok'
+        o_ok = ost.get('status') == 'ok'
+        ocached = other_apt.get((os_n, code), {})
+        take_other = False
+        if not isinstance(bst, dict):
+            take_other = True
+        elif o_ok and not b_ok and ocached:
+            take_other = True
+        elif b_ok and not o_ok:
+            take_other = False
+        elif ots is not None and (bts is None or ots > bts):
+            if not (o_ok and not ocached):
+                take_other = True
+        if take_other:
+            merged_state[skey] = copy.deepcopy(ost)
+            if ocached:
+                updated_apt[(os_n, code)] = ocached
+
+    updated_pip = {}
+    other_pip_state = other_state.get('pip') if isinstance(other_state.get('pip'), dict) else {}
+    if pip_compat and other_pip_state:
+        merged_pip_state = merged_state.setdefault('pip', {})
+        for pkg, ost in other_pip_state.items():
+            if not isinstance(ost, dict):
+                continue
+            bst = merged_pip_state.get(pkg)
+            ots = _parse_utc_timestamp(ost.get('last_update_time'))
+            bts = _parse_utc_timestamp(bst.get('last_update_time')) if isinstance(bst, dict) else None
+            b_ok = isinstance(bst, dict) and bst.get('status') == 'ok'
+            o_ok = ost.get('status') == 'ok'
+            take_other = False
+            if not isinstance(bst, dict):
+                take_other = True
+            elif o_ok and not b_ok and pkg in other_pip:
+                take_other = True
+            elif b_ok and not o_ok:
+                take_other = False
+            elif ots is not None and (bts is None or ots > bts):
+                if not (o_ok and pkg not in other_pip):
+                    take_other = True
+            if take_other:
+                merged_pip_state[pkg] = copy.deepcopy(ost)
+                if pkg in other_pip:
+                    updated_pip[pkg] = other_pip[pkg]
+
+    if updated_apt or updated_pip:
+        for kind, os_n, code, pkgs in _iter_pkgs(merged.get('keys'), rel_plats, deb_fb):
+            src = updated_apt.get((os_n, code), {}) if kind == 'apt' else updated_pip
+            if not src:
+                continue
+            for p in list(pkgs):
+                if p in src:
+                    pkgs[p] = copy.deepcopy(src[p])
+
+    if other_ts is not None and (base_ts is None or other_ts > base_ts):
+        merged['_last_update_time'] = other['_last_update_time']
+
+    return merged
