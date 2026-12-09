@@ -97,15 +97,21 @@ def _worker(work_queue):
     while True:
         try:
             source_repo, freeze_version, freeze_to_tag = work_queue.get(block=False)
-            ls_remote_lines = _get_repo_info(source_repo.url)
-            for line in ls_remote_lines:
-                hash, ref = line.split('\t', 1)
-                if freeze_to_tag and ref == 'refs/tags/%s' % freeze_version:
-                    source_repo.version = ref.split('refs/tags/')[1]
-                    break
-                elif ref in ('refs/heads/%s' % freeze_version, 'refs/tags/%s' % freeze_version):
-                    source_repo.version = hash
-                    break
+            refs = {}
+            for line in _get_repo_info(source_repo.url):
+                sha, ref = line.split('\t', 1)
+                refs[ref] = sha
+
+            branch = 'refs/heads/%s' % freeze_version
+            tag = 'refs/tags/%s' % freeze_version
+            if branch in refs:
+                source_repo.version = refs[branch]
+            elif tag in refs:
+                if freeze_to_tag:
+                    source_repo.version = freeze_version
+                else:
+                    # ls-remote advertises the target of an annotated tag as <tag>^{}.
+                    source_repo.version = refs.get(tag + '^{}', refs[tag])
 
             work_queue.task_done()
 
