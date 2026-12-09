@@ -1,4 +1,4 @@
-from rosdistro.vcs import _version_gte
+from rosdistro.vcs import Git, _version_gte
 
 import pytest
 
@@ -20,3 +20,15 @@ import pytest
 ])
 def test_version_gte(version: str, required_version: str, expected: bool):
     assert _version_gte(version, required_version) == expected
+
+
+@pytest.mark.parametrize('output', [
+    'git version 2.54.0',
+    'git version 2.54.0 (Apple Git-157)',
+    'git version 2.54.0.windows.1',
+])
+def test_git_version_output(monkeypatch, output):
+    monkeypatch.setattr(Git, '_client_version', None)
+    monkeypatch.setattr(Git, 'command', lambda self, *args: {'output': output})
+    assert Git.version_gte('2.54.0')
+    assert not Git.version_gte('2.55.0')
