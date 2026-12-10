@@ -16,6 +16,7 @@ import yaml
 
 from . import logger
 from .cache_profiler import trace_span
+from .common import format_utc_timestamp, parse_iso_timestamp
 from .fetch_reporter import (
     emit_console,
     format_duration,
@@ -223,13 +224,7 @@ def _iter_pkgs(keys_dict, rel_plats, deb_fb):
 
 
 def _parse_utc_timestamp(ts):
-    if not isinstance(ts, str):
-        return None
-    try:
-        dt = datetime.datetime.fromisoformat(ts[:-1] + '+00:00' if ts.endswith('Z') else ts)
-    except ValueError:
-        return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+    return parse_iso_timestamp(ts)
 
 
 def _is_fresh(state, ttl, now):
@@ -239,6 +234,14 @@ def _is_fresh(state, ttl, now):
     if dt is None:
         return False
     return (now - dt).total_seconds() < ttl
+
+
+def _normalize_prior_state(prior):
+    out = dict(prior)
+    ts = out.get('last_update_time')
+    if isinstance(ts, str) and parse_iso_timestamp(ts) is not None:
+        out['last_update_time'] = format_utc_timestamp(ts, strip_microseconds=True)
+    return out
 
 
 def _fetch_url(url, cache, key, timeout, label):
@@ -462,7 +465,7 @@ def build_rosdep_cache(
     session = {} if session_cache is None else session_cache
     now_dt = now or datetime.datetime.now(datetime.timezone.utc)
     now_dt = now_dt if now_dt.tzinfo else now_dt.replace(tzinfo=datetime.timezone.utc)
-    now_iso, ttl = now_dt.replace(microsecond=0).isoformat(), int(cfg['min_update_delta'])
+    now_iso, ttl = format_utc_timestamp(now_dt, strip_microseconds=True), int(cfg['min_update_delta'])
     base_url = index.base_url if isinstance(getattr(index, 'base_url', None), str) else None
     url_query = index.url_query if isinstance(getattr(index, 'url_query', None), str) else ''
 
@@ -615,7 +618,7 @@ def build_rosdep_cache(
             deferred_label=True,
         ) as aspan:
             if fresh_prior is not None:
-                provider_state[skey], apt_meta[(os_n, code)] = fresh_prior, fresh_cached
+                provider_state[skey], apt_meta[(os_n, code)] = _normalize_prior_state(fresh_prior), fresh_cached
                 aspan.fetch_type = 'cache'
                 aspan.status = fresh_prior.get('status') or 'ok'
                 if aspan.status == 'ok':
@@ -654,7 +657,7 @@ def build_rosdep_cache(
                     fb_prior, fb_cached = _fallback_apt(candidates, os_n, code)
                     apt_meta[(os_n, code)] = fb_cached
                     if isinstance(fb_prior, dict):
-                        provider_state[skey] = fb_prior
+                        provider_state[skey] = _normalize_prior_state(fb_prior)
         report_fetch(
             'rosdep:apt',
             target,
@@ -701,7 +704,7 @@ def build_rosdep_cache(
             deferred_label=True,
         ) as pspan:
             if skey not in pip_cache and fresh_prior is not None:
-                pip_state[pkg] = fresh_prior
+                pip_state[pkg] = _normalize_prior_state(fresh_prior)
                 if fresh_meta is not None:
                     pip_meta[pkg] = fresh_meta
                 pspan.fetch_type = 'cache'
@@ -732,7 +735,7 @@ def build_rosdep_cache(
                     if fb_has_meta:
                         pip_meta[pkg] = fb_meta
                     if isinstance(fb_prior, dict):
-                        pip_state[pkg] = fb_prior
+                        pip_state[pkg] = _normalize_prior_state(fb_prior)
         report_fetch(
             'rosdep:pip',
             pkg,

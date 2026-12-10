@@ -1064,8 +1064,9 @@ def test_merge_rosdep_resources_apt_pip_url_forms_and_mirror_isolation(tmp_path,
     index_obj = get_index(path_to_url(index_path))
     df = DistributionFile('rolling', dist_data)
     partial_yaml = 'k1:\n  ubuntu:\n    noble: [pkg-a]\nk2:\n  ubuntu:\n    noble: [pkg-b]\n'
-    ts_t1 = (now_utc - datetime.timedelta(minutes=30)).isoformat()
-    ts_t2 = (now_utc - datetime.timedelta(minutes=10)).isoformat()
+    from rosdistro.common import format_utc_timestamp
+    ts_t1 = format_utc_timestamp(now_utc - datetime.timedelta(minutes=30), strip_microseconds=True)
+    ts_t2 = format_utc_timestamp(now_utc - datetime.timedelta(minutes=10), strip_microseconds=True)
     cand_a = ({
         '_last_update_time': ts_t2, 'sources': [],
         'provider_state': {'apt:ubuntu:noble': {'last_update_time': ts_t2, 'status': 'ok'}},

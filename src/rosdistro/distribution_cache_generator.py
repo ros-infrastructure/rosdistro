@@ -63,7 +63,7 @@ from .cache_profiler import (
     trace_span,
     use_profiler,
 )
-from .common import path_to_url
+from .common import format_utc_timestamp, path_to_url
 from .distribution_cache import (
     CacheConfig,
     DistributionCache,
@@ -270,11 +270,11 @@ def _project_source_repo_cache(source_cache, source_config, target_config, verif
 
     new_data = {'_ref': source_cache.ref()}
     if verified_now:
-        new_data['_last_update_time'] = _utc_now().isoformat()
+        new_data['_last_update_time'] = format_utc_timestamp()
     else:
         last_update = source_cache.last_update_time()
         if last_update is not None:
-            new_data['_last_update_time'] = last_update.isoformat()
+            new_data['_last_update_time'] = format_utc_timestamp(last_update)
 
     for key, val in source_cache._data.items():
         if key.startswith('_'):
@@ -1476,6 +1476,7 @@ def write_distribution_cache(
 
         # Write the extended Format 3 cache when requested (e.g. --config or --extended)
         if write_extended:
+            cache.generated_at = format_utc_timestamp(strip_microseconds=True)
             with trace_operation('json:dump', fetch_type='extended_json', target=dist_name):
                 ext_data = _ensure_str_keys(cache.get_data(version=3))
                 extended_data = json.dumps(

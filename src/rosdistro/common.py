@@ -1,3 +1,4 @@
+import datetime
 from errno import EACCES, EPERM
 import os
 from pathlib import Path
@@ -71,3 +72,40 @@ def url_to_path(url):
     else:
         raw_path = parsed.path
     return url2pathname(raw_path)
+
+
+def parse_iso_timestamp(value):
+    """Parse an ISO-8601 / RFC-3339 timestamp string (including ``Z``) into a ``datetime``."""
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith(('Z', 'z')):
+            text = text[:-1] + '+00:00'
+        try:
+            return datetime.datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    return None
+
+
+def format_utc_timestamp(value=None, strip_microseconds=False):
+    """Format *value* (default: current UTC time) as RFC-3339 UTC with ``Z`` suffix."""
+    if value is None:
+        dt = datetime.datetime.now(datetime.timezone.utc)
+    elif isinstance(value, datetime.datetime):
+        dt = value
+    elif isinstance(value, str):
+        dt = parse_iso_timestamp(value)
+        if dt is None:
+            raise ValueError('Invalid ISO-8601 timestamp: %r' % (value,))
+    else:
+        raise TypeError('Expected datetime, ISO-8601 str, or None, got %s' % type(value).__name__)
+    dt = dt.astimezone(datetime.timezone.utc)
+    if strip_microseconds:
+        dt = dt.replace(microsecond=0)
+    return dt.isoformat().replace('+00:00', 'Z')

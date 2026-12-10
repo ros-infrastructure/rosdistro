@@ -313,7 +313,7 @@ def test_on_disk_neighbor_cache_discovery_and_preserves_ttl(tmp_path, monkeypatc
     repos = {'shared_repo': _shared_repo_stanza()}
     index_path = _write_index_and_distros(tmp_path, {'distro_a': repos, 'distro_b': repos})
 
-    ten_min_ago = datetime.datetime.now() - datetime.timedelta(minutes=10)
+    ten_min_ago = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=10)
     neighbor = DistributionCache(
         'distro_a',
         distribution_file_data={'type': 'distribution', 'version': 2, 'repositories': repos},

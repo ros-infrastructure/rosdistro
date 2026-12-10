@@ -1038,7 +1038,7 @@ def test_distribution_cache_refreshes_missing_known_ref_and_preserves_pinned(moc
     cache2 = DistributionCache('rolling', distribution_file_data=dist_file_data)
     repo_cache2 = SourceRepositoryCache.from_ref('deadbeef')
     repo_cache2.add('my_pkg', '', '<package><name>my_pkg</name></package>', 'package.xml')
-    expired = datetime.datetime.now() - datetime.timedelta(hours=5)
+    expired = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=5)
     repo_cache2.set_last_update_time(expired)
     cache2.source_repo_resources['my_repo'] = repo_cache2
 
@@ -1158,9 +1158,10 @@ def test_cli_build_cache_min_update_delta_override(tmp_path, monkeypatch):
     assert not rc
 
     # Backdate _last_update_time by 2 hours in the on-disk extended cache
+    from rosdistro.common import format_utc_timestamp, parse_iso_timestamp
     ext_path = tmp_path / 'distro_a-extended-cache.json'
     ext_data = json.loads(ext_path.read_text(encoding='utf-8'))
-    two_hours_ago = (datetime.datetime.now() - datetime.timedelta(hours=2)).isoformat()
+    two_hours_ago = format_utc_timestamp(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2))
     ext_data['source_repo_resources']['pkg_a_repo']['_last_update_time'] = two_hours_ago
     ext_path.write_text(json.dumps(ext_data), encoding='utf-8')
 
@@ -1190,7 +1191,7 @@ def test_cli_build_cache_min_update_delta_override(tmp_path, monkeypatch):
     mock_git.return_value.command.assert_called_once()
     reloaded_after_3 = json.loads(ext_path.read_text(encoding='utf-8'))
     assert reloaded_after_3['config']['min_update_delta'] == 0
-    refreshed_ts = datetime.datetime.fromisoformat(
+    refreshed_ts = parse_iso_timestamp(
         reloaded_after_3['source_repo_resources']['pkg_a_repo']['_last_update_time']
     )
     assert refreshed_ts >= before_run3
@@ -1998,6 +1999,7 @@ def test_format3_schema_package_keys_package_path_and_distribution_file():
             'type': 'cache',
             'version': 3,
             'name': 'rolling',
+            'generated_at': '2026-12-09T12:00:00Z',
             'config': {},
             'distribution_file': {
                 'type': 'distribution',
@@ -2420,6 +2422,54 @@ def test_root_doc_filenames_captured_projected_and_pruned(tmp_path):
         [CachedSourceManifestProvider(cache_copy, None)],
     )
     assert offline_dist.get_source_repo_metadata('rst_repo', 'readme_filename', require_crawled=True) == 'README.rst'
+
+
+def test_generated_at_and_rfc3339_utc_timestamp_normalization(tmp_path):
+    from rosdistro.common import format_utc_timestamp, parse_iso_timestamp
+    from rosdistro.distribution_cache import CacheConfig
+    from rosdistro.distribution_cache_generator import write_distribution_cache
+
+    dist_data = _sample_dist_file_data()
+    cache = DistributionCache(
+        'rolling',
+        distribution_file_data=dist_data,
+        config=CacheConfig.extended(),
+        generated_at='2026-12-01T10:00:00+00:00',
+    )
+    assert cache.generated_at == '2026-12-01T10:00:00Z'
+
+    rc = SourceRepositoryCache.from_ref('deadbeef')
+    rc.add('my_pkg', '', '<package><name>my_pkg</name></package>', 'package.xml')
+    assert rc.get_data(version=3)['_last_update_time'].endswith('Z')
+    assert rc.last_update_time().tzinfo == datetime.timezone.utc
+
+    # Naive timestamp inputs normalize to RFC-3339 UTC Z
+    rc.set_last_update_time('2026-12-09T12:00:00')
+    assert rc.get_data(version=3)['_last_update_time'].endswith('Z')
+    assert rc.last_update_time().tzinfo == datetime.timezone.utc
+    cache.source_repo_resources['my_repo'] = rc
+
+    cache.record_source_repo_failure('broken_repo', 'https://example.com/broken.git', 'main', error='404')
+    assert cache.failed_source_repos['broken_repo']['failed_at'].endswith('Z')
+
+    # Writing Format 3 refreshes generated_at; legacy Format 2 omits it
+    write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(tmp_path))
+    assert cache.generated_at != '2026-12-01T10:00:00Z'
+    assert cache.generated_at.endswith('Z')
+    assert parse_iso_timestamp(cache.generated_at).tzinfo == datetime.timezone.utc
+
+    ext = json.loads((tmp_path / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
+    assert ext['generated_at'] == cache.generated_at
+    assert ext['source_repo_resources']['my_repo']['_last_update_time'].endswith('Z')
+    assert ext['failed_source_repos']['broken_repo']['failed_at'].endswith('Z')
+
+    reloaded = DistributionCache('rolling', data=ext)
+    assert reloaded.generated_at == cache.generated_at
+
+    legacy = yaml.safe_load((tmp_path / 'rolling-cache.yaml').read_text(encoding='utf-8'))
+    assert 'generated_at' not in legacy
+    assert format_utc_timestamp('2026-12-09T14:00:00+02:00', strip_microseconds=True) == '2026-12-09T12:00:00Z'
+
 
 
 

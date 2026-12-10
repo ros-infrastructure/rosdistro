@@ -37,6 +37,7 @@ import re
 
 import yaml
 
+from .common import format_utc_timestamp, parse_iso_timestamp
 from .manifest_provider.sanitize import (
     TRUNCATION_KEY,
     get_truncation_entry,
@@ -158,12 +159,6 @@ class SourceRepositoryCache(object):
                 if not isinstance(self._data[pkg_name], _PackageResourceDict):
                     self._data[pkg_name] = _PackageResourceDict(self._data[pkg_name])
 
-    @staticmethod
-    def _parse_iso_datetime(value):
-        if isinstance(value, str) and value.endswith('Z'):
-            value = value[:-1] + '+00:00'
-        return datetime.fromisoformat(value)
-
     @property
     def _last_update_time(self):
         val = self._data.get('_last_update_time')
@@ -171,17 +166,17 @@ class SourceRepositoryCache(object):
             return None
         if isinstance(val, datetime):
             return val
-        return self._parse_iso_datetime(val)
+        parsed = parse_iso_timestamp(val)
+        if parsed is None:
+            raise ValueError('Invalid ISO-8601 timestamp: %r' % (val,))
+        return parsed
 
     @_last_update_time.setter
     def _last_update_time(self, value):
         if value is None:
             self._data.pop('_last_update_time', None)
-        elif isinstance(value, datetime):
-            self._data['_last_update_time'] = value.isoformat()
-        elif isinstance(value, str):
-            self._parse_iso_datetime(value)
-            self._data['_last_update_time'] = value
+        elif isinstance(value, (datetime, str)):
+            self._data['_last_update_time'] = format_utc_timestamp(value)
         else:
             raise TypeError("Expected datetime, ISO-8601 str, or None for _last_update_time")
 
@@ -198,8 +193,8 @@ class SourceRepositoryCache(object):
                     pkg_data.get('package.xml'),
                 ]
             return data
-        if isinstance(self._data.get('_last_update_time'), datetime):
-            self._data['_last_update_time'] = self._data['_last_update_time'].isoformat()
+        if self._data.get('_last_update_time') is not None:
+            self._data['_last_update_time'] = format_utc_timestamp(self._data['_last_update_time'])
         if isinstance(self._data.get(TRUNCATION_KEY), dict) and not self._data[TRUNCATION_KEY]:
             del self._data[TRUNCATION_KEY]
         for pkg_name in self._package_names:
