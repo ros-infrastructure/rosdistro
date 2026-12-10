@@ -48,6 +48,8 @@ from .cache_profiler import trace_operation, trace_span
 from .distribution_file import create_distribution_file
 from .fetch_reporter import report_fetch
 from .manifest_provider.sanitize import (
+    DOC_FILENAME_METADATA_KEYS,
+    DOC_FILENAME_TO_METADATA_KEY,
     DOC_METADATA_KEYS,
     TRUNCATION_KEY,
     get_truncation_entry,
@@ -601,6 +603,7 @@ class CacheConfig(dict):
 
     def is_source_metadata_enabled(self, key):
         clean_key = key[1:] if key.startswith('_') else key
+        clean_key = DOC_FILENAME_TO_METADATA_KEY.get(clean_key, clean_key)
         return bool(self['source_repo_metadata'].get(clean_key, {}).get('enabled', False))
 
     def get_source_metadata_max_lines(self, key, default=DEFAULT_DOC_MAX_LINES):
@@ -686,7 +689,7 @@ class CacheConfig(dict):
             if isinstance(raw_repo, dict):
                 for k, v in raw_repo.items():
                     if k.startswith('_'):
-                        if k not in ('_ref', '_last_update_time', TRUNCATION_KEY):
+                        if k not in ('_ref', '_last_update_time', TRUNCATION_KEY) and k[1:] not in DOC_FILENAME_METADATA_KEYS:
                             cfg['source_repo_metadata'][k[1:]] = {'enabled': True}
                     elif isinstance(v, dict):
                         for res_key in v:
@@ -1143,7 +1146,9 @@ class DistributionCache(object):
 
                     for key in list(repo_cache._data.keys()):
                         if key.startswith('_'):
-                            if key not in ('_ref', '_last_update_time', TRUNCATION_KEY) and key[1:] not in enabled_src_meta:
+                            meta_name = key[1:]
+                            effective_meta = DOC_FILENAME_TO_METADATA_KEY.get(meta_name, meta_name)
+                            if key not in ('_ref', '_last_update_time', TRUNCATION_KEY) and effective_meta not in enabled_src_meta:
                                 del repo_cache._data[key]
                                 set_truncation_entry(repo_cache._data, key, None)
                         elif isinstance(repo_cache._data[key], dict):

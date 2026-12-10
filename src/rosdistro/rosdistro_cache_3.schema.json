@@ -263,7 +263,19 @@
             "null"
           ]
         },
+        "_contributing_filename": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "_readme": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "_readme_filename": {
           "type": [
             "string",
             "null"

@@ -44,7 +44,10 @@ from rosdistro.fetch_reporter import report_instant_sub_fetch, report_sub_fetch
 from rosdistro.manifest_provider import PermanentManifestError, SkipManifestProvider
 from rosdistro.manifest_provider.cmake_plugin_parser import discover_cmake_plugin_xml_paths
 from rosdistro.manifest_provider.launch_parser import parse_launch_file
-from rosdistro.manifest_provider.sanitize import sanitize_xml
+from rosdistro.manifest_provider.sanitize import (
+    DOC_METADATA_FILENAME_MAP,
+    sanitize_xml,
+)
 from rosdistro.manifest_provider.tree import (
     DEFAULT_SOURCE_FILEPATHS,
     PACKAGE_ASSET_LIST_RESOURCES,
@@ -392,6 +395,9 @@ def _execute_tree_query(provider, session, query):
                     if doc_contents is None:
                         continue
                     metadata[meta_key] = doc_contents
+                    filename_key = DOC_METADATA_FILENAME_MAP.get(meta_key)
+                    if filename_key:
+                        metadata[filename_key] = candidate
                     found_doc = True
                     break
                 if not found_doc:
