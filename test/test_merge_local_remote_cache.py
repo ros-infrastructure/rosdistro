@@ -952,7 +952,7 @@ def test_merge_rosdep_resources_apt_pip_url_forms_and_mirror_isolation(tmp_path,
 
     local_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=local_cfg)
     local_cache.rosdep_resources = {
-        '_last_update_time': fresh_iso,
+        'last_update_time': fresh_iso,
         'sources': [path_to_url(str(rosdep_dir / 'base.yaml'))],
         'provider_state': {
             'apt:ubuntu:noble': {'last_update_time': fresh_iso, 'status': 'ok'},
@@ -987,7 +987,7 @@ def test_merge_rosdep_resources_apt_pip_url_forms_and_mirror_isolation(tmp_path,
 
     remote_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=remote_cfg)
     remote_cache.rosdep_resources = {
-        '_last_update_time': fresh_iso,
+        'last_update_time': fresh_iso,
         'sources': ['https://raw.githubusercontent.com/ros/rosdistro/master/rosdep/base.yaml'],
         'provider_state': {
             'apt:ubuntu:noble': {'last_update_time': expired_iso, 'status': 'ok'},
@@ -1068,12 +1068,12 @@ def test_merge_rosdep_resources_apt_pip_url_forms_and_mirror_isolation(tmp_path,
     ts_t1 = format_utc_timestamp(now_utc - datetime.timedelta(minutes=30), strip_microseconds=True)
     ts_t2 = format_utc_timestamp(now_utc - datetime.timedelta(minutes=10), strip_microseconds=True)
     cand_a = ({
-        '_last_update_time': ts_t2, 'sources': [],
+        'last_update_time': ts_t2, 'sources': [],
         'provider_state': {'apt:ubuntu:noble': {'last_update_time': ts_t2, 'status': 'ok'}},
         'keys': {'k1': {'raw': {}, 'resolved': {'ubuntu': {'noble': {'apt': {'packages': {'pkg-a': {'description': 'A new', 'version': '2', 'url': 'u'}}}}}}}},
     }, {'ubuntu_base_url': 'https://packages.ubuntu.com', 'pypi_base_url': 'https://pypi.org/pypi'})
     cand_b = ({
-        '_last_update_time': ts_t1, 'sources': [],
+        'last_update_time': ts_t1, 'sources': [],
         'provider_state': {'apt:ubuntu:noble': {'last_update_time': ts_t1, 'status': 'ok'}},
         'keys': {'k2': {'raw': {}, 'resolved': {'ubuntu': {'noble': {'apt': {'packages': {'pkg-b': {'description': 'B remote', 'version': '1', 'url': 'u'}}}}}}}},
     }, {'ubuntu_base_url': 'https://packages.ubuntu.com', 'pypi_base_url': 'https://pypi.org/pypi'})
@@ -1223,8 +1223,8 @@ def test_cli_flags_error_recovery_and_same_file_detection(tmp_path, monkeypatch,
     assert src_calls == []
     mock_git.return_value.command.assert_not_called()
     reloaded = json.loads((local_dir / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
-    assert reloaded['release_resources']['my_pkg']['README.md'] == '# fresh remote'
-    assert reloaded['source_repo_resources']['my_repo']['_ref'] == sha_new
+    assert reloaded['repositories']['my_repo']['packages']['my_pkg']['release']['README.md'] == '# fresh remote'
+    assert reloaded['repositories']['my_repo']['metadata']['ref'] == sha_new
 
     # 3. Unreachable remote falls back cleanly to fresh local cache (0 provider calls!)
     bad_index_path = _write_index(tmp_path, {
@@ -1522,7 +1522,7 @@ def test_cache_only_merges_local_and_remote_without_any_upstream_queries(tmp_pat
         'error': 'newer failure in local',
     }
     local_cache.rosdep_resources = {
-        '_last_update_time': t_3h.isoformat(),
+        'last_update_time': t_3h.isoformat(),
         'sources': ['rosdep/base.yaml'],
         'provider_state': {
             'apt:ubuntu:noble': {'status': 'ok', 'last_update_time': t_1h.isoformat()},
@@ -1580,7 +1580,7 @@ def test_cache_only_merges_local_and_remote_without_any_upstream_queries(tmp_pat
         'error': 'older failure in remote',
     }
     remote_cache.rosdep_resources = {
-        '_last_update_time': t_2h.isoformat(),
+        'last_update_time': t_2h.isoformat(),
         'sources': ['https://raw.githubusercontent.com/ros/rosdistro/master/rosdep/base.yaml'],
         'provider_state': {
             'apt:ubuntu:noble': {'status': 'ok', 'last_update_time': t_5h.isoformat()},
@@ -1746,8 +1746,8 @@ def test_cache_only_single_cache_remote_pull_and_local_only_cli(tmp_path, monkey
     assert (local_dir / 'rolling-extended-cache.json.gz').exists()
     assert (local_dir / 'rolling-cache.yaml.gz').exists()
     reloaded = json.loads((local_dir / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
-    assert reloaded['source_repo_resources']['my_repo']['_ref'] == sha_remote
-    assert reloaded['release_resources']['my_pkg']['README.md'] == '# prebuilt remote'
+    assert reloaded['repositories']['my_repo']['metadata']['ref'] == sha_remote
+    assert reloaded['repositories']['my_repo']['packages']['my_pkg']['release']['README.md'] == '# prebuilt remote'
 
     # 2. Local-only via CLI `--no-crawl --ignore-remote` keeps expired local data without touching remote
     with patch('rosdistro.distribution_cache_generator.get_distribution_cache', side_effect=AssertionError('no remote fetch')), \
@@ -1757,7 +1757,7 @@ def test_cache_only_single_cache_remote_pull_and_local_only_cli(tmp_path, monkey
     assert not rc
     mock_git.return_value.command.assert_not_called()
     reloaded2 = json.loads((local_dir / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
-    assert reloaded2['source_repo_resources']['my_repo']['_ref'] == sha_remote
+    assert reloaded2['repositories']['my_repo']['metadata']['ref'] == sha_remote
 
 
 def test_cache_only_preserves_older_cache_config_without_wiping_source_data(tmp_path, monkeypatch):
@@ -1956,7 +1956,7 @@ def test_merge_caches_and_merge_rosdep_offline_non_mutation_and_mirror_isolation
 
     # merge_rosdep_caches_offline: mirror mismatch isolates apt/pip, limit base backfills extra keys
     primary_rosdep = {
-        '_last_update_time': t_new,
+        'last_update_time': t_new,
         'sources': ['rosdep/base.yaml'],
         'provider_state': {
             'apt:ubuntu:noble': {'status': 'ok', 'last_update_time': t_old},
@@ -1975,7 +1975,7 @@ def test_merge_caches_and_merge_rosdep_offline_non_mutation_and_mirror_isolation
         },
     }
     secondary_rosdep = {
-        '_last_update_time': t_old,
+        'last_update_time': t_old,
         'sources': ['rosdep/base.yaml'],
         'provider_state': {
             'apt:ubuntu:noble': {'status': 'ok', 'last_update_time': t_new},

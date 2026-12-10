@@ -142,7 +142,7 @@ def test_distribution_cache_update_distribution_ttl_skip_recent(mock_git):
     repo_cache = SourceRepositoryCache.from_ref('deadbeef')
     repo_cache.add('my_pkg', '', '<package><name>my_pkg</name></package>', 'package.xml')
     # Set update time to 10 minutes ago (well within the 1-hour TTL)
-    recent_time = datetime.datetime.now() - datetime.timedelta(minutes=10)
+    recent_time = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=10)
     repo_cache.set_last_update_time(recent_time)
     cache.source_repo_resources['my_repo'] = repo_cache
 
@@ -163,7 +163,7 @@ def test_distribution_cache_update_distribution_ttl_expired_same_hash(mock_git):
     repo_cache = SourceRepositoryCache.from_ref('deadbeef')
     repo_cache.add('my_pkg', '', '<package><name>my_pkg</name></package>', 'package.xml')
     # Set update time to 2 hours ago (expired past the 1-hour TTL)
-    expired_time = datetime.datetime.now() - datetime.timedelta(hours=2)
+    expired_time = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
     repo_cache.set_last_update_time(expired_time)
     cache.source_repo_resources['my_repo'] = repo_cache
 
@@ -197,7 +197,7 @@ def test_distribution_cache_update_distribution_ttl_expired_different_hash(mock_
 
     repo_cache = SourceRepositoryCache.from_ref('deadbeef')
     repo_cache.add('my_pkg', '', '<package><name>my_pkg</name></package>', 'package.xml')
-    expired_time = datetime.datetime.now() - datetime.timedelta(hours=2)
+    expired_time = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
     repo_cache.set_last_update_time(expired_time)
     cache.source_repo_resources['my_repo'] = repo_cache
 
@@ -257,7 +257,8 @@ def test_distribution_cache_schema_validation_and_yaml_roundtrip(mock_git):
 
     # Validate in-memory cache.get_data() against schema
     in_memory_data = cache.get_data()
-    assert 'broken_repo' in in_memory_data['failed_source_repos']
+    assert 'source_failure' in in_memory_data['repositories']['broken_repo']
+    assert 'failed_source_repos' not in in_memory_data
     assert 'failed_source_repos' not in cache.get_legacy_data(include_source=True)
     validate(instance=in_memory_data, schema=schema)
 
@@ -385,7 +386,7 @@ def test_cli_build_cache_writes_both_legacy_and_extended_files(
     assert ext_loaded['version'] == 3
     validate(instance=ext_loaded, schema=schema)
     assert ext_loaded['config']['release_package_resources']['LICENSE']['enabled'] is True
-    assert ext_loaded['release_resources']['my_pkg']['LICENSE'] is None
+    assert ext_loaded['repositories']['my_repo']['packages']['my_pkg']['release']['LICENSE'] is None
 
 
 def test_warm_cache_apply_config_upgrades_and_v2_migration_preserves_versions():
@@ -727,7 +728,7 @@ def test_cli_build_cache_writes_each_distro_before_starting_next(tmp_path, monke
             # Verify the already-written files are complete and readable before distro_b finishes
             loaded = json.loads((tmp_path / 'distro_a-extended-cache.json').read_text(encoding='utf-8'))
             assert loaded['name'] == 'distro_a'
-            assert 'pkg_a' in loaded['release_resources']
+            assert 'release' in loaded['repositories']['pkg_a_repo']['packages']['pkg_a']
             with gzip.open(tmp_path / 'distro_a-cache.yaml.gz', 'rb') as gz:
                 gz_loaded = yaml.safe_load(gz.read())
             assert gz_loaded['name'] == 'distro_a'
@@ -801,8 +802,9 @@ def test_cli_build_cache_preserves_completed_distro_on_crash_and_reuses_on_resta
 
     ext_a = json.loads((tmp_path / 'distro_a-extended-cache.json').read_text(encoding='utf-8'))
     validate(instance=ext_a, schema=schema)
-    assert 'pkg_a' in ext_a['release_resources']
-    assert 'pkg_a_repo' in ext_a['source_repo_resources']
+    assert 'release' in ext_a['repositories']['pkg_a_repo']['packages']['pkg_a']
+    assert 'source' in ext_a['repositories']['pkg_a_repo']['packages']['pkg_a']
+    assert 'metadata' in ext_a['repositories']['pkg_a_repo']
 
     # Run 2 (restart with same command): distro_a is reused from cache with ZERO remote fetches,
     # and distro_b now completes and is written out.
@@ -833,8 +835,9 @@ def test_cli_build_cache_preserves_completed_distro_on_crash_and_reuses_on_resta
 
     ext_b = json.loads((tmp_path / 'distro_b-extended-cache.json').read_text(encoding='utf-8'))
     validate(instance=ext_b, schema=schema)
-    assert 'pkg_b' in ext_b['release_resources']
-    assert 'pkg_b_repo' in ext_b['source_repo_resources']
+    assert 'release' in ext_b['repositories']['pkg_b_repo']['packages']['pkg_b']
+    assert 'source' in ext_b['repositories']['pkg_b_repo']['packages']['pkg_b']
+    assert 'metadata' in ext_b['repositories']['pkg_b_repo']
 
 
 def test_cli_build_cache_writes_completed_distros_when_another_distro_errors(tmp_path, monkeypatch):
@@ -963,12 +966,13 @@ def test_cli_build_cache_tolerates_release_package_errors_by_default(tmp_path, m
 
     ext = json.loads((tmp_path / 'hydro-extended-cache.json').read_text(encoding='utf-8'))
     validate(instance=ext, schema=schema)
-    assert 'pkg_ok' in ext['release_resources']
-    assert 'pkg_mismatch' in ext['release_resources']
+    assert 'release' in ext['repositories']['repo_ok']['packages']['pkg_ok']
+    assert 'release' in ext['repositories']['repo_mismatch']['packages']['pkg_mismatch']
     # Failed missing/invalid packages should not leave broken or empty version-only stubs
-    assert 'pkg_missing' not in ext['release_resources']
-    assert 'pkg_invalid' not in ext['release_resources']
-    assert 'repo_ok' in ext['source_repo_resources']
+    assert 'pkg_missing' not in ext['repositories']['repo_missing']['packages']
+    assert 'pkg_invalid' not in ext['repositories']['repo_invalid']['packages']
+    assert 'metadata' in ext['repositories']['repo_ok']
+    assert 'source' in ext['repositories']['repo_ok']['packages']['pkg_ok']
 
     legacy = yaml.safe_load((tmp_path / 'hydro-cache.yaml').read_text())
     assert 'pkg_ok' in legacy['release_package_xmls']
@@ -1157,12 +1161,12 @@ def test_cli_build_cache_min_update_delta_override(tmp_path, monkeypatch):
         rc = main([index_path, 'distro_a', '--extended'])
     assert not rc
 
-    # Backdate _last_update_time by 2 hours in the on-disk extended cache
+    # Backdate metadata.last_update_time by 2 hours in the on-disk extended cache
     from rosdistro.common import format_utc_timestamp, parse_iso_timestamp
     ext_path = tmp_path / 'distro_a-extended-cache.json'
     ext_data = json.loads(ext_path.read_text(encoding='utf-8'))
     two_hours_ago = format_utc_timestamp(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2))
-    ext_data['source_repo_resources']['pkg_a_repo']['_last_update_time'] = two_hours_ago
+    ext_data['repositories']['pkg_a_repo']['metadata']['last_update_time'] = two_hours_ago
     ext_path.write_text(json.dumps(ext_data), encoding='utf-8')
 
     ls_remote_result = {'returncode': 0, 'output': '%s\trefs/heads/main' % head_sha}
@@ -1178,9 +1182,9 @@ def test_cli_build_cache_min_update_delta_override(tmp_path, monkeypatch):
     reloaded_after_2 = json.loads(ext_path.read_text(encoding='utf-8'))
     validate(instance=reloaded_after_2, schema=schema)
     assert reloaded_after_2['config']['min_update_delta'] == 86400
-    assert reloaded_after_2['source_repo_resources']['pkg_a_repo']['_last_update_time'] == two_hours_ago
+    assert reloaded_after_2['repositories']['pkg_a_repo']['metadata']['last_update_time'] == two_hours_ago
 
-    # Run 3: --min-update-delta 0 forces ls-remote and refreshes _last_update_time on disk
+    # Run 3: --min-update-delta 0 forces ls-remote and refreshes metadata.last_update_time on disk
     before_run3 = datetime.datetime.now(datetime.timezone.utc)
     with patch('rosdistro.Distribution.default_manifest_providers', [fake_release_mp]), \
          patch('rosdistro.Distribution.default_source_manifest_providers', [fake_source_mp]), \
@@ -1192,7 +1196,7 @@ def test_cli_build_cache_min_update_delta_override(tmp_path, monkeypatch):
     reloaded_after_3 = json.loads(ext_path.read_text(encoding='utf-8'))
     assert reloaded_after_3['config']['min_update_delta'] == 0
     refreshed_ts = parse_iso_timestamp(
-        reloaded_after_3['source_repo_resources']['pkg_a_repo']['_last_update_time']
+        reloaded_after_3['repositories']['pkg_a_repo']['metadata']['last_update_time']
     )
     assert refreshed_ts >= before_run3
 
@@ -1291,7 +1295,7 @@ def test_interface_definitions_schema_draft202012_and_rejections():
     for field in ('msg_definitions', 'srv_definitions', 'action_definitions'):
         for bad_value in ('not-a-dict', ['msg/A.msg'], 42, {'msg/A.msg': 123}, {'msg/A.msg': ['line']}):
             broken = copy.deepcopy(valid_data)
-            broken['source_repo_resources']['my_repo']['my_pkg'][field] = bad_value
+            broken['repositories']['my_repo']['packages']['my_pkg']['source'][field] = bad_value
             with pytest.raises(ValidationError):
                 validator.validate(broken)
 
@@ -1306,6 +1310,7 @@ def test_warm_cache_upgrade_and_yaml_aliasing_for_interface_definitions():
         'type': 'cache',
         'version': 3,
         'name': 'rolling',
+        'generated_at': '2026-12-09T12:00:00Z',
         'config': {
             'release_package_resources': {'package.xml': {'enabled': True}},
             'source_package_resources': {
@@ -1314,17 +1319,19 @@ def test_warm_cache_upgrade_and_yaml_aliasing_for_interface_definitions():
             },
             'source_repo_metadata': {},
         },
-        'distribution_file': dist_file_data,
-        'release_resources': {
-            'my_pkg': {'version': '1.0.0-1', 'package.xml': _make_pkg_xml('my_pkg')},
-        },
-        'source_repo_resources': {
+        'repositories': {
             'my_repo': {
-                '_ref': 'deadbeef',
-                'my_pkg': {
-                    'package_path': 'src/my_pkg',
-                    'package.xml': _make_pkg_xml('my_pkg'),
-                    'msg_files': ['msg/Big.msg'],
+                'distribution': dist_file_data['repositories']['my_repo'],
+                'metadata': {'ref': 'deadbeef'},
+                'packages': {
+                    'my_pkg': {
+                        'release': {'version': '1.0.0-1', 'package.xml': _make_pkg_xml('my_pkg')},
+                        'source': {
+                            'package_path': 'src/my_pkg',
+                            'package.xml': _make_pkg_xml('my_pkg'),
+                            'msg_files': ['msg/Big.msg'],
+                        },
+                    },
                 },
             },
         },
@@ -1375,8 +1382,8 @@ def test_warm_cache_upgrade_and_yaml_aliasing_for_interface_definitions():
 
     dumped_json = json.dumps(cache.get_data(version=3), separators=(',', ':'), sort_keys=True, ensure_ascii=False, allow_nan=False)
     reloaded = json.loads(dumped_json)
-    assert reloaded['source_repo_resources']['my_repo']['pkg_one']['msg_definitions']['msg/Big.msg'] == one_str
-    assert reloaded['source_repo_resources']['my_repo']['pkg_two']['msg_definitions']['msg/Copy.msg'] == one_str
+    assert reloaded['repositories']['my_repo']['packages']['pkg_one']['source']['msg_definitions']['msg/Big.msg'] == one_str
+    assert reloaded['repositories']['my_repo']['packages']['pkg_two']['source']['msg_definitions']['msg/Copy.msg'] == one_str
 
     # Disabling msg_definitions strips it cleanly without dropping the repo cache
     cache.apply_config(CacheConfig({
@@ -1910,14 +1917,17 @@ def test_apply_config_truncation_downsize_upsize_provenance_and_pruning():
         'type': 'cache',
         'version': 3,
         'name': 'rolling',
-        'distribution_file': dist_file_data,
-        'release_resources': {
-            'my_pkg': {'version': '1.0.0-1', 'package.xml': pkg_xml, 'README.md': doc_40},
-        },
-        'source_repo_resources': {
+        'generated_at': '2026-12-09T12:00:00Z',
+        'repositories': {
             'my_repo': {
-                '_ref': 'deadbeef',
-                'my_pkg': {'package_path': 'src/my_pkg', 'package.xml': pkg_xml, 'README.md': doc_40},
+                'distribution': dist_file_data['repositories']['my_repo'],
+                'metadata': {'ref': 'deadbeef'},
+                'packages': {
+                    'my_pkg': {
+                        'release': {'version': '1.0.0-1', 'package.xml': pkg_xml, 'README.md': doc_40},
+                        'source': {'package_path': 'src/my_pkg', 'package.xml': pkg_xml, 'README.md': doc_40},
+                    },
+                },
             },
         },
     }
@@ -1982,8 +1992,8 @@ def test_yaml_aliasing_identical_truncated_docs_with_different_total_lines():
     dumped = json.dumps(cache.get_data(version=3), separators=(',', ':'), sort_keys=True, ensure_ascii=False, allow_nan=False)
     reloaded = json.loads(dumped)
     Draft202012Validator(_load_schema()).validate(reloaded)
-    assert reloaded['release_resources']['my_pkg']['_truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 150}
-    assert reloaded['source_repo_resources']['my_repo']['my_pkg']['_truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 200}
+    assert reloaded['repositories']['my_repo']['packages']['my_pkg']['release']['truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 150}
+    assert reloaded['repositories']['my_repo']['packages']['my_pkg']['source']['truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 200}
 
 
 def test_format3_schema_package_keys_package_path_and_distribution_file():
@@ -2001,31 +2011,30 @@ def test_format3_schema_package_keys_package_path_and_distribution_file():
             'name': 'rolling',
             'generated_at': '2026-12-09T12:00:00Z',
             'config': {},
-            'distribution_file': {
-                'type': 'distribution',
-                'version': 2,
-                'repositories': {
-                    'my_repo': {
+            'repositories': {
+                'my_repo': {
+                    'distribution': {
                         'release': {'url': 'https://example.org/rel.git'},
                     },
+                    'packages': {},
                 },
             },
-            'release_resources': {},
-            'source_repo_resources': {},
         }
 
-    # Item #4: canonical package keys & required package_path split between release & source
+    # Canonical package keys & required package_path split between release & source
     valid = _base_doc()
-    valid['release_resources'] = {
-        'depthai-ros': {'version': '1.0.0-1', 'package.xml': '<package/>'},
-        'pkg.v2': {'package.xml': '<package/>'},
+    valid['repositories']['my_repo']['metadata'] = {
+        'ref': 'deadbeef',
+        'custom_meta': {'extra': 1},
     }
-    valid['source_repo_resources'] = {
-        'my_repo': {
-            '_ref': 'deadbeef',
-            '_custom_meta': {'extra': 1},
-            'depthai-ros': {'package_path': '', 'package.xml': '<package/>'},
-            'pkg.v2': {'package_path': 'pkgs/pkg.v2', 'package.xml': '<package/>'},
+    valid['repositories']['my_repo']['packages'] = {
+        'depthai-ros': {
+            'release': {'version': '1.0.0-1', 'package.xml': '<package/>'},
+            'source': {'package_path': '', 'package.xml': '<package/>'},
+        },
+        'pkg.v2': {
+            'release': {'package.xml': '<package/>'},
+            'source': {'package_path': 'pkgs/pkg.v2', 'package.xml': '<package/>'},
         },
     }
     validator.validate(valid)
@@ -2036,104 +2045,90 @@ def test_format3_schema_package_keys_package_path_and_distribution_file():
         {'package_path': 123, 'package.xml': '<package/>'},
     ):
         broken = copy.deepcopy(valid)
-        broken['source_repo_resources']['my_repo']['depthai-ros'] = bad_src_pkg
+        broken['repositories']['my_repo']['packages']['depthai-ros']['source'] = bad_src_pkg
         with pytest.raises(ValidationError):
             validator.validate(broken)
 
-    for bad_key in ('', 'a/b', '-bad', '.bad'):
-        broken_rel = copy.deepcopy(valid)
-        broken_rel['release_resources'] = {bad_key: {'package.xml': '<package/>'}}
-        with pytest.raises(ValidationError):
-            validator.validate(broken_rel)
-
-        broken_src = copy.deepcopy(valid)
-        broken_src['source_repo_resources']['my_repo'] = {
-            '_ref': 'deadbeef',
-            bad_key: {'package_path': '', 'package.xml': '<package/>'},
+    for bad_key in ('', 'a/b', '-bad', '.bad', '_bad'):
+        broken_pkg = copy.deepcopy(valid)
+        broken_pkg['repositories']['my_repo']['packages'] = {
+            bad_key: {'release': {'package.xml': '<package/>'}},
         }
         with pytest.raises(ValidationError):
-            validator.validate(broken_src)
+            validator.validate(broken_pkg)
 
-    broken_rel_underscore = copy.deepcopy(valid)
-    broken_rel_underscore['release_resources'] = {'_bad': {'package.xml': '<package/>'}}
+    # metadata.ref is required when metadata is present
+    missing_ref = copy.deepcopy(valid)
+    del missing_ref['repositories']['my_repo']['metadata']['ref']
     with pytest.raises(ValidationError):
-        validator.validate(broken_rel_underscore)
+        validator.validate(missing_ref)
 
-    # Item #5: REP-141/143 distribution_file schema
-    for dist_version in (1, 2):
-        doc = _base_doc()
-        doc['distribution_file'] = {
-            'type': 'distribution',
-            'version': dist_version,
-            'release_platforms': {'ubuntu': ['noble']},
-            'tags': ['core'],
-            'x_dist_ext': 1,
-            'repositories': {
-                'full_repo': {
-                    'release': {
-                        'type': 'git',
-                        'url': 'https://example.org/rel.git',
-                        'version': '1.0.0-1',
-                        'tags': {'release': 'release/rolling/{package}/{version}'},
-                        'packages': ['a', 'b'],
-                        'x_spec_ext': True,
-                    },
-                    'source': {
-                        'type': 'git',
-                        'url': 'https://example.org/src.git',
-                        'version': 'main',
-                        'test_commits': True,
-                        'test_pull_requests': False,
-                        'test_abi': None,
-                        'x_spec_ext': True,
-                    },
-                    'doc': {
-                        'type': 'git',
-                        'url': 'https://example.org/doc.git',
-                        'version': None,
-                        'blacklist_packages': ['ignored'],
-                        'depends': ['other'],
-                        'x_spec_ext': True,
-                    },
-                    'status': 'maintained',
-                    'status_description': 'ok',
-                    'status_per_package': {
-                        'a': {'status': 'developed', 'status_description': None},
-                    },
-                    'x_repo_ext': 'yes',
+    # Old non-colocated top-level keys are rejected by additionalProperties: false
+    for legacy_key in ('distribution_file', 'release_resources', 'source_repo_resources', 'failed_source_repos'):
+        broken_top = _base_doc()
+        broken_top[legacy_key] = {}
+        with pytest.raises(ValidationError):
+            validator.validate(broken_top)
+
+    # Per-repo distribution specs + top-level release_platforms & tags
+    doc = _base_doc()
+    doc['release_platforms'] = {'ubuntu': ['noble']}
+    doc['tags'] = ['core']
+    doc['repositories'] = {
+        'full_repo': {
+            'distribution': {
+                'release': {
+                    'type': 'git',
+                    'url': 'https://example.org/rel.git',
+                    'version': '1.0.0-1',
+                    'tags': {'release': 'release/rolling/{package}/{version}'},
+                    'packages': ['a', 'b'],
+                    'x_spec_ext': True,
                 },
-                'null_sections': {'doc': None, 'release': None, 'source': None},
+                'source': {
+                    'type': 'git',
+                    'url': 'https://example.org/src.git',
+                    'version': 'main',
+                    'test_commits': True,
+                    'test_pull_requests': False,
+                    'test_abi': None,
+                    'x_spec_ext': True,
+                },
+                'doc': {
+                    'type': 'git',
+                    'url': 'https://example.org/doc.git',
+                    'version': None,
+                    'blacklist_packages': ['ignored'],
+                    'depends': ['other'],
+                    'x_spec_ext': True,
+                },
+                'status': 'maintained',
+                'status_description': 'ok',
+                'status_per_package': {
+                    'a': {'status': 'developed', 'status_description': None},
+                },
+                'x_repo_ext': 'yes',
             },
-        }
-        validator.validate(doc)
+            'packages': {},
+        },
+        'null_sections': {
+            'distribution': {'doc': None, 'release': None, 'source': None},
+        },
+    }
+    validator.validate(doc)
 
-    null_repos = _base_doc()
-    null_repos['distribution_file'] = {'type': 'distribution', 'version': 1, 'repositories': None}
-    validator.validate(null_repos)
-
-    array_dist = _base_doc()
-    array_dist['distribution_file'] = [
-        {'type': 'distribution', 'version': 2, 'repositories': {}, 'x_extra': 'a'},
-        {'type': 'distribution', 'version': 2, 'repositories': None, 'x_extra': 'b'},
+    invalid_repo_dists = [
+        {'release': {}},
+        {'release': {'url': ''}},
+        {'source': {'url': 'https://example.org/s.git'}},
+        {'doc': {'url': 'https://example.org/d.git'}},
+        {'release': {'type': 'hg', 'url': 'https://example.org/r.git'}},
+        {'status': 'unknown'},
+        {'status_per_package': {'p': {'status': 'bogus'}}},
     ]
-    validator.validate(array_dist)
-
-    invalid_dist_files = [
-        [],
-        {'type': 'index', 'version': 2, 'repositories': {}},
-        {'type': 'distribution', 'version': 3, 'repositories': {}},
-        {'type': 'distribution', 'version': 2},
-        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'release': {}}}},
-        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'release': {'url': ''}}}},
-        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'source': {'url': 'https://example.org/s.git'}}}},
-        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'doc': {'url': 'https://example.org/d.git'}}}},
-        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'release': {'type': 'hg', 'url': 'https://example.org/r.git'}}}},
-        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'status': 'unknown'}}},
-        {'type': 'distribution', 'version': 2, 'repositories': {'r': {'status_per_package': {'p': {'status': 'bogus'}}}}},
-    ]
-    for bad_df in invalid_dist_files:
+    for bad_repo_dist in invalid_repo_dists:
         broken = _base_doc()
-        broken['distribution_file'] = bad_df
+        broken['repositories']['my_repo']['distribution'] = bad_repo_dist
         with pytest.raises(ValidationError):
             validator.validate(broken)
 
@@ -2163,7 +2158,7 @@ def test_format3_flat_json_and_gzip_roundtrip_and_local_discovery(tmp_path):
     rc.add('depthai-ros', '', repeated_doc, 'README.md')
     cache.source_repo_resources['depthai_repo'] = rc
     cache.rosdep_resources = {
-        '_last_update_time': '2026-12-01T00:00:00+00:00',
+        'last_update_time': '2026-12-01T00:00:00+00:00',
         'sources': ['https://example.org/rosdep/base.yaml'],
         'keys': {
             'my-dep': {
@@ -2195,19 +2190,25 @@ def test_format3_flat_json_and_gzip_roundtrip_and_local_discovery(tmp_path):
     assert '\n' not in ext_text
     assert ext_text == json.dumps(parsed, separators=(',', ':'), sort_keys=True, ensure_ascii=False, allow_nan=False)
     assert unicode_note in ext_text
+    assert 'repositories' in parsed
+    for old_key in ('distribution_file', 'release_resources', 'source_repo_resources', 'failed_source_repos'):
+        assert old_key not in parsed
+    assert parsed['rosdep_resources']['last_update_time'] == '2026-12-01T00:00:00Z'
+    assert '_last_update_time' not in parsed['rosdep_resources']
     assert parsed['rosdep_resources']['keys']['my-dep']['raw'] == {'8': ['pkg-a'], 'true': ['pkg-b']}
     assert 8 in cache.rosdep_resources['keys']['my-dep']['raw']
 
-    def _assert_str_keys(obj):
+    def _assert_clean_str_keys(obj):
         if isinstance(obj, dict):
             for k, v in obj.items():
                 assert isinstance(k, str)
-                _assert_str_keys(v)
+                assert not k.startswith('_'), f'Unexpected underscore-prefixed Format 3 key: {k!r}'
+                _assert_clean_str_keys(v)
         elif isinstance(obj, list):
             for item in obj:
-                _assert_str_keys(item)
+                _assert_clean_str_keys(item)
 
-    _assert_str_keys(parsed)
+    _assert_clean_str_keys(parsed)
 
     assert PIGZ_COMPRESSION_LEVEL == 11
     gz_bytes = gz_path.read_bytes()
@@ -2460,8 +2461,8 @@ def test_generated_at_and_rfc3339_utc_timestamp_normalization(tmp_path):
 
     ext = json.loads((tmp_path / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
     assert ext['generated_at'] == cache.generated_at
-    assert ext['source_repo_resources']['my_repo']['_last_update_time'].endswith('Z')
-    assert ext['failed_source_repos']['broken_repo']['failed_at'].endswith('Z')
+    assert ext['repositories']['my_repo']['metadata']['last_update_time'].endswith('Z')
+    assert ext['repositories']['broken_repo']['source_failure']['failed_at'].endswith('Z')
 
     reloaded = DistributionCache('rolling', data=ext)
     assert reloaded.generated_at == cache.generated_at
@@ -2469,6 +2470,176 @@ def test_generated_at_and_rfc3339_utc_timestamp_normalization(tmp_path):
     legacy = yaml.safe_load((tmp_path / 'rolling-cache.yaml').read_text(encoding='utf-8'))
     assert 'generated_at' not in legacy
     assert format_utc_timestamp('2026-12-09T14:00:00+02:00', strip_microseconds=True) == '2026-12-09T12:00:00Z'
+
+
+def test_format3_shape_a_colocated_roundtrip_and_edge_cases():
+    from jsonschema import Draft202012Validator
+    from rosdistro import Distribution
+    from rosdistro.distribution_cache import CacheConfig
+    from rosdistro.manifest_provider.cache import CachedManifestProvider, CachedSourceManifestProvider
+
+    dist_data = {
+        'type': 'distribution',
+        'version': 2,
+        'release_platforms': {'ubuntu': ['noble']},
+        'tags': ['tier-1'],
+        'repositories': {
+            'dual_repo': {
+                'release': {
+                    'packages': ['dual_pkg'],
+                    'tags': {'release': 'release/rolling/{package}/{version}'},
+                    'url': 'https://example.org/dual-release.git',
+                    'version': '2.1.0-1',
+                },
+                'source': {
+                    'type': 'git',
+                    'url': 'https://example.org/dual.git',
+                    'version': 'main',
+                },
+            },
+            'release_only_repo': {
+                'release': {
+                    'packages': ['rel_only_pkg', 'split_pkg'],
+                    'tags': {'release': 'release/rolling/{package}/{version}'},
+                    'url': 'https://example.org/rel-only.git',
+                    'version': '1.0.0-1',
+                },
+            },
+            'source_only_repo': {
+                'source': {
+                    'type': 'git',
+                    'url': 'https://example.org/src-only.git',
+                    'version': 'main',
+                },
+            },
+            'failed_repo': {
+                'source': {
+                    'type': 'git',
+                    'url': 'https://example.org/failed.git',
+                    'version': 'main',
+                },
+            },
+        },
+    }
+
+    cache = DistributionCache(
+        'rolling',
+        distribution_file_data=dist_data,
+        config=CacheConfig.extended(),
+        distribution_type='ros2',
+        distribution_status='rolling',
+        python_version=3,
+        generated_at='2026-12-10T18:00:00Z',
+    )
+    cache.release_resources['dual_pkg'] = {
+        'version': '2.1.0-1',
+        'package.xml': _make_pkg_xml('dual_pkg', '2.1.0'),
+        'README.md': '# Dual release README',
+        '_truncation': {'README.md': {'kept_lines': 1, 'total_lines': 50}},
+    }
+    cache.release_resources['rel_only_pkg'] = {
+        'version': '1.0.0-1',
+        'package.xml': _make_pkg_xml('rel_only_pkg', '1.0.0'),
+    }
+    cache.release_resources['split_pkg'] = {
+        'version': '1.0.0-1',
+        'package.xml': _make_pkg_xml('split_pkg', '1.0.0'),
+    }
+
+    dual_rc = SourceRepositoryCache.from_ref('1' * 40)
+    dual_rc.set_stars(123)
+    dual_rc.set_readme('Dual root RST')
+    dual_rc.set_readme_filename('README.rst')
+    dual_rc.set_contributing('Contrib RST')
+    dual_rc.set_contributing_filename('CONTRIBUTING.rst')
+    dual_rc.set_metadata_truncation('readme', {'kept_lines': 1, 'total_lines': 80})
+    dual_rc.add('dual_pkg', 'dual_pkg', _make_pkg_xml('dual_pkg', '2.1.0'), 'package.xml')
+    dual_rc.add('dual_pkg', 'dual_pkg', '# Dual source README', 'README.md')
+    dual_rc.set_resource_truncation('dual_pkg', 'README.md', {'kept_lines': 1, 'total_lines': 60})
+    cache.source_repo_resources['dual_repo'] = dual_rc
+
+    # Cross-repo split: split_pkg is released by release_only_repo, source crawled in source_only_repo
+    src_only_rc = SourceRepositoryCache.from_ref('2' * 40)
+    src_only_rc.add('src_only_pkg', 'src_only_pkg', _make_pkg_xml('src_only_pkg'), 'package.xml')
+    src_only_rc.add('split_pkg', 'split_pkg', _make_pkg_xml('split_pkg'), 'package.xml')
+    cache.source_repo_resources['source_only_repo'] = src_only_rc
+
+    cache.record_source_repo_failure(
+        'failed_repo',
+        'https://example.org/failed.git',
+        'main',
+        error='HTTP 404',
+        permanent=True,
+    )
+
+    exported = cache.get_data(version=3)
+    Draft202012Validator(_load_schema()).validate(exported)
+
+    # Top-level Shape A fields and clean structure
+    assert exported['release_platforms'] == {'ubuntu': ['noble']}
+    assert exported['tags'] == ['tier-1']
+    assert set(exported['repositories'].keys()) == {
+        'dual_repo', 'release_only_repo', 'source_only_repo', 'failed_repo',
+    }
+
+    dual_entry = exported['repositories']['dual_repo']
+    assert dual_entry['metadata']['ref'] == '1' * 40
+    assert dual_entry['metadata']['readme_filename'] == 'README.rst'
+    assert dual_entry['metadata']['contributing_filename'] == 'CONTRIBUTING.rst'
+    assert dual_entry['metadata']['truncation'] == {'readme': {'kept_lines': 1, 'total_lines': 80}}
+    assert dual_entry['packages']['dual_pkg']['release']['truncation'] == {
+        'README.md': {'kept_lines': 1, 'total_lines': 50},
+    }
+    assert dual_entry['packages']['dual_pkg']['source']['truncation'] == {
+        'README.md': {'kept_lines': 1, 'total_lines': 60},
+    }
+
+    # Release-only repo has no metadata, has release packages
+    rel_only_entry = exported['repositories']['release_only_repo']
+    assert 'metadata' not in rel_only_entry
+    assert set(rel_only_entry['packages'].keys()) == {'rel_only_pkg', 'split_pkg'}
+    assert 'source' not in rel_only_entry['packages']['split_pkg']
+
+    # Source-only repo has source packages including split_pkg
+    src_only_entry = exported['repositories']['source_only_repo']
+    assert 'release' not in src_only_entry['packages']['split_pkg']
+    assert 'source' in src_only_entry['packages']['split_pkg']
+    assert 'source' in src_only_entry['packages']['src_only_pkg']
+
+    # Failed repo colocates source_failure under repositories[repo]
+    failed_entry = exported['repositories']['failed_repo']
+    assert failed_entry['source_failure']['permanent'] is True
+    assert failed_entry['source_failure']['failed_at'].endswith('Z')
+
+    # Full JSON round-trip preserves DistributionCache and Distribution APIs
+    reloaded = DistributionCache('rolling', data=json.loads(json.dumps(exported)))
+    # Re-exporting after reload produces an identical Shape A payload
+    assert reloaded.get_data(version=3) == exported
+    assert reloaded.distribution_file.release_platforms == {'ubuntu': ['noble']}
+    assert reloaded.distribution_file.tags == ['tier-1']
+    assert reloaded.source_repo_resources['dual_repo'].get_metadata_truncation('readme') == {
+        'kept_lines': 1, 'total_lines': 80,
+    }
+    assert reloaded.source_repo_resources['dual_repo'].get_resource_truncation('dual_pkg', 'README.md') == {
+        'kept_lines': 1, 'total_lines': 60,
+    }
+    assert reloaded.release_resources['dual_pkg']['_truncation'] == {
+        'README.md': {'kept_lines': 1, 'total_lines': 50},
+    }
+    assert reloaded.failed_source_repos['failed_repo']['error'] == 'HTTP 404'
+    assert 'split_pkg' in reloaded.release_resources
+    assert 'split_pkg' in reloaded.source_repo_resources['source_only_repo']
+
+    dist = Distribution(
+        reloaded.distribution_file,
+        [CachedManifestProvider(reloaded, None)],
+        [CachedSourceManifestProvider(reloaded, None)],
+    )
+    assert dist.get_source_repo_metadata('dual_repo', 'readme_filename', require_crawled=True) == 'README.rst'
+    assert dist.get_source_repo_metadata('dual_repo', 'contributing_filename', require_crawled=True) == 'CONTRIBUTING.rst'
+    assert dist.get_release_package_xml('split_pkg') is not None
+    assert dist.get_source_package_xml('split_pkg') is not None
+
 
 
 

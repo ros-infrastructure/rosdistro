@@ -243,14 +243,14 @@ def test_side_by_side_in_memory_neighbor_copy_and_exact_equivalence(tmp_path, mo
     ]
     assert len(src_calls2) == 2
 
-    # Content in distro_b must be strictly identical to preclean build (modulo _last_update_time)
-    assert data_b['release_resources'] == clean_caches['distro_b'].get_data(version=3)['release_resources']
-    b_src = copy.deepcopy(data_b['source_repo_resources']['shared_repo'])
-    clean_src = copy.deepcopy(clean_caches['distro_b'].get_data(version=3)['source_repo_resources']['shared_repo'])
-    assert '_last_update_time' in b_src
-    b_src.pop('_last_update_time', None)
-    clean_src.pop('_last_update_time', None)
-    assert b_src == clean_src
+    # Content in distro_b must be strictly identical to preclean build (modulo last_update_time)
+    clean_b = clean_caches['distro_b'].get_data(version=3)
+    b_repo = copy.deepcopy(data_b['repositories']['shared_repo'])
+    clean_repo = copy.deepcopy(clean_b['repositories']['shared_repo'])
+    assert 'last_update_time' in b_repo['metadata']
+    b_repo['metadata'].pop('last_update_time', None)
+    clean_repo['metadata'].pop('last_update_time', None)
+    assert b_repo == clean_repo
 
     # Verify deep-copy isolation between distro_a and distro_b
     caches['distro_b'].source_repo_resources['shared_repo'].tags().append('mutated')

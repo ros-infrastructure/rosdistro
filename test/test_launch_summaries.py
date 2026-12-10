@@ -250,7 +250,7 @@ def test_launch_summaries_schema_validation_rejections_v2_isolation_and_json_rou
 
     for empty_val in ({}, None):
         variant = copy.deepcopy(reloaded)
-        variant['source_repo_resources']['my_repo']['my_pkg']['launch_summaries'] = empty_val
+        variant['repositories']['my_repo']['packages']['my_pkg']['source']['launch_summaries'] = empty_val
         validator.validate(variant)
 
     # V2 legacy cache MUST NOT emit launch_summaries
@@ -278,7 +278,7 @@ def test_launch_summaries_schema_validation_rejections_v2_isolation_and_json_rou
     ]
     for bad_summary in bad_summaries:
         broken = copy.deepcopy(reloaded)
-        broken['source_repo_resources']['my_repo']['my_pkg']['launch_summaries'] = bad_summary
+        broken['repositories']['my_repo']['packages']['my_pkg']['source']['launch_summaries'] = bad_summary
         with pytest.raises(ValidationError):
             validator.validate(broken)
 
@@ -851,6 +851,7 @@ def test_launch_summaries_warm_upgrade_neighbor_pool_and_e2e(tmp_path, monkeypat
         'type': 'cache',
         'version': 3,
         'name': 'rolling',
+        'generated_at': '2026-12-01T00:00:00Z',
         'config': {
             'release_package_resources': {'package.xml': {'enabled': True}},
             'source_package_resources': {
@@ -859,17 +860,19 @@ def test_launch_summaries_warm_upgrade_neighbor_pool_and_e2e(tmp_path, monkeypat
             },
             'source_repo_metadata': {},
         },
-        'distribution_file': dist_file_data,
-        'release_resources': {
-            'my_pkg': {'version': '1.0.0-1', 'package.xml': _pkg_xml('my_pkg')},
-        },
-        'source_repo_resources': {
+        'repositories': {
             'my_repo': {
-                '_ref': 'deadbeef',
-                'my_pkg': {
-                    'package_path': 'src/my_pkg',
-                    'package.xml': _pkg_xml('my_pkg'),
-                    'launch_files': ['launch/run.launch.py'],
+                'distribution': dist_file_data['repositories']['my_repo'],
+                'metadata': {'ref': 'deadbeef'},
+                'packages': {
+                    'my_pkg': {
+                        'release': {'version': '1.0.0-1', 'package.xml': _pkg_xml('my_pkg')},
+                        'source': {
+                            'package_path': 'src/my_pkg',
+                            'package.xml': _pkg_xml('my_pkg'),
+                            'launch_files': ['launch/run.launch.py'],
+                        },
+                    },
                 },
             },
         },

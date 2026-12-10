@@ -443,7 +443,7 @@ def _select_offline_fallback(candidates, resolved_urls):
     pool = matching if matching else candidates
 
     def _sort_key(c):
-        dt = _parse_utc_timestamp(c['data'].get('_last_update_time'))
+        dt = _parse_utc_timestamp(c['data'].get('last_update_time') or c['data'].get('_last_update_time'))
         return (1 if dt is not None else 0, dt.timestamp() if dt is not None else float('-inf'), -c['priority'])
 
     return max(pool, key=_sort_key)['data']
@@ -804,7 +804,17 @@ def build_rosdep_cache(
             'rosdep fetch', counts, durations, time.perf_counter() - phase_start, dist_name=effective_dist
         )
     )
-    return {'_last_update_time': now_iso, 'sources': resolved_urls, 'provider_state': provider_state, 'keys': keys_out}
+    return {'last_update_time': now_iso, 'sources': resolved_urls, 'provider_state': provider_state, 'keys': keys_out}
+
+
+def _normalize_rosdep_timestamp(rosdep_dict):
+    if '_last_update_time' in rosdep_dict:
+        legacy_ts = rosdep_dict.pop('_last_update_time')
+        rosdep_dict.setdefault('last_update_time', legacy_ts)
+    ts = rosdep_dict.get('last_update_time')
+    if isinstance(ts, str) and parse_iso_timestamp(ts) is not None:
+        rosdep_dict['last_update_time'] = format_utc_timestamp(ts, strip_microseconds=True)
+    return rosdep_dict
 
 
 def merge_rosdep_caches_offline(
@@ -816,7 +826,7 @@ def merge_rosdep_caches_offline(
 ):
     """Merge two cached ``rosdep_resources`` dicts purely offline without network queries.
 
-    Uses the fresher cache (by ``_last_update_time``) as the base for rules and
+    Uses the fresher cache (by ``last_update_time``) as the base for rules and
     sources, then overlays any newer per-suite apt or per-package PyPI enrichment
     from the other cache when mirror URLs are compatible.
     """
@@ -825,22 +835,26 @@ def merge_rosdep_caches_offline(
     if not has_primary and not has_secondary:
         return {}
     if not has_secondary:
-        return _stringify_dict_keys(copy.deepcopy(primary_rosdep))
+        return _normalize_rosdep_timestamp(_stringify_dict_keys(copy.deepcopy(primary_rosdep)))
     if not has_primary:
-        return _stringify_dict_keys(copy.deepcopy(secondary_rosdep))
+        return _normalize_rosdep_timestamp(_stringify_dict_keys(copy.deepcopy(secondary_rosdep)))
 
-    p_ts = _parse_utc_timestamp(primary_rosdep.get('_last_update_time'))
-    s_ts = _parse_utc_timestamp(secondary_rosdep.get('_last_update_time'))
+    p_ts_raw = primary_rosdep.get('last_update_time') or primary_rosdep.get('_last_update_time')
+    s_ts_raw = secondary_rosdep.get('last_update_time') or secondary_rosdep.get('_last_update_time')
+    p_ts = _parse_utc_timestamp(p_ts_raw)
+    s_ts = _parse_utc_timestamp(s_ts_raw)
     if s_ts is not None and (p_ts is None or s_ts > p_ts):
         base_raw, other_raw = secondary_rosdep, primary_rosdep
         base_cfg, other_cfg = secondary_config, primary_config
         base_ts, other_ts = s_ts, p_ts
+        other_ts_raw = p_ts_raw
     else:
         base_raw, other_raw = primary_rosdep, secondary_rosdep
         base_cfg, other_cfg = primary_config, secondary_config
         base_ts, other_ts = p_ts, s_ts
+        other_ts_raw = s_ts_raw
 
-    merged = _stringify_dict_keys(copy.deepcopy(base_raw))
+    merged = _normalize_rosdep_timestamp(_stringify_dict_keys(copy.deepcopy(base_raw)))
     other = _stringify_dict_keys(other_raw)
 
     base_eff = dict(DEFAULT_ROSDEP_CONFIG, **(base_cfg or {})) if isinstance(base_cfg, dict) else dict(DEFAULT_ROSDEP_CONFIG)
@@ -911,7 +925,7 @@ def merge_rosdep_caches_offline(
             if not (o_ok and not ocached):
                 take_other = True
         if take_other:
-            merged_state[skey] = copy.deepcopy(ost)
+            merged_state[skey] = _normalize_prior_state(copy.deepcopy(ost))
             if ocached:
                 updated_apt[(os_n, code)] = ocached
 
@@ -938,7 +952,7 @@ def merge_rosdep_caches_offline(
                 if not (o_ok and pkg not in other_pip):
                     take_other = True
             if take_other:
-                merged_pip_state[pkg] = copy.deepcopy(ost)
+                merged_pip_state[pkg] = _normalize_prior_state(copy.deepcopy(ost))
                 if pkg in other_pip:
                     updated_pip[pkg] = other_pip[pkg]
 
@@ -952,6 +966,7 @@ def merge_rosdep_caches_offline(
                     pkgs[p] = copy.deepcopy(src[p])
 
     if other_ts is not None and (base_ts is None or other_ts > base_ts):
-        merged['_last_update_time'] = other['_last_update_time']
+        merged['last_update_time'] = other_ts_raw
+        _normalize_rosdep_timestamp(merged)
 
     return merged

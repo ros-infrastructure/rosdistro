@@ -420,14 +420,16 @@ def test_build_cache_e2e_structured_truncation_and_warm_rebuild(tmp_path, monkey
         assert raw_data == gz_data
         validator.validate(raw_data)
 
-        repo_data = raw_data['source_repo_resources']['doc_repo']
-        assert repo_data['_truncation'] == {
-            '_readme': {'kept_lines': 100, 'total_lines': 185},
-            '_contributing': {'kept_lines': 100, 'total_lines': 185},
+        repo_data = raw_data['repositories']['doc_repo']
+        assert repo_data['metadata']['truncation'] == {
+            'readme': {'kept_lines': 100, 'total_lines': 185},
+            'contributing': {'kept_lines': 100, 'total_lines': 185},
         }
-        pkg_data = repo_data['doc_pkg']
+        assert repo_data['metadata']['readme_filename'] == 'README.md'
+        assert repo_data['metadata']['contributing_filename'] == 'CONTRIBUTING.md'
+        pkg_data = repo_data['packages']['doc_pkg']['source']
         assert len(pkg_data['README.md'].splitlines()) == 100
-        assert pkg_data['_truncation'] == {'README.md': {'kept_lines': 100, 'total_lines': 185}}
+        assert pkg_data['truncation'] == {'README.md': {'kept_lines': 100, 'total_lines': 185}}
 
         offline_cache = DistributionCache('rolling', data=raw_data)
         offline_dist = Distribution(
@@ -448,22 +450,22 @@ def test_build_cache_e2e_structured_truncation_and_warm_rebuild(tmp_path, monkey
         assert offline_dist.get_source_changelog(
             'doc_pkg', require_crawled=True, include_truncation=True
         ) == (short_changelog, None)
-        assert offline_dist.get_source_repo_readme('doc_repo', require_crawled=True) == repo_data['_readme']
+        assert offline_dist.get_source_repo_readme('doc_repo', require_crawled=True) == repo_data['metadata']['readme']
         assert offline_dist.get_source_repo_readme(
             'doc_repo', require_crawled=True, include_truncation=True
-        ) == (repo_data['_readme'], expected_trunc)
-        assert offline_dist.get_source_repo_contributing('doc_repo', require_crawled=True) == repo_data['_contributing']
+        ) == (repo_data['metadata']['readme'], expected_trunc)
+        assert offline_dist.get_source_repo_contributing('doc_repo', require_crawled=True) == repo_data['metadata']['contributing']
         assert offline_dist.get_source_repo_contributing(
             'doc_repo', require_crawled=True, include_truncation=True
-        ) == (repo_data['_contributing'], expected_trunc)
+        ) == (repo_data['metadata']['contributing'], expected_trunc)
         assert offline_dist.get_source_repo_metadata(
             'doc_repo', 'readme', require_crawled=True, include_truncation=True
-        ) == (repo_data['_readme'], expected_trunc)
+        ) == (repo_data['metadata']['readme'], expected_trunc)
         all_meta, all_meta_trunc = offline_dist.get_source_repo_metadata(
             'doc_repo', require_crawled=True, include_truncation=True
         )
-        assert all_meta['readme'] == repo_data['_readme']
-        assert all_meta['contributing'] == repo_data['_contributing']
+        assert all_meta['readme'] == repo_data['metadata']['readme']
+        assert all_meta['contributing'] == repo_data['metadata']['contributing']
         assert all_meta_trunc == {
             'readme': expected_trunc,
             'contributing': expected_trunc,

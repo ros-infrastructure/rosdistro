@@ -192,45 +192,48 @@ def test_get_cached_distribution_resources():
         'type': 'cache',
         'version': 3,
         'name': 'foo',
-        'distribution_file': dist_file_data,
-        'release_resources': {
-            'bar_repo': {
-                'package.xml': valid_pkg_xml,
-                'README.md': '# Cached Release README',
-                'CHANGELOG.rst': 'Cached Release Changelog',
-            }
+        'generated_at': '2026-04-01T10:20:30Z',
+        'release_platforms': dist_file_data.get('release_platforms'),
+        'repositories': {
+            rname: {'distribution': rspec, 'packages': {}}
+            for rname, rspec in dist_file_data['repositories'].items()
         },
-        'source_repo_resources': {
-            'bar_repo': {
-                '_ref': 'abcdef1234567890',
-                '_last_commit_time': '2026-04-01T10:20:30Z',
-                '_contributing': '# Contributing to bar_repo',
-                '_readme': '# Top-level bar_repo README',
-                'bar_repo': {
-                    'package_path': '',
-                    'package.xml': valid_pkg_xml,
-                    'README.md': '# Cached Source README',
-                    'CHANGELOG.rst': 'Cached Source Changelog',
-                    'launch_files': ['launch/bar.launch.py'],
-                    'msg_files': ['msg/Bar.msg'],
-                    'srv_files': ['srv/GetBar.srv'],
-                    'action_files': ['action/DoBar.action'],
-                    'msg_definitions': {'msg/Bar.msg': 'int32 bar'},
-                    'srv_definitions': {'srv/GetBar.srv': '---\nint32 bar'},
-                    'action_definitions': {'action/DoBar.action': '---\n---'},
-                    'plugin_definitions': {'plugins.xml': '<?xml version="1.0" ?><library path="bar"/>'},
-                    'launch_summaries': {
-                        'launch/bar.launch.py': {
-                            'format': 'python',
-                            'description': None,
-                            'args': [],
-                            'nodes': [],
-                            'includes': [],
-                        },
-                    },
-                }
-            }
-        }
+    }
+    cache_data['repositories']['bar_repo']['metadata'] = {
+        'ref': 'abcdef1234567890',
+        'last_commit_time': '2026-04-01T10:20:30Z',
+        'contributing': '# Contributing to bar_repo',
+        'readme': '# Top-level bar_repo README',
+    }
+    cache_data['repositories']['bar_repo']['packages']['bar_repo'] = {
+        'release': {
+            'package.xml': valid_pkg_xml,
+            'README.md': '# Cached Release README',
+            'CHANGELOG.rst': 'Cached Release Changelog',
+        },
+        'source': {
+            'package_path': '',
+            'package.xml': valid_pkg_xml,
+            'README.md': '# Cached Source README',
+            'CHANGELOG.rst': 'Cached Source Changelog',
+            'launch_files': ['launch/bar.launch.py'],
+            'msg_files': ['msg/Bar.msg'],
+            'srv_files': ['srv/GetBar.srv'],
+            'action_files': ['action/DoBar.action'],
+            'msg_definitions': {'msg/Bar.msg': 'int32 bar'},
+            'srv_definitions': {'srv/GetBar.srv': '---\nint32 bar'},
+            'action_definitions': {'action/DoBar.action': '---\n---'},
+            'plugin_definitions': {'plugins.xml': '<?xml version="1.0" ?><library path="bar"/>'},
+            'launch_summaries': {
+                'launch/bar.launch.py': {
+                    'format': 'python',
+                    'description': None,
+                    'args': [],
+                    'nodes': [],
+                    'includes': [],
+                },
+            },
+        },
     }
     cache = DistributionCache('foo', data=cache_data)
     dist = get_cached_distribution(index, 'foo', cache=cache, allow_lazy_load=False)
@@ -352,17 +355,26 @@ def test_distribution_doc_repository_fallback():
         'type': 'cache',
         'version': 3,
         'name': 'foo',
-        'distribution_file': dist_file_data,
-        'release_resources': {},
-        'source_repo_resources': {
-            'soar_ros': soar_cache.get_data(version=3),
-            'bar_repo': {
-                '_ref': 'abcdef1234567890',
-                'bar_repo': {
-                    'package_path': '',
-                    'package.xml': soar_xml.replace('<name>soar_ros</name>', '<name>bar_repo</name>').replace('<depend>bar_repo</depend>', ''),
-                },
-            },
+        'generated_at': '2026-04-01T10:20:30Z',
+        'repositories': {
+            rname: {'distribution': rspec, 'packages': {}}
+            for rname, rspec in dist_file_data['repositories'].items()
+        },
+    }
+    cache_data['repositories']['soar_ros']['metadata'] = {
+        'ref': soar_cache.ref(),
+        'stars': 25,
+        'description': 'SOAR ROS integration',
+        'tags': ['ros2', 'soar'],
+    }
+    cache_data['repositories']['soar_ros']['packages']['soar_ros'] = {
+        'source': dict(soar_cache['soar_ros']),
+    }
+    cache_data['repositories']['bar_repo']['metadata'] = {'ref': 'abcdef1234567890'}
+    cache_data['repositories']['bar_repo']['packages']['bar_repo'] = {
+        'source': {
+            'package_path': '',
+            'package.xml': soar_xml.replace('<name>soar_ros</name>', '<name>bar_repo</name>').replace('<depend>bar_repo</depend>', ''),
         },
     }
     cache = DistributionCache('foo', data=cache_data)

@@ -678,28 +678,34 @@ class CacheConfig(dict):
                 cfg['source_package_resources']['package.xml'] = {'enabled': True}
             return cfg
         # Infer crawled resources from Format 3 data when 'config' was omitted
-        for pkg_data in (data.get('release_resources') or {}).values():
-            if isinstance(pkg_data, dict):
-                for res_key in pkg_data:
-                    if res_key not in ('version', TRUNCATION_KEY):
-                        cfg['release_package_resources'][res_key] = _normalize_resource_entry(
-                            res_key, True, cls.DEFAULT_DOC_MAX_LINES
-                        )
-        for repo_data in (data.get('source_repo_resources') or {}).values():
-            raw_repo = repo_data._data if isinstance(repo_data, SourceRepositoryCache) else repo_data
-            if isinstance(raw_repo, dict):
-                for k, v in raw_repo.items():
-                    if k.startswith('_'):
-                        if k not in ('_ref', '_last_update_time', TRUNCATION_KEY) and k[1:] not in DOC_FILENAME_METADATA_KEYS:
-                            cfg['source_repo_metadata'][k[1:]] = {'enabled': True}
-                    elif isinstance(v, dict):
-                        for res_key in v:
-                            if res_key not in ('package_path', TRUNCATION_KEY):
-                                cfg['source_package_resources'][res_key] = _normalize_resource_entry(
-                                    res_key, True, cls.DEFAULT_DOC_MAX_LINES
-                                )
-                    elif isinstance(v, (list, tuple)):
-                        cfg['source_package_resources']['package.xml'] = {'enabled': True}
+        if isinstance(data.get('repositories'), dict):
+            for repo_entry in data['repositories'].values():
+                if not isinstance(repo_entry, dict):
+                    continue
+                meta = repo_entry.get('metadata')
+                if isinstance(meta, dict):
+                    for k in meta:
+                        if k not in ('ref', 'last_update_time', 'truncation') and k not in DOC_FILENAME_METADATA_KEYS:
+                            cfg['source_repo_metadata'][k] = {'enabled': True}
+                packages = repo_entry.get('packages')
+                if isinstance(packages, dict):
+                    for pkg_entry in packages.values():
+                        if not isinstance(pkg_entry, dict):
+                            continue
+                        rel_pkg = pkg_entry.get('release')
+                        if isinstance(rel_pkg, dict):
+                            for res_key in rel_pkg:
+                                if res_key not in ('version', 'truncation', TRUNCATION_KEY):
+                                    cfg['release_package_resources'][res_key] = _normalize_resource_entry(
+                                        res_key, True, cls.DEFAULT_DOC_MAX_LINES
+                                    )
+                        src_pkg = pkg_entry.get('source')
+                        if isinstance(src_pkg, dict):
+                            for res_key in src_pkg:
+                                if res_key not in ('package_path', 'truncation', TRUNCATION_KEY):
+                                    cfg['source_package_resources'][res_key] = _normalize_resource_entry(
+                                        res_key, True, cls.DEFAULT_DOC_MAX_LINES
+                                    )
         if data.get('rosdep_resources'):
             cfg['rosdep']['enabled'] = True
         return cfg
@@ -790,6 +796,91 @@ def _build_package_condition_context(dist_name, distribution_type=None, python_v
     return condition_context
 
 
+def _export_package_resources(pkg_dict):
+    """Export an internal release or source package dict to Format 3 JSON (``truncation`` key)."""
+    out = {}
+    for k, v in pkg_dict.items():
+        if k in (TRUNCATION_KEY, 'truncation'):
+            if isinstance(v, dict) and v:
+                out['truncation'] = copy.deepcopy(v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _hydrate_package_resources(pkg_dict):
+    """Hydrate a Format 3 release or source package dict into internal representation."""
+    out = {}
+    for k, v in pkg_dict.items():
+        if k == 'truncation':
+            if isinstance(v, dict) and v:
+                out[TRUNCATION_KEY] = copy.deepcopy(v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _export_repo_metadata(repo_cache):
+    """Export ``SourceRepositoryCache`` underscore metadata into Format 3 ``metadata`` dict."""
+    raw = repo_cache.get_data(version=3)
+    meta = {}
+    for k, v in raw.items():
+        if not k.startswith('_'):
+            continue
+        if k == TRUNCATION_KEY:
+            if isinstance(v, dict) and v:
+                meta['truncation'] = {
+                    (tk[1:] if tk.startswith('_') else tk): copy.deepcopy(tv)
+                    for tk, tv in v.items()
+                }
+        else:
+            meta[k[1:]] = copy.deepcopy(v)
+    if 'ref' not in meta:
+        meta['ref'] = repo_cache.ref()
+    return meta
+
+
+def _hydrate_source_repo_cache(repo_entry):
+    """Hydrate a Format 3 ``repositories[repo]`` entry into ``SourceRepositoryCache``, or None."""
+    meta = repo_entry.get('metadata')
+    packages = repo_entry.get('packages')
+    has_source_pkgs = isinstance(packages, dict) and any(
+        isinstance(p, dict) and isinstance(p.get('source'), dict)
+        for p in packages.values()
+    )
+    if not isinstance(meta, dict) and not has_source_pkgs:
+        return None
+    raw = {}
+    if isinstance(meta, dict):
+        for k, v in meta.items():
+            if k == 'truncation':
+                if isinstance(v, dict) and v:
+                    raw[TRUNCATION_KEY] = {
+                        (tk if tk.startswith('_') else '_' + tk): copy.deepcopy(tv)
+                        for tk, tv in v.items()
+                    }
+            else:
+                raw['_' + k] = copy.deepcopy(v)
+    raw.setdefault('_ref', None)
+    if isinstance(packages, dict):
+        for pkg_name, pkg_entry in packages.items():
+            if isinstance(pkg_entry, dict) and isinstance(pkg_entry.get('source'), dict):
+                raw[pkg_name] = _hydrate_package_resources(pkg_entry['source'])
+    return SourceRepositoryCache(raw)
+
+
+def _export_rosdep_resources(rosdep_resources):
+    """Normalize ``rosdep_resources`` for Format 3 JSON (string keys + ``last_update_time``)."""
+    out = _ensure_str_keys(copy.deepcopy(rosdep_resources))
+    if '_last_update_time' in out:
+        legacy_ts = out.pop('_last_update_time')
+        out.setdefault('last_update_time', legacy_ts)
+    ts = out.get('last_update_time')
+    if isinstance(ts, str) and parse_iso_timestamp(ts) is not None:
+        out['last_update_time'] = format_utc_timestamp(ts, strip_microseconds=True)
+    return out
+
+
 class DistributionCache(object):
 
     _type = 'cache'
@@ -844,32 +935,57 @@ class DistributionCache(object):
             if eff_generated_at is not None else None
         )
 
-        self._distribution_file_data = data['distribution_file'] if data else distribution_file_data
-        self.distribution_file = create_distribution_file(name, self._distribution_file_data)
+        self.release_resources = {}
+        raw_source_repos = {}
+        self.failed_source_repos = {}
 
-        self.release_resources = (
-            copy.deepcopy(data['release_resources'])
-            if data and 'release_resources' in data else {}
-        )
-        raw_source_repos = (
-            copy.deepcopy(data['source_repo_resources'])
-            if data and 'source_repo_resources' in data else {}
-        )
+        if data and inbound_version == 3:
+            raw_repos = data.get('repositories') or {}
+            dist_repos = {}
+            for repo_name, repo_entry in raw_repos.items():
+                if not isinstance(repo_entry, dict):
+                    continue
+                if isinstance(repo_entry.get('distribution'), dict):
+                    dist_repos[repo_name] = copy.deepcopy(repo_entry['distribution'])
+                packages = repo_entry.get('packages')
+                if isinstance(packages, dict):
+                    for pkg_name, pkg_entry in packages.items():
+                        if isinstance(pkg_entry, dict) and isinstance(pkg_entry.get('release'), dict):
+                            self.release_resources[pkg_name] = _hydrate_package_resources(pkg_entry['release'])
+                hydrated_src = _hydrate_source_repo_cache(repo_entry)
+                if hydrated_src is not None:
+                    raw_source_repos[repo_name] = hydrated_src
+                if isinstance(repo_entry.get('source_failure'), dict):
+                    self.failed_source_repos[repo_name] = copy.deepcopy(repo_entry['source_failure'])
+            reconstructed_dist = {
+                'type': 'distribution',
+                'version': 2,
+                'repositories': dist_repos,
+            }
+            if data.get('release_platforms') is not None:
+                reconstructed_dist['release_platforms'] = copy.deepcopy(data['release_platforms'])
+            if data.get('tags') is not None:
+                reconstructed_dist['tags'] = copy.deepcopy(data['tags'])
+            self._distribution_file_data = reconstructed_dist
+            self.distribution_file = create_distribution_file(name, self._distribution_file_data)
+        else:
+            self._distribution_file_data = data['distribution_file'] if data else distribution_file_data
+            self.distribution_file = create_distribution_file(name, self._distribution_file_data)
 
-        # Format 2 backwards compatibility without mutating caller's input data dict
-        if inbound_version == 2 and data:
-            for pkg_name, pkg_xml in (data.get('release_package_xmls') or {}).items():
-                if pkg_name not in self.release_resources:
-                    self.release_resources[pkg_name] = {}
-                self.release_resources[pkg_name]['package.xml'] = pkg_xml
-                if 'version' not in self.release_resources[pkg_name] and pkg_name in self.distribution_file.release_packages:
-                    pkg = self.distribution_file.release_packages[pkg_name]
-                    rel_repo = self.distribution_file.repositories[pkg.repository_name].release_repository
-                    if rel_repo and rel_repo.version:
-                        self.release_resources[pkg_name]['version'] = rel_repo.version
-            for repo_name, repo_data in (data.get('source_repo_package_xmls') or {}).items():
-                if repo_name not in raw_source_repos:
-                    raw_source_repos[repo_name] = copy.deepcopy(repo_data)
+            # Format 2 backwards compatibility without mutating caller's input data dict
+            if inbound_version == 2 and data:
+                for pkg_name, pkg_xml in (data.get('release_package_xmls') or {}).items():
+                    if pkg_name not in self.release_resources:
+                        self.release_resources[pkg_name] = {}
+                    self.release_resources[pkg_name]['package.xml'] = pkg_xml
+                    if 'version' not in self.release_resources[pkg_name] and pkg_name in self.distribution_file.release_packages:
+                        pkg = self.distribution_file.release_packages[pkg_name]
+                        rel_repo = self.distribution_file.repositories[pkg.repository_name].release_repository
+                        if rel_repo and rel_repo.version:
+                            self.release_resources[pkg_name]['version'] = rel_repo.version
+                for repo_name, repo_data in (data.get('source_repo_package_xmls') or {}).items():
+                    if repo_name not in raw_source_repos:
+                        raw_source_repos[repo_name] = copy.deepcopy(repo_data)
 
         self.source_repo_resources = {}
         for repo_name, repo_data in raw_source_repos.items():
@@ -877,15 +993,13 @@ class DistributionCache(object):
                 repo_data if isinstance(repo_data, SourceRepositoryCache)
                 else SourceRepositoryCache(repo_data)
             )
-        self.failed_source_repos = (
-            copy.deepcopy(data['failed_source_repos'])
-            if data and isinstance(data.get('failed_source_repos'), dict) else {}
-        )
         self.rosdep_resources = (
             copy.deepcopy(data['rosdep_resources'])
             if data and isinstance(data.get('rosdep_resources'), dict) else {}
         )
         self._rosdep_merge_candidates = None
+        if '_last_update_time' in self.rosdep_resources and 'last_update_time' not in self.rosdep_resources:
+            self.rosdep_resources['last_update_time'] = self.rosdep_resources.pop('_last_update_time')
         self._session_failed_source_repos = set()
         self._lock = threading.RLock()
         self.distribution_file.source_packages = self.get_source_packages()
@@ -1306,20 +1420,74 @@ class DistributionCache(object):
             data['distribution_status'] = self.distribution_status
         if self.python_version is not None:
             data['python_version'] = self.python_version
+        if self.distribution_file.release_platforms:
+            data['release_platforms'] = copy.deepcopy(self.distribution_file.release_platforms)
+        if self.distribution_file.tags:
+            data['tags'] = list(self.distribution_file.tags)
         data['config'] = self.config.to_dict()
-        data['distribution_file'] = self._distribution_file_data
-        for pkg_data in self.release_resources.values():
-            if isinstance(pkg_data, dict) and isinstance(pkg_data.get(TRUNCATION_KEY), dict) and not pkg_data[TRUNCATION_KEY]:
+
+        raw_dist_list = (
+            self._distribution_file_data
+            if isinstance(self._distribution_file_data, list)
+            else [self._distribution_file_data]
+        )
+        dist_repos_map = {}
+        for d in raw_dist_list:
+            if isinstance(d, dict) and isinstance(d.get('repositories'), dict):
+                for rname, rspec in d['repositories'].items():
+                    dist_repos_map[rname] = copy.deepcopy(rspec)
+
+        # Map each release package to its owning repository (falling back to source repo or pkg name)
+        source_pkg_to_repo = {}
+        for rname, repo_cache in self.source_repo_resources.items():
+            for pkg_name in repo_cache:
+                source_pkg_to_repo.setdefault(pkg_name, rname)
+
+        release_pkgs_by_repo = {}
+        for pkg_name, pkg_data in self.release_resources.items():
+            if not isinstance(pkg_data, dict):
+                continue
+            if isinstance(pkg_data.get(TRUNCATION_KEY), dict) and not pkg_data[TRUNCATION_KEY]:
                 del pkg_data[TRUNCATION_KEY]
-        data['release_resources'] = self.release_resources
-        data['source_repo_resources'] = dict([
-            (repo_name, repo_cache.get_data(version=3))
-            for repo_name, repo_cache in self.source_repo_resources.items()
-        ])
-        if self.failed_source_repos:
-            data['failed_source_repos'] = self.failed_source_repos
+            rel_pkg = self.distribution_file.release_packages.get(pkg_name)
+            if rel_pkg is not None:
+                owner_repo = rel_pkg.repository_name
+            elif pkg_name in source_pkg_to_repo:
+                owner_repo = source_pkg_to_repo[pkg_name]
+            else:
+                owner_repo = pkg_name
+            release_pkgs_by_repo.setdefault(owner_repo, {})[pkg_name] = pkg_data
+
+        all_repo_names = sorted(
+            set(dist_repos_map.keys())
+            | set(self.source_repo_resources.keys())
+            | set(self.failed_source_repos.keys())
+            | set(release_pkgs_by_repo.keys())
+        )
+        repositories = {}
+        for repo_name in all_repo_names:
+            repo_entry = {}
+            if repo_name in dist_repos_map:
+                repo_entry['distribution'] = dist_repos_map[repo_name]
+            if repo_name in self.source_repo_resources:
+                repo_entry['metadata'] = _export_repo_metadata(self.source_repo_resources[repo_name])
+
+            packages = {}
+            for pkg_name, pkg_data in sorted(release_pkgs_by_repo.get(repo_name, {}).items()):
+                packages.setdefault(pkg_name, {})['release'] = _export_package_resources(pkg_data)
+            if repo_name in self.source_repo_resources:
+                repo_cache = self.source_repo_resources[repo_name]
+                for pkg_name in sorted(repo_cache):
+                    packages.setdefault(pkg_name, {})['source'] = _export_package_resources(repo_cache[pkg_name])
+            repo_entry['packages'] = packages
+
+            if repo_name in self.failed_source_repos:
+                repo_entry['source_failure'] = copy.deepcopy(self.failed_source_repos[repo_name])
+            repositories[repo_name] = repo_entry
+
+        data['repositories'] = repositories
         if self.rosdep_resources:
-            data['rosdep_resources'] = _ensure_str_keys(self.rosdep_resources)
+            data['rosdep_resources'] = _export_rosdep_resources(self.rosdep_resources)
         return data
 
     @staticmethod
@@ -2061,10 +2229,12 @@ class DistributionCache(object):
                 if ts is not None and (latest is None or ts > latest):
                     latest = ts
         rosdep = getattr(cache, 'rosdep_resources', None)
-        if isinstance(rosdep, dict) and rosdep.get('_last_update_time'):
-            ts = _to_utc_datetime(cls._parse_timestamp(rosdep.get('_last_update_time')))
-            if ts is not None and (latest is None or ts > latest):
-                latest = ts
+        if isinstance(rosdep, dict):
+            rosdep_ts = rosdep.get('last_update_time') or rosdep.get('_last_update_time')
+            if rosdep_ts:
+                ts = _to_utc_datetime(cls._parse_timestamp(rosdep_ts))
+                if ts is not None and (latest is None or ts > latest):
+                    latest = ts
         return latest
 
     @classmethod

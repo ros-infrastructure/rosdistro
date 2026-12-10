@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ros-infrastructure/rosdistro/rosdistro_cache_3.schema.json",
   "title": "ROSDistro Cache Format 3 Schema",
-  "description": "Cache Format 3 for rosdistro",
+  "description": "Repository-centric colocated Cache Format 3 for rosdistro",
   "type": "object",
   "properties": {
     "version": {
@@ -14,47 +14,6 @@
     "type": {
       "description": "Clarifying the file type",
       "type": "string"
-    },
-    "config": {
-      "$ref": "#/$defs/cache_config"
-    },
-    "source_repo_resources": {
-      "type": "object",
-      "patternProperties": {
-        "^.*$": {
-          "$ref": "#/$defs/repository_resources"
-        }
-      }
-    },
-    "failed_source_repos": {
-      "type": "object",
-      "additionalProperties": {
-        "$ref": "#/$defs/failed_repo_entry"
-      }
-    },
-    "release_resources": {
-      "type": "object",
-      "propertyNames": {
-        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
-      },
-      "additionalProperties": {
-        "$ref": "#/$defs/release_package_resources"
-      }
-    },
-    "distribution_file": {
-      "description": "rosdistro distribution_file",
-      "oneOf": [
-        {
-          "$ref": "#/$defs/distribution_file"
-        },
-        {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "$ref": "#/$defs/distribution_file"
-          }
-        }
-      ]
     },
     "name": {
       "type": "string",
@@ -98,15 +57,94 @@
         "null"
       ]
     },
+    "release_platforms": {
+      "description": "Target OS release platforms from the distribution file",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "tags": {
+      "description": "Distribution-level tags from the distribution file",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
+    "config": {
+      "$ref": "#/$defs/cache_config"
+    },
+    "repositories": {
+      "description": "Colocated per-repository distribution specs, crawled metadata, failure state, and per-package release/source resources",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/repository_entry"
+      }
+    },
     "rosdep_resources": {
       "type": "object",
       "properties": {
-        "_last_update_time": {"type": "string"},
-        "sources": {"type": "array", "items": {"type": "string"}},
-        "provider_state": {"type": "object", "properties": {"pip": {"type": "object", "additionalProperties": {"$ref": "#/$defs/rosdep_state"}}}, "additionalProperties": {"$ref": "#/$defs/rosdep_state"}},
-        "keys": {"type": "object", "additionalProperties": {"type": "object", "properties": {"raw": {"type": ["object", "null"]}, "resolved": {"type": "object"}}, "required": ["raw", "resolved"], "additionalProperties": false}}
+        "last_update_time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "provider_state": {
+          "type": "object",
+          "properties": {
+            "pip": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/rosdep_state"
+              }
+            }
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/rosdep_state"
+          }
+        },
+        "keys": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "raw": {
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "resolved": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "raw",
+              "resolved"
+            ],
+            "additionalProperties": false
+          }
+        }
       },
-      "required": ["_last_update_time", "sources", "keys"],
+      "required": [
+        "last_update_time",
+        "sources",
+        "keys"
+      ],
       "additionalProperties": false
     }
   },
@@ -117,9 +155,7 @@
     "name",
     "generated_at",
     "config",
-    "distribution_file",
-    "release_resources",
-    "source_repo_resources"
+    "repositories"
   ],
   "$defs": {
     "resource_option": {
@@ -198,13 +234,50 @@
           ]
         },
         "rosdep": {
-          "type": ["boolean", "object"],
+          "type": [
+            "boolean",
+            "object"
+          ],
           "properties": {
-            "enabled": {"type": "boolean"}, "sources": {"type": "array", "items": {"type": "string"}},
-            "platforms": {"type": ["string", "object"]}, "limit": {"type": ["integer", "null"]},
-            "min_update_delta": {"type": "integer"},
-            "debian_base_url": {"type": "string"}, "ubuntu_base_url": {"type": "string"},
-            "pypi_base_url": {"type": "string"}, "debian_fallback_release": {"type": ["string", "null"]}
+            "enabled": {
+              "type": "boolean"
+            },
+            "sources": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "platforms": {
+              "type": [
+                "string",
+                "object"
+              ]
+            },
+            "limit": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "min_update_delta": {
+              "type": "integer"
+            },
+            "debian_base_url": {
+              "type": "string"
+            },
+            "ubuntu_base_url": {
+              "type": "string"
+            },
+            "pypi_base_url": {
+              "type": "string"
+            },
+            "debian_fallback_release": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           },
           "additionalProperties": true
         }
@@ -213,42 +286,92 @@
     },
     "rosdep_state": {
       "type": "object",
-      "properties": {"last_update_time": {"type": "string"}, "status": {"type": "string"}},
-      "required": ["last_update_time", "status"],
-      "additionalProperties": true
-    },
-    "repository_resources": {
-      "type": "object",
-      "patternProperties": {
-        "^_.*$": {},
-        "^[a-zA-Z0-9][a-zA-Z0-9._-]*$": {
-          "$ref": "#/$defs/source_package_resources"
+      "properties": {
+        "last_update_time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "status": {
+          "type": "string"
         }
       },
-      "additionalProperties": false,
+      "required": [
+        "last_update_time",
+        "status"
+      ],
+      "additionalProperties": true
+    },
+    "repository_entry": {
+      "type": "object",
       "properties": {
-        "_last_update_time": {
-          "type": "string"
+        "distribution": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/distribution_repository"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
-        "_ref": {
+        "metadata": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/repository_metadata"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "packages": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/package_entry"
+          }
+        },
+        "source_failure": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/failed_repo_entry"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "repository_metadata": {
+      "type": "object",
+      "properties": {
+        "ref": {
           "type": [
             "string",
             "null"
           ]
         },
-        "_stars": {
+        "last_update_time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "stars": {
           "type": [
             "integer",
             "null"
           ]
         },
-        "_description": {
+        "description": {
           "type": [
             "string",
             "null"
           ]
         },
-        "_tags": {
+        "tags": {
           "type": [
             "array",
             "null"
@@ -257,43 +380,70 @@
             "type": "string"
           }
         },
-        "_last_commit_time": {
+        "last_commit_time": {
           "type": [
             "string",
             "null"
           ]
         },
-        "_contributing": {
+        "contributing": {
           "type": [
             "string",
             "null"
           ]
         },
-        "_contributing_filename": {
+        "contributing_filename": {
           "type": [
             "string",
             "null"
           ]
         },
-        "_readme": {
+        "readme": {
           "type": [
             "string",
             "null"
           ]
         },
-        "_readme_filename": {
+        "readme_filename": {
           "type": [
             "string",
             "null"
           ]
         },
-        "_truncation": {
+        "truncation": {
           "$ref": "#/$defs/truncation_map"
         }
       },
       "required": [
-        "_ref"
-      ]
+        "ref"
+      ],
+      "additionalProperties": true
+    },
+    "package_entry": {
+      "type": "object",
+      "properties": {
+        "release": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/release_package_resources"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/source_package_resources"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "truncation_entry": {
       "type": "object",
@@ -332,7 +482,8 @@
           ]
         },
         "failed_at": {
-          "type": "string"
+          "type": "string",
+          "format": "date-time"
         },
         "permanent": {
           "type": "boolean"
@@ -478,68 +629,57 @@
         "$ref": "#/$defs/launch_summary"
       }
     },
-    "distribution_file": {
-      "type": "object",
-      "properties": {
-        "type": {
-          "const": "distribution"
-        },
-        "version": {
-          "type": "integer",
-          "enum": [1, 2]
-        },
-        "release_platforms": {
-          "type": ["object", "null"],
-          "additionalProperties": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        },
-        "repositories": {
-          "type": ["object", "null"],
-          "additionalProperties": {
-            "$ref": "#/$defs/distribution_repository"
-          }
-        },
-        "tags": {
-          "type": ["array", "null"],
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "required": ["type", "version", "repositories"],
-      "additionalProperties": true
-    },
     "distribution_repository": {
       "type": "object",
       "properties": {
         "doc": {
           "oneOf": [
-            {"$ref": "#/$defs/doc_repository_spec"},
-            {"type": "null"}
+            {
+              "$ref": "#/$defs/doc_repository_spec"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "release": {
           "oneOf": [
-            {"$ref": "#/$defs/release_repository_spec"},
-            {"type": "null"}
+            {
+              "$ref": "#/$defs/release_repository_spec"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "source": {
           "oneOf": [
-            {"$ref": "#/$defs/source_repository_spec"},
-            {"type": "null"}
+            {
+              "$ref": "#/$defs/source_repository_spec"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "status": {
-          "type": ["string", "null"],
-          "enum": ["developed", "end-of-life", "maintained", "unmaintained", null]
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "developed",
+            "end-of-life",
+            "maintained",
+            "unmaintained",
+            null
+          ]
         },
         "status_description": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "status_per_package": {
           "type": "object",
@@ -547,11 +687,23 @@
             "type": "object",
             "properties": {
               "status": {
-                "type": ["string", "null"],
-                "enum": ["developed", "end-of-life", "maintained", "unmaintained", null]
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "developed",
+                  "end-of-life",
+                  "maintained",
+                  "unmaintained",
+                  null
+                ]
               },
               "status_description": {
-                "type": ["string", "null"]
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "additionalProperties": true
@@ -565,14 +717,20 @@
       "properties": {
         "type": {
           "type": "string",
-          "enum": ["git", "tar"]
+          "enum": [
+            "git",
+            "tar"
+          ]
         },
         "url": {
           "type": "string",
           "minLength": 1
         },
         "version": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "tags": {
           "type": "object",
@@ -581,13 +739,18 @@
           }
         },
         "packages": {
-          "type": ["array", "null"],
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "string"
           }
         }
       },
-      "required": ["url"],
+      "required": [
+        "url"
+      ],
       "additionalProperties": true
     },
     "source_repository_spec": {
@@ -602,19 +765,34 @@
           "minLength": 1
         },
         "version": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "test_commits": {
-          "type": ["boolean", "null"]
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "test_pull_requests": {
-          "type": ["boolean", "null"]
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "test_abi": {
-          "type": ["boolean", "null"]
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
-      "required": ["type", "url"],
+      "required": [
+        "type",
+        "url"
+      ],
       "additionalProperties": true
     },
     "doc_repository_spec": {
@@ -629,22 +807,34 @@
           "minLength": 1
         },
         "version": {
-          "type": ["string", "null"]
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "blacklist_packages": {
-          "type": ["array", "null"],
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "string"
           }
         },
         "depends": {
-          "type": ["array", "null"],
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "string"
           }
         }
       },
-      "required": ["type", "url"],
+      "required": [
+        "type",
+        "url"
+      ],
       "additionalProperties": true
     },
     "release_package_resources": {
@@ -683,7 +873,7 @@
           ],
           "description": "Contents of the CHANGELOG.rst if it's available"
         },
-        "_truncation": {
+        "truncation": {
           "$ref": "#/$defs/truncation_map",
           "description": "Structured metadata for any line-truncated package resources"
         }
@@ -788,7 +978,7 @@
           "$ref": "#/$defs/launch_summary_map",
           "description": "Mapping of relative launch file paths within the package to statically parsed launch summaries; unreadable, non-UTF-8, or syntactically invalid launch files are omitted"
         },
-        "_truncation": {
+        "truncation": {
           "$ref": "#/$defs/truncation_map",
           "description": "Structured metadata for any line-truncated package resources"
         }

@@ -176,8 +176,8 @@ def test_session_cache_deduplicates_across_distros(tmp_path):
 def test_aliases_schema_config_limit_and_distribution_helpers(tmp_path):
     meta = {'description': 'Shared description longer than twenty', 'version': '1.0-1', 'url': 'https://packages.debian.org/bookworm/libfoo-dev'}
     rosdep = {
-        '_last_update_time': '2026-11-24T12:00:00+00:00', 'sources': ['https://example.org/rosdep/base.yaml'],
-        'provider_state': {'apt:debian:bookworm': {'last_update_time': '2026-11-24T12:00:00+00:00', 'status': 'ok'}, 'pip': {'dm-env': {'last_update_time': '2026-11-24T12:00:00+00:00', 'status': 'ok'}}},
+        'last_update_time': '2026-11-24T12:00:00Z', 'sources': ['https://example.org/rosdep/base.yaml'],
+        'provider_state': {'apt:debian:bookworm': {'last_update_time': '2026-11-24T12:00:00Z', 'status': 'ok'}, 'pip': {'dm-env': {'last_update_time': '2026-11-24T12:00:00Z', 'status': 'ok'}}},
         'keys': {
             'foo': {'raw': {'debian': ['libfoo-dev'], 'ubuntu': ['libfoo-dev']}, 'resolved': {
                 'debian': {'*': {'apt': {'packages': {'libfoo-dev': copy.deepcopy(meta)}}}},
@@ -351,7 +351,7 @@ def test_rosdep_overlay_numeric_vs_quoted_key_collision_and_previous_cache_norma
 
     # Fallback to an older previous_cache with non-string keys also normalizes keys to str
     legacy_prev = {
-        '_last_update_time': '2026-11-24T12:00:00+00:00',
+        'last_update_time': '2026-11-24T12:00:00Z',
         'sources': ['https://example.org/rosdep/base.yaml'],
         'provider_state': {},
         'keys': {
