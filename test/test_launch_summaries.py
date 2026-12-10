@@ -1054,8 +1054,8 @@ def test_launch_summaries_warm_upgrade_neighbor_pool_and_e2e(tmp_path, monkeypat
         output_dir=str(out_dir),
     )
     raw = load_cache_data(
-        (out_dir / 'rolling-extended-cache.json.zst').read_bytes(),
-        filename='rolling-extended-cache.json.zst',
+        (out_dir / 'rolling-extended-cache.json.gz').read_bytes(),
+        filename='rolling-extended-cache.json.gz',
     )
     Draft202012Validator(_load_schema()).validate(raw)
     _assert_all_dict_keys_str(raw)

@@ -284,7 +284,7 @@ def test_rosdep_numeric_and_bool_keys_stringified_and_yaml_quoted(tmp_path):
     assert dep_entry['resolved']['fedora']['40'] == {'dnf': {'packages': {'pkg-c': {}}}}
     assert dep_entry['resolved']['opensuse']['15.5'] == {'opensuse': {'packages': {'pkg-d': {}}}}
 
-    # Write Format 3 JSON / zstd cache and reload via load_cache_data
+    # Write Format 3 JSON / gzip cache and reload via load_cache_data
     cache = DistributionCache(
         'rolling',
         distribution_file_data=_dist(),
@@ -297,7 +297,7 @@ def test_rosdep_numeric_and_bool_keys_stringified_and_yaml_quoted(tmp_path):
 
     write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(tmp_path))
     disk_json = (tmp_path / 'rolling-extended-cache.json').read_text(encoding='utf-8')
-    disk_zst = (tmp_path / 'rolling-extended-cache.json.zst').read_bytes()
+    disk_gz = (tmp_path / 'rolling-extended-cache.json.gz').read_bytes()
     for quoted_key in ('"8":', '"9":', '"15.5":', '"40":'):
         assert quoted_key in disk_json
 
@@ -307,7 +307,7 @@ def test_rosdep_numeric_and_bool_keys_stringified_and_yaml_quoted(tmp_path):
     for reloaded in (
         json.loads(json.dumps(cache.get_data(version=3), allow_nan=False)),
         load_cache_data(disk_json, filename='rolling-extended-cache.json'),
-        load_cache_data(disk_zst, filename='rolling-extended-cache.json.zst'),
+        load_cache_data(disk_gz, filename='rolling-extended-cache.json.gz'),
     ):
         _assert_all_dict_keys_are_str(reloaded)
         validator.validate(reloaded)

@@ -44,11 +44,11 @@ def _derive_extended_cache_url(url):
         base, query = url.split('?', 1)
         query_suffix = '?' + query
     if base.endswith('-cache.yaml.gz'):
-        ext_base = base[:-len('-cache.yaml.gz')] + '-extended-cache.json.zst'
+        ext_base = base[:-len('-cache.yaml.gz')] + '-extended-cache.json.gz'
     elif base.endswith('-cache.yaml'):
         ext_base = base[:-len('-cache.yaml')] + '-extended-cache.json'
     elif base.endswith('.yaml.gz'):
-        ext_base = base[:-len('.yaml.gz')] + '-extended.json.zst'
+        ext_base = base[:-len('.yaml.gz')] + '-extended.json.gz'
     elif base.endswith('.yaml'):
         ext_base = base[:-len('.yaml')] + '-extended.json'
     else:

@@ -812,8 +812,8 @@ def test_plugin_definitions_neighbor_cache_pool_and_local_git_e2e(tmp_path, monk
         output_dir=str(out_dir),
     )
     raw = load_cache_data(
-        (out_dir / 'rolling-extended-cache.json.zst').read_bytes(),
-        filename='rolling-extended-cache.json.zst',
+        (out_dir / 'rolling-extended-cache.json.gz').read_bytes(),
+        filename='rolling-extended-cache.json.gz',
     )
     Draft202012Validator(_load_schema()).validate(raw)
     _assert_all_dict_keys_str(raw)
@@ -1181,8 +1181,8 @@ def test_engine_ament_cmake_plugins_merge_dedup_prefetch_errors_and_e2e(tmp_path
         output_dir=str(out_dir),
     )
     raw = load_cache_data(
-        (out_dir / 'rolling-extended-cache.json.zst').read_bytes(),
-        filename='rolling-extended-cache.json.zst',
+        (out_dir / 'rolling-extended-cache.json.gz').read_bytes(),
+        filename='rolling-extended-cache.json.gz',
     )
     Draft202012Validator(_load_schema()).validate(raw)
     _assert_all_dict_keys_str(raw)

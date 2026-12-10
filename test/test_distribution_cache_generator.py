@@ -8,7 +8,7 @@ from jsonschema import validate
 import pytest
 import yaml
 
-from rosdistro import compress_zstd, decompress_zstd
+from rosdistro import compress_gzip, decompress_gzip
 from rosdistro.distribution_cache import DistributionCache
 from rosdistro.distribution_cache_generator import (
     generate_distribution_cache,
@@ -361,7 +361,7 @@ def test_cli_build_cache_writes_both_legacy_and_extended_files(
     assert (tmp_path / 'rolling-cache.yaml').exists()
     assert (tmp_path / 'rolling-cache.yaml.gz').exists()
     assert not (tmp_path / 'rolling-extended-cache.json').exists()
-    assert not (tmp_path / 'rolling-extended-cache.json.zst').exists()
+    assert not (tmp_path / 'rolling-extended-cache.json.gz').exists()
 
     # With --config (or --extended), both legacy Format 2 and extended Format 3 cache files are written
     rc = main(['index.yaml', 'rolling', '--config', str(config_file)])
@@ -370,7 +370,7 @@ def test_cli_build_cache_writes_both_legacy_and_extended_files(
     assert (tmp_path / 'rolling-cache.yaml').exists()
     assert (tmp_path / 'rolling-cache.yaml.gz').exists()
     assert (tmp_path / 'rolling-extended-cache.json').exists()
-    assert (tmp_path / 'rolling-extended-cache.json.zst').exists()
+    assert (tmp_path / 'rolling-extended-cache.json.gz').exists()
 
     legacy_loaded = yaml.safe_load((tmp_path / 'rolling-cache.yaml').read_text())
     assert legacy_loaded['version'] == 2
@@ -378,10 +378,10 @@ def test_cli_build_cache_writes_both_legacy_and_extended_files(
     assert legacy_loaded['source_repo_package_xmls'] == {}
 
     ext_loaded = json.loads((tmp_path / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
-    ext_zst_loaded = json.loads(
-        decompress_zstd((tmp_path / 'rolling-extended-cache.json.zst').read_bytes()).decode('utf-8')
+    ext_gz_loaded = json.loads(
+        decompress_gzip((tmp_path / 'rolling-extended-cache.json.gz').read_bytes()).decode('utf-8')
     )
-    assert ext_loaded == ext_zst_loaded
+    assert ext_loaded == ext_gz_loaded
     assert ext_loaded['version'] == 3
     validate(instance=ext_loaded, schema=schema)
     assert ext_loaded['config']['release_package_resources']['LICENSE']['enabled'] is True
@@ -720,7 +720,7 @@ def test_cli_build_cache_writes_each_distro_before_starting_next(tmp_path, monke
                 'distro_a-cache.yaml',
                 'distro_a-cache.yaml.gz',
                 'distro_a-extended-cache.json',
-                'distro_a-extended-cache.json.zst',
+                'distro_a-extended-cache.json.gz',
             ):
                 p = tmp_path / fname
                 distro_a_files_seen_when_b_started[fname] = p.exists()
@@ -749,7 +749,7 @@ def test_cli_build_cache_writes_each_distro_before_starting_next(tmp_path, monke
         'distro_a-cache.yaml': True,
         'distro_a-cache.yaml.gz': True,
         'distro_a-extended-cache.json': True,
-        'distro_a-extended-cache.json.zst': True,
+        'distro_a-extended-cache.json.gz': True,
     }
     assert written_calls == ['distro_a', 'distro_b']
 
@@ -788,14 +788,14 @@ def test_cli_build_cache_preserves_completed_distro_on_crash_and_reuses_on_resta
         'distro_a-cache.yaml',
         'distro_a-cache.yaml.gz',
         'distro_a-extended-cache.json',
-        'distro_a-extended-cache.json.zst',
+        'distro_a-extended-cache.json.gz',
     ):
         assert (tmp_path / fname).exists()
     for fname in (
         'distro_b-cache.yaml',
         'distro_b-cache.yaml.gz',
         'distro_b-extended-cache.json',
-        'distro_b-extended-cache.json.zst',
+        'distro_b-extended-cache.json.gz',
     ):
         assert not (tmp_path / fname).exists()
 
@@ -866,7 +866,7 @@ def test_cli_build_cache_writes_completed_distros_when_another_distro_errors(tmp
         assert (tmp_path / f'{ok_dist}-cache.yaml').exists()
         assert (tmp_path / f'{ok_dist}-cache.yaml.gz').exists()
         assert (tmp_path / f'{ok_dist}-extended-cache.json').exists()
-        assert (tmp_path / f'{ok_dist}-extended-cache.json.zst').exists()
+        assert (tmp_path / f'{ok_dist}-extended-cache.json.gz').exists()
     assert not (tmp_path / 'distro_b-cache.yaml').exists()
     assert not (tmp_path / 'distro_b-extended-cache.json').exists()
 
@@ -957,7 +957,7 @@ def test_cli_build_cache_tolerates_release_package_errors_by_default(tmp_path, m
         'hydro-cache.yaml',
         'hydro-cache.yaml.gz',
         'hydro-extended-cache.json',
-        'hydro-extended-cache.json.zst',
+        'hydro-extended-cache.json.gz',
     ):
         assert (tmp_path / fname).exists()
 
@@ -1524,10 +1524,10 @@ def test_generate_distribution_cache_populates_and_refreshes_metadata(tmp_path):
     assert caches['jazzy'].python_version == 3
 
     ext_data = json.loads((out_dir / 'jazzy-extended-cache.json').read_text(encoding='utf-8'))
-    ext_zst_data = json.loads(
-        decompress_zstd((out_dir / 'jazzy-extended-cache.json.zst').read_bytes()).decode('utf-8')
+    ext_gz_data = json.loads(
+        decompress_gzip((out_dir / 'jazzy-extended-cache.json.gz').read_bytes()).decode('utf-8')
     )
-    assert ext_data == ext_zst_data
+    assert ext_data == ext_gz_data
     validator.validate(ext_data)
     assert ext_data['distribution_type'] == 'ros2'
     assert ext_data['distribution_status'] == 'prerelease'
@@ -1562,10 +1562,10 @@ def test_generate_distribution_cache_populates_and_refreshes_metadata(tmp_path):
         mock_git.return_value.command.assert_not_called()
         assert warm_caches['jazzy'].distribution_status == next_status
         refreshed = json.loads((out_dir / 'jazzy-extended-cache.json').read_text(encoding='utf-8'))
-        refreshed_zst = json.loads(
-            decompress_zstd((out_dir / 'jazzy-extended-cache.json.zst').read_bytes()).decode('utf-8')
+        refreshed_gz = json.loads(
+            decompress_gzip((out_dir / 'jazzy-extended-cache.json.gz').read_bytes()).decode('utf-8')
         )
-        assert refreshed == refreshed_zst
+        assert refreshed == refreshed_gz
         validator.validate(refreshed)
         assert refreshed['distribution_status'] == next_status
 
@@ -1575,7 +1575,7 @@ def test_generate_distribution_cache_populates_and_refreshes_metadata(tmp_path):
         stripped.pop(key, None)
     stripped_bytes = json.dumps(stripped).encode('utf-8')
     (out_dir / 'jazzy-extended-cache.json').write_bytes(stripped_bytes)
-    (out_dir / 'jazzy-extended-cache.json.zst').write_bytes(compress_zstd(stripped_bytes))
+    (out_dir / 'jazzy-extended-cache.json.gz').write_bytes(compress_gzip(stripped_bytes))
 
     with patch('rosdistro.distribution_cache.Git'):
         repopulated = generate_distribution_caches(
@@ -2136,12 +2136,12 @@ def test_format3_schema_package_keys_package_path_and_distribution_file():
             validator.validate(broken)
 
 
-def test_format3_flat_json_and_zstd_roundtrip_and_local_discovery(tmp_path):
+def test_format3_flat_json_and_gzip_roundtrip_and_local_discovery(tmp_path):
     import shutil
     import subprocess
     from jsonschema import Draft202012Validator
     from rosdistro import load_cache_yaml
-    from rosdistro.distribution_cache import ZSTD_WINDOW_LOG
+    from rosdistro.distribution_cache import PIGZ_COMPRESSION_LEVEL
     from rosdistro.distribution_cache_generator import _find_local_cache_file, write_distribution_cache
 
     dist_data = _sample_dist_file_data()
@@ -2174,9 +2174,10 @@ def test_format3_flat_json_and_zstd_roundtrip_and_local_discovery(tmp_path):
     write_distribution_cache('rolling', cache, include_source=True, write_extended=True, output_dir=str(tmp_path))
 
     json_path = tmp_path / 'rolling-extended-cache.json'
-    zst_path = tmp_path / 'rolling-extended-cache.json.zst'
+    gz_path = tmp_path / 'rolling-extended-cache.json.gz'
     assert json_path.exists()
-    assert zst_path.exists()
+    assert gz_path.exists()
+    assert not (tmp_path / 'rolling-extended-cache.json.zst').exists()
     assert not (tmp_path / 'rolling-extended-cache.yaml').exists()
     assert not (tmp_path / 'rolling-extended-cache.yaml.gz').exists()
     assert (tmp_path / 'rolling-cache.yaml').exists()
@@ -2206,19 +2207,14 @@ def test_format3_flat_json_and_zstd_roundtrip_and_local_discovery(tmp_path):
 
     _assert_str_keys(parsed)
 
-    assert ZSTD_WINDOW_LOG == 27
-    zst_bytes = zst_path.read_bytes()
-    assert decompress_zstd(zst_bytes) == ext_json_bytes
-    try:
-        from compression import zstd as stdlib_zstd
-        assert stdlib_zstd.decompress(zst_bytes) == ext_json_bytes
-    except ImportError:
-        import zstandard
-        assert zstandard.get_frame_parameters(zst_bytes).window_size <= (1 << 27)
-        assert zstandard.ZstdDecompressor().decompress(zst_bytes) == ext_json_bytes
-    zstd_cli = shutil.which('zstd')
-    if zstd_cli:
-        cli_out = subprocess.run([zstd_cli, '-d', '-c'], input=zst_bytes, check=True, capture_output=True).stdout
+    assert PIGZ_COMPRESSION_LEVEL == 11
+    gz_bytes = gz_path.read_bytes()
+    assert gz_bytes[:2] == b'\x1f\x8b'
+    assert decompress_gzip(gz_bytes) == ext_json_bytes
+    assert gzip.decompress(gz_bytes) == ext_json_bytes
+    gzip_cli = shutil.which('gzip')
+    if gzip_cli:
+        cli_out = subprocess.run([gzip_cli, '-d', '-c'], input=gz_bytes, check=True, capture_output=True).stdout
         assert cli_out == ext_json_bytes
 
     Draft202012Validator(_load_schema()).validate(parsed)
@@ -2227,16 +2223,77 @@ def test_format3_flat_json_and_zstd_roundtrip_and_local_discovery(tmp_path):
     disc_dir.mkdir()
     (disc_dir / 'demo-extended-cache.yaml').write_text('ignored', encoding='utf-8')
     (disc_dir / 'demo-extended-cache.yaml.gz').write_bytes(b'ignored')
+    (disc_dir / 'demo-extended-cache.json.zst').write_bytes(b'ignored')
     assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) is None
 
     (disc_dir / 'demo-cache.yaml.gz').write_bytes(b'legacy_gz')
     assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) == str(disc_dir / 'demo-cache.yaml.gz')
     (disc_dir / 'demo-cache.yaml').write_text('legacy_yaml', encoding='utf-8')
     assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) == str(disc_dir / 'demo-cache.yaml')
-    (disc_dir / 'demo-extended-cache.json.zst').write_bytes(b'ext_zst')
-    assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) == str(disc_dir / 'demo-extended-cache.json.zst')
+    (disc_dir / 'demo-extended-cache.json.gz').write_bytes(b'ext_gz')
+    assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) == str(disc_dir / 'demo-extended-cache.json.gz')
     (disc_dir / 'demo-extended-cache.json').write_text('{}', encoding='utf-8')
     assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) == str(disc_dir / 'demo-extended-cache.json')
+
+
+def test_compress_gzip_pigz_and_stdlib_fallback(monkeypatch):
+    import subprocess
+    from unittest.mock import Mock
+
+    payload = (b'{"package":"demo","description":"rosdistro gzip compression test"}\n') * 20
+
+    # 1. Explicit stdlib fallback (use_pigz=False) never invokes pigz
+    with patch('rosdistro.distribution_cache.subprocess.run') as mock_run:
+        out = compress_gzip(payload, use_pigz=False)
+        mock_run.assert_not_called()
+        assert decompress_gzip(out) == payload
+
+    # 2. ROSDISTRO_USE_PIGZ=0 disables pigz by default
+    monkeypatch.setenv('ROSDISTRO_USE_PIGZ', '0')
+    with patch('rosdistro.distribution_cache.subprocess.run') as mock_run:
+        out = compress_gzip(payload)
+        mock_run.assert_not_called()
+        assert decompress_gzip(out) == payload
+    monkeypatch.delenv('ROSDISTRO_USE_PIGZ', raising=False)
+
+    # 3. Missing pigz binary falls back cleanly to stdlib gzip
+    with patch('rosdistro.distribution_cache.shutil.which', return_value=None), \
+            patch('rosdistro.distribution_cache.subprocess.run') as mock_run:
+        out = compress_gzip(payload)
+        mock_run.assert_not_called()
+        assert decompress_gzip(out) == payload
+
+    # 4. Failing pigz invocation (non-zero exit or OSError) falls back cleanly to stdlib gzip
+    with patch('rosdistro.distribution_cache.shutil.which', return_value='/usr/bin/pigz'), \
+            patch('rosdistro.distribution_cache.subprocess.run', return_value=Mock(returncode=1, stdout=b'', stderr=b'bad flag')):
+        out = compress_gzip(payload)
+        assert decompress_gzip(out) == payload
+
+    with patch('rosdistro.distribution_cache.shutil.which', return_value='/usr/bin/pigz'), \
+            patch('rosdistro.distribution_cache.subprocess.run', side_effect=OSError('boom')):
+        out = compress_gzip(payload)
+        assert decompress_gzip(out) == payload
+
+    # 5. When pigz is present, invokes pigz -11 -n -c and produces valid gzip output
+    expected_gz = gzip.compress(payload, compresslevel=9)
+    with patch('rosdistro.distribution_cache.shutil.which', return_value='/usr/bin/pigz'), \
+            patch('rosdistro.distribution_cache.subprocess.run', return_value=Mock(returncode=0, stdout=expected_gz, stderr=b'')) as mock_run:
+        out = compress_gzip(payload)
+        assert out == expected_gz
+        mock_run.assert_called_once_with(
+            ['/usr/bin/pigz', '-11', '-n', '-c'],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+    # 6. If real pigz is installed on this host, verify live pigz -11 round-trip
+    import shutil
+    if shutil.which('pigz'):
+        live_out = compress_gzip(payload, use_pigz=True)
+        assert live_out[:2] == b'\x1f\x8b'
+        assert gzip.decompress(live_out) == payload
 
 
 

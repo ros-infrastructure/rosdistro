@@ -34,9 +34,10 @@
 import copy
 import datetime
 import gzip
-import io
 import json
 import os
+import shutil
+import subprocess
 import threading
 import time
 
@@ -103,51 +104,66 @@ def load_cache_yaml(yaml_str):
     return yaml.load(yaml_str, Loader=_LegacyCacheSafeLoader)
 
 
-ZSTD_WINDOW_LOG = 27
+PIGZ_COMPRESSION_LEVEL = 11
 
 
-def compress_zstd(data, level=3):
-    """Compress *data* (bytes or UTF-8 str) into a zstd frame with LDM enabled."""
+def _pigz_enabled():
+    raw = os.getenv('ROSDISTRO_USE_PIGZ')
+    if raw is None or raw == '':
+        return True
+    return raw.strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def compress_gzip(data, level=9, use_pigz=None, pigz_level=PIGZ_COMPRESSION_LEVEL):
+    """Compress *data* (bytes or UTF-8 str) into a standard gzip stream.
+
+    When *use_pigz* is enabled (default: True unless ``ROSDISTRO_USE_PIGZ`` is
+    falsey) and ``pigz`` is found on ``PATH``, runs ``pigz -<pigz_level>``
+    (default ``-11``, Zopfli) for extra compression while producing standard
+    RFC 1952 ``.gz`` output. Falls back seamlessly to stdlib ``gzip`` when
+    ``pigz`` is unavailable or fails.
+    """
     if isinstance(data, str):
         data = data.encode('utf-8')
-    try:
-        from compression import zstd
-        cp = zstd.CompressionParameter
-        options = {
-            cp.compression_level: level,
-            cp.enable_long_distance_matching: 1,
-            cp.window_log: ZSTD_WINDOW_LOG,
-        }
-        return zstd.compress(data, options=options)
-    except ImportError:
-        import zstandard
-        params = zstandard.ZstdCompressionParameters.from_level(
-            level, enable_ldm=True, window_log=ZSTD_WINDOW_LOG
-        )
-        return zstandard.ZstdCompressor(compression_params=params).compress(data)
+    should_use_pigz = _pigz_enabled() if use_pigz is None else bool(use_pigz)
+    if should_use_pigz:
+        pigz_bin = shutil.which('pigz')
+        if pigz_bin:
+            try:
+                proc = subprocess.run(
+                    [pigz_bin, '-%d' % int(pigz_level), '-n', '-c'],
+                    input=data,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    return proc.stdout
+                err_msg = proc.stderr.decode('utf-8', errors='replace').strip() if proc.stderr else ''
+                logger.warning(
+                    'pigz -%d failed (exit=%d%s); falling back to Python gzip',
+                    int(pigz_level),
+                    proc.returncode,
+                    (': ' + err_msg) if err_msg else '',
+                )
+            except (OSError, ValueError) as e:
+                logger.warning('pigz execution failed (%s); falling back to Python gzip', e)
+    return gzip.compress(data, compresslevel=level)
 
 
-def decompress_zstd(data):
-    """Decompress zstd *data* (single-shot or streaming frames) into bytes."""
-    try:
-        from compression import zstd
-        return zstd.decompress(data)
-    except ImportError:
-        import zstandard
-        with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data)) as reader:
-            return reader.read()
+def decompress_gzip(data):
+    """Decompress gzip *data* into bytes."""
+    return gzip.decompress(data)
 
 
 def load_cache_data(payload, filename=None):
-    """Load a distribution cache payload from JSON, zstd JSON, YAML, or gzip YAML."""
+    """Load a distribution cache payload from JSON, gzip JSON, YAML, or gzip YAML."""
     fname = filename.lower() if filename else ''
     if isinstance(payload, bytes):
-        if fname.endswith('.zst'):
-            payload = decompress_zstd(payload)
-        elif fname.endswith('.gz'):
-            payload = gzip.decompress(payload)
+        if fname.endswith('.gz') or (not fname and payload[:2] == b'\x1f\x8b'):
+            payload = decompress_gzip(payload)
         payload = payload.decode('utf-8')
-    if fname.endswith('.json') or fname.endswith('.json.zst'):
+    if fname.endswith('.json') or fname.endswith('.json.gz'):
         return json.loads(payload)
     if fname.endswith('.yaml') or fname.endswith('.yaml.gz'):
         return load_cache_yaml(payload)

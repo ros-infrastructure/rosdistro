@@ -67,7 +67,7 @@ def test_build_cache_e2e_local_interface_definitions(tmp_path, monkeypatch):
     from rosdistro import (
         CacheConfig,
         ResourceNotCrawledError,
-        decompress_zstd,
+        decompress_gzip,
         get_cached_distribution,
         get_index,
     )
@@ -161,10 +161,10 @@ def test_build_cache_e2e_local_interface_definitions(tmp_path, monkeypatch):
         config='extended', output_dir=str(out_dir),
     )
     ext_json = json.loads((out_dir / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
-    ext_zst_json = json.loads(
-        decompress_zstd((out_dir / 'rolling-extended-cache.json.zst').read_bytes()).decode('utf-8')
+    ext_gz_json = json.loads(
+        decompress_gzip((out_dir / 'rolling-extended-cache.json.gz').read_bytes()).decode('utf-8')
     )
-    assert ext_json == ext_zst_json
+    assert ext_json == ext_gz_json
 
     schema = json.loads(pkgutil.get_data('rosdistro', 'rosdistro_cache_3.schema.json').decode('utf-8'))
     Draft202012Validator(schema).validate(ext_json)
@@ -287,10 +287,10 @@ def test_build_cache_e2e_standalone_offline_metadata_and_status_refresh(tmp_path
             output_dir=str(out_dir),
         )
 
-        # Load strictly from kilted-extended-cache.json.zst without any Index
+        # Load strictly from kilted-extended-cache.json.gz without any Index
         raw_data = load_cache_data(
-            (out_dir / 'kilted-extended-cache.json.zst').read_bytes(),
-            filename='kilted-extended-cache.json.zst',
+            (out_dir / 'kilted-extended-cache.json.gz').read_bytes(),
+            filename='kilted-extended-cache.json.gz',
         )
         validator.validate(raw_data)
 
@@ -413,11 +413,11 @@ def test_build_cache_e2e_structured_truncation_and_warm_rebuild(tmp_path, monkey
         ext_text = (out_dir / 'rolling-extended-cache.json').read_text(encoding='utf-8')
         assert 'Truncated content' not in ext_text
         raw_data = load_cache_data(ext_text, filename='rolling-extended-cache.json')
-        zst_data = load_cache_data(
-            (out_dir / 'rolling-extended-cache.json.zst').read_bytes(),
-            filename='rolling-extended-cache.json.zst',
+        gz_data = load_cache_data(
+            (out_dir / 'rolling-extended-cache.json.gz').read_bytes(),
+            filename='rolling-extended-cache.json.gz',
         )
-        assert raw_data == zst_data
+        assert raw_data == gz_data
         validator.validate(raw_data)
 
         repo_data = raw_data['source_repo_resources']['doc_repo']

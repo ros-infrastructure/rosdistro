@@ -31,13 +31,8 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-import gzip
 import logging
 import os
-try:
-    from cStringIO import StringIO
-except ImportError:
-    from io import BytesIO as StringIO
 try:
     from urllib.parse import urlparse
 except ImportError:
@@ -80,8 +75,8 @@ from .distribution_cache import (  # noqa
     MINIMAL_CACHE_CONFIG,
     ResourceNotCrawledError,
     _build_package_condition_context,
-    compress_zstd,
-    decompress_zstd,
+    compress_gzip,
+    decompress_gzip,
     load_cache_data,
     load_cache_yaml,
 )
@@ -235,18 +230,10 @@ def get_distribution_cache_string(index, dist_name, extended=False):
     url_path = urlparse(url).path
     if url_path.endswith('.json') or url_path.endswith('.yaml'):
         cache_str = load_url(url)
-    elif url_path.endswith('.json.zst'):
-        cache_str = decompress_zstd(load_url(url, skip_decode=True)).decode('utf-8')
-    elif url_path.endswith('.yaml.gz'):
-        yaml_gz_str = load_url(url, skip_decode=True)
-        yaml_gz_stream = StringIO(yaml_gz_str)
-        f = gzip.GzipFile(fileobj=yaml_gz_stream, mode='rb')
-        cache_str = f.read()
-        f.close()
-        if not isinstance(cache_str, str):
-            cache_str = cache_str.decode('utf-8')
+    elif url_path.endswith('.json.gz') or url_path.endswith('.yaml.gz'):
+        cache_str = decompress_gzip(load_url(url, skip_decode=True)).decode('utf-8')
     else:
-        raise NotImplementedError('The url of the cache must end with ".json", ".json.zst", ".yaml", or ".yaml.gz"')
+        raise NotImplementedError('The url of the cache must end with ".json", ".json.gz", ".yaml", or ".yaml.gz"')
     return cache_str
 
 

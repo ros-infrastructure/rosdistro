@@ -16,7 +16,7 @@ from rosdistro import (
     CacheConfig,
     DistributionCache,
     ResourceNotCrawledError,
-    compress_zstd,
+    compress_gzip,
     get_index,
 )
 from rosdistro.cli.rosdistro_build_cache import main as build_cache_main
@@ -96,7 +96,7 @@ def _make_source_repo_cache(
     return rc
 
 
-def _write_extended_cache_zst(path, cache):
+def _write_extended_cache_gz(path, cache):
     raw = json.dumps(
         cache.get_data(version=3),
         separators=(',', ':'),
@@ -104,7 +104,7 @@ def _write_extended_cache_zst(path, cache):
         ensure_ascii=False,
         allow_nan=False,
     ).encode('utf-8')
-    path.write_bytes(compress_zstd(raw))
+    path.write_bytes(compress_gzip(raw))
 
 
 def _write_legacy_cache_gz(path, cache, include_source=False):
@@ -192,7 +192,7 @@ def test_merge_release_resources_local_remote_and_both_outdated(tmp_path, monkey
         'version': '1.0.0-1', 'package.xml': _pkg_xml('pkg_both_stale', '1.0.0'),
         'README.md': '# old local', 'CHANGELOG.rst': None,
     }
-    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', local_cache)
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', local_cache)
 
     remote_cache = DistributionCache(
         'rolling',
@@ -215,8 +215,8 @@ def test_merge_release_resources_local_remote_and_both_outdated(tmp_path, monkey
         'version': '1.0.0-1', 'package.xml': _pkg_xml('pkg_new_in_remote', '1.0.0'),
         'README.md': '# new remote README', 'CHANGELOG.rst': 'remote changelog',
     }
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, remote_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_cache)
 
     dist_dir = tmp_path / 'rolling'
     dist_dir.mkdir()
@@ -226,7 +226,7 @@ def test_merge_release_resources_local_remote_and_both_outdated(tmp_path, monkey
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
             'distribution_type': 'ros2',
             'distribution_status': 'rolling',
             'python_version': 3,
@@ -318,13 +318,13 @@ def test_merge_release_per_resource_v2_v3_truncation_and_max_lines(tmp_path, mon
         'README.md': '# old remote',
         'CHANGELOG.rst': None,
     }
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, remote_v3)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_v3)
 
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
         },
     })
 
@@ -369,7 +369,7 @@ def test_merge_release_per_resource_v2_v3_truncation_and_max_lines(tmp_path, mon
     }
     set_truncation_entry(pkg_a_50, 'README.md', meta_50)
     local_50.release_resources['pkg_a'] = pkg_a_50
-    _write_extended_cache_zst(local_dir_2 / 'rolling-extended-cache.json.zst', local_50)
+    _write_extended_cache_gz(local_dir_2 / 'rolling-extended-cache.json.gz', local_50)
 
     (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
         'type': 'distribution', 'version': 2, 'repositories': {'repo_a': repos['repo_a']},
@@ -407,7 +407,7 @@ def test_merge_release_per_resource_v2_v3_truncation_and_max_lines(tmp_path, mon
         'version': '1.9.0-1', 'package.xml': _pkg_xml('pkg_b', '1.9.0'),
         'README.md': '# old local', 'CHANGELOG.rst': None,
     }
-    _write_extended_cache_zst(local_dir_3 / 'rolling-extended-cache.json.zst', local_ext)
+    _write_extended_cache_gz(local_dir_3 / 'rolling-extended-cache.json.gz', local_ext)
 
     remote_legacy = DistributionCache(
         'rolling',
@@ -502,9 +502,9 @@ def test_merge_source_repos_ttl_freshness_and_cross_timezone_timestamps(tmp_path
         '8' * 40, pkg_name='p4', readme='# older remote', last_update_time=ts_45m_utc
     )
 
-    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', local_cache)
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, remote_cache)
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', local_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_cache)
 
     dist_dir = tmp_path / 'rolling'
     dist_dir.mkdir()
@@ -512,7 +512,7 @@ def test_merge_source_repos_ttl_freshness_and_cross_timezone_timestamps(tmp_path
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
         },
     })
 
@@ -578,9 +578,9 @@ def test_merge_source_repos_both_expired_single_ls_remote_and_min_update_delta_z
         sha_a, pkg_name='p3', stars=99, last_update_time=expired_newer
     )
 
-    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', local_cache)
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, remote_cache)
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', local_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_cache)
 
     dist_dir = tmp_path / 'rolling'
     dist_dir.mkdir()
@@ -588,7 +588,7 @@ def test_merge_source_repos_both_expired_single_ls_remote_and_min_update_delta_z
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
         },
     })
 
@@ -637,8 +637,8 @@ def test_merge_source_repos_both_expired_single_ls_remote_and_min_update_delta_z
         rc.set_last_update_time(fresh_ts)
     for rc in remote_cache.source_repo_resources.values():
         rc.set_last_update_time(fresh_ts)
-    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', local_cache)
-    _write_extended_cache_zst(remote_zst, remote_cache)
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', local_cache)
+    _write_extended_cache_gz(remote_gz, remote_cache)
 
     ls_remote_calls.clear()
     src_calls.clear()
@@ -865,9 +865,9 @@ def test_merge_failed_source_repos_rules(tmp_path, monkeypatch):
         error='newer remote error', failed_at=fresh_newer,
     )
 
-    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', local_cache)
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, remote_cache)
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', local_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_cache)
 
     dist_dir = tmp_path / 'rolling'
     dist_dir.mkdir()
@@ -875,7 +875,7 @@ def test_merge_failed_source_repos_rules(tmp_path, monkeypatch):
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
         },
     })
 
@@ -983,7 +983,7 @@ def test_merge_rosdep_resources_apt_pip_url_forms_and_mirror_isolation(tmp_path,
             },
         },
     }
-    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', local_cache)
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', local_cache)
 
     remote_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=remote_cfg)
     remote_cache.rosdep_resources = {
@@ -1018,13 +1018,13 @@ def test_merge_rosdep_resources_apt_pip_url_forms_and_mirror_isolation(tmp_path,
             },
         },
     }
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, remote_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_cache)
 
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
         },
     })
 
@@ -1175,18 +1175,18 @@ def test_cli_flags_error_recovery_and_same_file_detection(tmp_path, monkeypatch,
     remote_cache.source_repo_resources['my_repo'] = _make_source_repo_cache(
         sha_new, pkg_name='my_pkg', last_update_time=fresh
     )
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, remote_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_cache)
 
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
         },
     })
 
     # 1. --ignore-remote ignores remote cache and fetches from providers
-    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', local_cache)
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', local_cache)
     rel_calls, src_calls = [], []
 
     def fake_rel(_d, _r, pkg, fp='package.xml'):
@@ -1210,7 +1210,7 @@ def test_cli_flags_error_recovery_and_same_file_detection(tmp_path, monkeypatch,
 
     # 2. Corrupt local cache recovers cleanly from remote cache (0 provider calls!)
     (local_dir / 'rolling-extended-cache.json').unlink(missing_ok=True)
-    (local_dir / 'rolling-extended-cache.json.zst').write_bytes(b'corrupt zstd payload')
+    (local_dir / 'rolling-extended-cache.json.gz').write_bytes(b'corrupt gzip payload')
     rel_calls.clear()
     src_calls.clear()
     with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]), \
@@ -1229,7 +1229,7 @@ def test_cli_flags_error_recovery_and_same_file_detection(tmp_path, monkeypatch,
     bad_index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['rolling/distribution.yaml'],
-            'extended_distribution_cache': 'https://example.invalid/rolling-extended-cache.json.zst',
+            'extended_distribution_cache': 'https://example.invalid/rolling-extended-cache.json.gz',
         },
     }, filename='bad-index-v4.yaml')
     with patch('rosdistro.distribution_cache_generator.get_distribution_cache', side_effect=URLError('offline')), \
@@ -1272,7 +1272,7 @@ def test_cli_flags_error_recovery_and_same_file_detection(tmp_path, monkeypatch,
 
     # 6. --ignore-local ignores local file on disk and uses remote cache only
     capsys.readouterr()
-    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', local_cache)
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', local_cache)
     (local_dir / 'rolling-extended-cache.json').unlink(missing_ok=True)
     rel_calls.clear()
     src_calls.clear()
@@ -1327,7 +1327,7 @@ def test_multi_distro_merge_with_neighbor_pool_and_shared_known_refs(tmp_path, m
     local_a.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         old_sha, pkg_name='shared_pkg', last_update_time=expired
     )
-    _write_extended_cache_zst(local_dir / 'distro_a-extended-cache.json.zst', local_a)
+    _write_extended_cache_gz(local_dir / 'distro_a-extended-cache.json.gz', local_a)
 
     remote_a = DistributionCache('distro_a', distribution_file_data=dist_data, config=cfg)
     remote_a.release_resources['neighbor_pkg'] = {
@@ -1339,8 +1339,8 @@ def test_multi_distro_merge_with_neighbor_pool_and_shared_known_refs(tmp_path, m
     remote_a.source_repo_resources['neighbor_only_repo'] = _make_source_repo_cache(
         extra_sha, pkg_name='neighbor_pkg', last_update_time=fresh
     )
-    remote_a_zst = remote_dir / 'distro_a-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_a_zst, remote_a)
+    remote_a_gz = remote_dir / 'distro_a-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_a_gz, remote_a)
 
     # distro_b: local has TTL-fresh STALE old_sha for shared_repo; remote has expired new_sha;
     # neither local_b nor remote_b has neighbor_only_repo (must copy from distro_a via neighbor_pool!)
@@ -1348,23 +1348,23 @@ def test_multi_distro_merge_with_neighbor_pool_and_shared_known_refs(tmp_path, m
     local_b.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         old_sha, pkg_name='shared_pkg', last_update_time=fresh
     )
-    _write_extended_cache_zst(local_dir / 'distro_b-extended-cache.json.zst', local_b)
+    _write_extended_cache_gz(local_dir / 'distro_b-extended-cache.json.gz', local_b)
 
     remote_b = DistributionCache('distro_b', distribution_file_data=dist_data, config=cfg)
     remote_b.source_repo_resources['shared_repo'] = _make_source_repo_cache(
         new_sha, pkg_name='shared_pkg', last_update_time=expired
     )
-    remote_b_zst = remote_dir / 'distro_b-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_b_zst, remote_b)
+    remote_b_gz = remote_dir / 'distro_b-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_b_gz, remote_b)
 
     index_path = _write_index(tmp_path, {
         'distro_a': {
             'distribution': ['distro_a/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_a_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_a_gz)),
         },
         'distro_b': {
             'distribution': ['distro_b/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_b_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_b_gz)),
         },
     })
 
@@ -1546,7 +1546,7 @@ def test_cache_only_merges_local_and_remote_without_any_upstream_queries(tmp_pat
             },
         },
     }
-    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', local_cache)
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', local_cache)
 
     # Remote cache (newer overall: latest ts = t_1h, still expired for min_update_delta=0!)
     remote_cache = DistributionCache('rolling', distribution_file_data=remote_dist_data, config=cfg)
@@ -1604,14 +1604,14 @@ def test_cache_only_merges_local_and_remote_without_any_upstream_queries(tmp_pat
             },
         },
     }
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, remote_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_cache)
 
     # Point distribution.yaml at an unreachable URL to prove cache-only never fetches it
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['https://example.invalid/rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
             'distribution_type': 'ros2',
             'distribution_status': 'rolling',
             'python_version': 3,
@@ -1684,7 +1684,7 @@ def test_cache_only_merges_local_and_remote_without_any_upstream_queries(tmp_pat
     # Schema validation on written extended cache
     ext_json_path = local_dir / 'rolling-extended-cache.json'
     assert ext_json_path.exists()
-    assert (local_dir / 'rolling-extended-cache.json.zst').exists()
+    assert (local_dir / 'rolling-extended-cache.json.gz').exists()
     assert (local_dir / 'rolling-cache.yaml.gz').exists()
     validator.validate(json.loads(ext_json_path.read_text(encoding='utf-8')))
 
@@ -1723,13 +1723,13 @@ def test_cache_only_single_cache_remote_pull_and_local_only_cli(tmp_path, monkey
     remote_cache.source_repo_resources['my_repo'] = _make_source_repo_cache(
         sha_remote, pkg_name='my_pkg', last_update_time=expired
     )
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, remote_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_cache)
 
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['https://example.invalid/rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
         },
     })
 
@@ -1742,7 +1742,7 @@ def test_cache_only_single_cache_remote_pull_and_local_only_cli(tmp_path, monkey
     assert not rc
     mock_git.return_value.command.assert_not_called()
     assert (local_dir / 'rolling-extended-cache.json').exists()
-    assert (local_dir / 'rolling-extended-cache.json.zst').exists()
+    assert (local_dir / 'rolling-extended-cache.json.gz').exists()
     assert (local_dir / 'rolling-cache.yaml.gz').exists()
     reloaded = json.loads((local_dir / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
     assert reloaded['source_repo_resources']['my_repo']['_ref'] == sha_remote
@@ -1788,13 +1788,13 @@ def test_cache_only_preserves_older_cache_config_without_wiping_source_data(tmp_
     rc_entry.add('my_pkg', 'my_pkg', _pkg_xml('my_pkg'), 'package.xml')
     rc_entry.set_last_update_time(expired)
     remote_cache.source_repo_resources['my_repo'] = rc_entry
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, remote_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_cache)
 
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['https://example.invalid/rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
         },
     })
 
@@ -1851,13 +1851,13 @@ def test_cache_only_mixed_v2_v3_and_error_handling(tmp_path, monkeypatch, capsys
 
     # 1. Local v2 + Remote v3 -> merged keeps both pkg_a and pkg_b + source repo
     _write_legacy_cache_gz(local_dir / 'rolling-cache.yaml.gz', v2_cache)
-    remote_zst = remote_dir / 'rolling-extended-cache.json.zst'
-    _write_extended_cache_zst(remote_zst, v3_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, v3_cache)
 
     index_path = _write_index(tmp_path, {
         'rolling': {
             'distribution': ['https://example.invalid/rolling/distribution.yaml'],
-            'extended_distribution_cache': path_to_url(str(remote_zst)),
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
         },
         'missing_distro': {
             'distribution': ['https://example.invalid/missing/distribution.yaml'],
@@ -1876,7 +1876,7 @@ def test_cache_only_mixed_v2_v3_and_error_handling(tmp_path, monkeypatch, capsys
     remote_v2_dir.mkdir()
     remote_v2_gz = remote_v2_dir / 'rolling-cache.yaml.gz'
     _write_legacy_cache_gz(remote_v2_gz, v2_cache)
-    _write_extended_cache_zst(local_dir / 'rolling-extended-cache.json.zst', v3_cache)
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', v3_cache)
     (local_dir / 'rolling-extended-cache.json').unlink(missing_ok=True)
     v2_remote_index = _write_index(tmp_path, {
         'rolling': {
@@ -1910,7 +1910,7 @@ def test_cache_only_mixed_v2_v3_and_error_handling(tmp_path, monkeypatch, capsys
         generate_distribution_caches(
             index_path, dist_names=['rolling', 'missing_distro'], cache_only=True, output_dir=str(out_dir)
         )
-    assert (out_dir / 'rolling-extended-cache.json.zst').exists()
+    assert (out_dir / 'rolling-extended-cache.json.gz').exists()
     assert not (out_dir / 'missing_distro-cache.yaml').exists()
     assert not (out_dir / 'missing_distro-extended-cache.json').exists()
     assert build_cache_main([index_path, 'missing_distro', '--cache-only']) == 1

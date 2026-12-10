@@ -74,8 +74,7 @@ from .distribution_cache import (
     _is_source_entry_complete,
     _run_parallel,
     _utc_now,
-    compress_zstd,
-    decompress_zstd,
+    compress_gzip,
     load_cache_data,
     resolve_git_remote_ref,
 )
@@ -117,7 +116,7 @@ def _resolve_max_workers(max_workers):
 def _find_local_cache_file(dist_name, cache_dir=None):
     for filename in (
         '%s-extended-cache.json' % dist_name,
-        '%s-extended-cache.json.zst' % dist_name,
+        '%s-extended-cache.json.gz' % dist_name,
         '%s-cache.yaml' % dist_name,
         '%s-cache.yaml.gz' % dist_name,
     ):
@@ -131,18 +130,14 @@ def _load_local_cache_file(dist_name, path=None):
     candidate = path if path is not None else _find_local_cache_file(dist_name)
     if candidate is None:
         return None, None
-    if candidate.endswith('.zst'):
-        with trace_operation('zstd:read', target=candidate):
-            with open(candidate, 'rb') as f:
-                payload = decompress_zstd(f.read()).decode('utf-8')
-    elif candidate.endswith('.gz'):
+    if candidate.endswith('.gz'):
         with trace_operation('gzip:read', target=candidate):
             with gzip.open(candidate, 'rb') as f:
                 payload = f.read().decode('utf-8')
     else:
         with open(candidate, 'r', encoding='utf-8') as f:
             payload = f.read()
-    load_op = 'json:load' if (candidate.endswith('.json') or candidate.endswith('.json.zst')) else 'yaml:load'
+    load_op = 'json:load' if (candidate.endswith('.json') or candidate.endswith('.json.gz')) else 'yaml:load'
     with trace_operation(load_op, target=candidate):
         data = load_cache_data(payload, filename=candidate)
     return DistributionCache(dist_name, data), candidate
@@ -1432,11 +1427,7 @@ def _write_cache_file(dist_name, filename, target_path, fetch_type, data_bytes, 
     ) as wspan:
         if compression == 'gzip':
             with trace_operation('gzip:write', target=filename):
-                with gzip.open(target_path, 'wb') as f:
-                    f.write(data_bytes)
-        elif compression == 'zstd':
-            with trace_operation('zstd:write', target=filename):
-                compressed_bytes = compress_zstd(data_bytes)
+                compressed_bytes = compress_gzip(data_bytes)
                 with open(target_path, 'wb') as f:
                     f.write(compressed_bytes)
         else:
@@ -1497,10 +1488,10 @@ def write_distribution_cache(
                 dist_name, extended_json_name, _target(extended_json_name),
                 'extended_json', extended_data, compression=None,
             )
-            extended_zstd_name = '%s-extended-cache.json.zst' % dist_name
+            extended_gz_name = '%s-extended-cache.json.gz' % dist_name
             _write_cache_file(
-                dist_name, extended_zstd_name, _target(extended_zstd_name),
-                'extended_zstd', extended_data, compression='zstd',
+                dist_name, extended_gz_name, _target(extended_gz_name),
+                'extended_gzip', extended_data, compression='gzip',
             )
 
 
