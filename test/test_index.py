@@ -201,15 +201,21 @@ def test_derive_extended_cache_url_and_json_gzip_loading(tmp_path):
         'type': 'cache',
         'version': 3,
         'name': 'rolling',
+        'generated_at': '2026-12-09T12:00:00Z',
         'config': {'release_package_resources': {'package.xml': {'enabled': True}}},
-        'distribution_file': dist_data,
-        'release_resources': {
-            'my_pkg': {
-                'version': '1.0.0-1',
-                'package.xml': '<package format="2"><name>my_pkg</name><version>1.0.0</version></package>',
+        'repositories': {
+            'pkg_repo': {
+                'distribution': dist_data['repositories']['pkg_repo'],
+                'packages': {
+                    'my_pkg': {
+                        'release': {
+                            'version': '1.0.0-1',
+                            'package.xml': '<package format="2"><name>my_pkg</name><version>1.0.0</version></package>',
+                        },
+                    },
+                },
             },
         },
-        'source_repo_resources': {},
     }
     raw_json = json.dumps(cache_payload, separators=(',', ':'), sort_keys=True, ensure_ascii=False)
     (tmp_path / 'rolling-extended-cache.json').write_text(raw_json, encoding='utf-8')

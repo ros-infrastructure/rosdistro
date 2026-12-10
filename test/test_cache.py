@@ -231,25 +231,27 @@ def test_distribution_cache_dual_v2_and_v3_export():
     v3_data = cache.get_data(version=3)
     assert v3_data['version'] == 3
     assert v3_data['config'] == CacheConfig.extended().to_dict()
-    assert v3_data['release_resources']['bar_repo']['README.md'] == '# bar_repo'
-    assert v3_data['release_resources']['bar_repo']['CHANGELOG.rst'] is None
-    assert v3_data['source_repo_resources']['bar_repo']['_stars'] == 12
-    assert v3_data['source_repo_resources']['bar_repo']['_last_commit_time'] == '2026-03-01T12:00:00Z'
-    assert v3_data['source_repo_resources']['bar_repo']['_contributing'] == '# Contributing'
-    assert v3_data['source_repo_resources']['bar_repo']['_readme'] == '# Repo Root README'
-    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['package_path'] == 'src/bar_repo'
-    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['launch_files'] == ['launch/demo.launch.py']
-    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['msg_files'] == ['msg/Bar.msg']
-    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['srv_files'] == ['srv/GetBar.srv']
-    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['action_files'] == ['action/DoBar.action']
-    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['msg_definitions'] == {
+    bar_entry = v3_data['repositories']['bar_repo']
+    assert bar_entry['packages']['bar_repo']['release']['README.md'] == '# bar_repo'
+    assert bar_entry['packages']['bar_repo']['release']['CHANGELOG.rst'] is None
+    assert bar_entry['metadata']['stars'] == 12
+    assert bar_entry['metadata']['last_commit_time'] == '2026-03-01T12:00:00Z'
+    assert bar_entry['metadata']['contributing'] == '# Contributing'
+    assert bar_entry['metadata']['readme'] == '# Repo Root README'
+    bar_src = bar_entry['packages']['bar_repo']['source']
+    assert bar_src['package_path'] == 'src/bar_repo'
+    assert bar_src['launch_files'] == ['launch/demo.launch.py']
+    assert bar_src['msg_files'] == ['msg/Bar.msg']
+    assert bar_src['srv_files'] == ['srv/GetBar.srv']
+    assert bar_src['action_files'] == ['action/DoBar.action']
+    assert bar_src['msg_definitions'] == {
         'msg/Bar.msg': 'int32 bar',
         'msg/sub/Zed.msg': 'int32 z',
     }
-    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['srv_definitions'] == {
+    assert bar_src['srv_definitions'] == {
         'srv/GetBar.srv': '---\nint32 bar',
     }
-    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['action_definitions'] == {
+    assert bar_src['action_definitions'] == {
         'action/DoBar.action': 'int32 goal\n---\nbool ok\n---\nfloat32 pct',
     }
 
@@ -430,12 +432,12 @@ def test_package_path_posix_normalization():
     assert dist.get_source_resource('bar_repo', 'package_path') == 'core/bar_repo'
 
     v3_data = cache.get_data(version=3)
-    assert v3_data['source_repo_resources']['bar_repo']['bar_repo']['package_path'] == 'core/bar_repo'
+    assert v3_data['repositories']['bar_repo']['packages']['bar_repo']['source']['package_path'] == 'core/bar_repo'
     v2_data = cache.get_legacy_data(include_source=True)
     assert v2_data['source_repo_package_xmls']['bar_repo']['bar_repo'] == ['core/bar_repo', bar_xml]
 
     reloaded_v3 = json.loads(json.dumps(v3_data, allow_nan=False))
-    assert reloaded_v3['source_repo_resources']['bar_repo']['bar_repo']['package_path'] == 'core/bar_repo'
+    assert reloaded_v3['repositories']['bar_repo']['packages']['bar_repo']['source']['package_path'] == 'core/bar_repo'
 
 
 def test_load_cache_yaml_legacy_python2_string_tags():
@@ -848,7 +850,7 @@ def test_truncation_metadata_schema_accessors_v2_isolation_and_distribution_help
     assert 'truncation' not in inferred_cfg.source_repo_metadata
     assert '_truncation' not in inferred_cfg.source_repo_metadata
 
-    # Draft 2020-12 rejects malformed _truncation on both package_resources and repository_resources
+    # Draft 2020-12 rejects malformed truncation on release, source package, and repository metadata
     bad_maps = [
         None,
         'not-a-dict',
@@ -860,17 +862,17 @@ def test_truncation_metadata_schema_accessors_v2_isolation_and_distribution_help
     ]
     for bad_map in bad_maps:
         broken_rel = copy.deepcopy(reloaded)
-        broken_rel['release_resources']['bar_repo']['_truncation'] = bad_map
+        broken_rel['repositories']['bar_repo']['packages']['bar_repo']['release']['truncation'] = bad_map
         with pytest.raises(ValidationError):
             validator.validate(broken_rel)
 
         broken_src_pkg = copy.deepcopy(reloaded)
-        broken_src_pkg['source_repo_resources']['bar_repo']['bar_repo']['_truncation'] = bad_map
+        broken_src_pkg['repositories']['bar_repo']['packages']['bar_repo']['source']['truncation'] = bad_map
         with pytest.raises(ValidationError):
             validator.validate(broken_src_pkg)
 
         broken_src_repo = copy.deepcopy(reloaded)
-        broken_src_repo['source_repo_resources']['bar_repo']['_truncation'] = bad_map
+        broken_src_repo['repositories']['bar_repo']['metadata']['truncation'] = bad_map
         with pytest.raises(ValidationError):
             validator.validate(broken_src_repo)
 

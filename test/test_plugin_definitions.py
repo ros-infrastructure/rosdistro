@@ -227,7 +227,7 @@ def test_plugin_definitions_schema_validation_v2_isolation_and_json_roundtrip():
 
     for empty_val in ({}, None):
         variant = copy.deepcopy(reloaded)
-        variant['source_repo_resources']['my_repo']['my_pkg']['plugin_definitions'] = empty_val
+        variant['repositories']['my_repo']['packages']['my_pkg']['source']['plugin_definitions'] = empty_val
         validator.validate(variant)
 
     # V2 legacy cache MUST NOT emit plugin_definitions
@@ -240,7 +240,7 @@ def test_plugin_definitions_schema_validation_v2_isolation_and_json_roundtrip():
 
     for bad_plugin in ('str', ['a.xml'], 42, {'a.xml': 123}, {'a.xml': ['xml']}):
         broken = copy.deepcopy(reloaded)
-        broken['source_repo_resources']['my_repo']['my_pkg']['plugin_definitions'] = bad_plugin
+        broken['repositories']['my_repo']['packages']['my_pkg']['source']['plugin_definitions'] = bad_plugin
         with pytest.raises(ValidationError):
             validator.validate(broken)
 
@@ -597,21 +597,24 @@ def test_plugin_definitions_warm_cache_upgrade_require_crawled_and_yaml_aliasing
         'type': 'cache',
         'version': 3,
         'name': 'rolling',
+        'generated_at': '2026-12-01T00:00:00Z',
         'config': {
             'release_package_resources': {'package.xml': {'enabled': True}},
             'source_package_resources': {'package.xml': {'enabled': True}},
             'source_repo_metadata': {},
         },
-        'distribution_file': dist_file_data,
-        'release_resources': {
-            'my_pkg': {'version': '1.0.0-1', 'package.xml': _pkg_xml('my_pkg')},
-        },
-        'source_repo_resources': {
+        'repositories': {
             'my_repo': {
-                '_ref': 'deadbeef',
-                'my_pkg': {
-                    'package_path': 'src/my_pkg',
-                    'package.xml': _pkg_xml('my_pkg'),
+                'distribution': dist_file_data['repositories']['my_repo'],
+                'metadata': {'ref': 'deadbeef'},
+                'packages': {
+                    'my_pkg': {
+                        'release': {'version': '1.0.0-1', 'package.xml': _pkg_xml('my_pkg')},
+                        'source': {
+                            'package_path': 'src/my_pkg',
+                            'package.xml': _pkg_xml('my_pkg'),
+                        },
+                    },
                 },
             },
         },
@@ -662,8 +665,8 @@ def test_plugin_definitions_warm_cache_upgrade_require_crawled_and_yaml_aliasing
 
     dumped = json.dumps(cache.get_data(version=3), separators=(',', ':'), sort_keys=True, ensure_ascii=False, allow_nan=False)
     reloaded = json.loads(dumped)
-    assert reloaded['source_repo_resources']['my_repo']['pkg_one']['plugin_definitions']['plugins.xml'] == p1
-    assert reloaded['source_repo_resources']['my_repo']['pkg_two']['plugin_definitions']['copy.xml'] == p1
+    assert reloaded['repositories']['my_repo']['packages']['pkg_one']['source']['plugin_definitions']['plugins.xml'] == p1
+    assert reloaded['repositories']['my_repo']['packages']['pkg_two']['source']['plugin_definitions']['copy.xml'] == p1
 
     cache.apply_config(CacheConfig({
         'source_package_resources': {
