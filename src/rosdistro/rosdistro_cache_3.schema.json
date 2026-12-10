@@ -60,6 +60,11 @@
       "type": "string",
       "description": "The name of the distribution being cached"
     },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC-3339 UTC timestamp when this cache file was generated"
+    },
     "distribution_type": {
       "description": "The ROS distribution type from the index (REP-153)",
       "type": [
@@ -110,6 +115,7 @@
     "type",
     "version",
     "name",
+    "generated_at",
     "config",
     "distribution_file",
     "release_resources",

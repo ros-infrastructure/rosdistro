@@ -45,6 +45,7 @@ import yaml
 
 from . import logger
 from .cache_profiler import trace_operation, trace_span
+from .common import format_utc_timestamp, parse_iso_timestamp
 from .distribution_file import create_distribution_file
 from .fetch_reporter import report_fetch
 from .manifest_provider.sanitize import (
@@ -802,6 +803,7 @@ class DistributionCache(object):
         distribution_type=None,
         distribution_status=None,
         python_version=None,
+        generated_at=None,
     ):
         assert data or distribution_file_data
 
@@ -826,6 +828,7 @@ class DistributionCache(object):
         raw_dist_type = data.get('distribution_type') if data and inbound_version >= 3 else None
         raw_dist_status = data.get('distribution_status') if data and inbound_version >= 3 else None
         raw_py_version = data.get('python_version') if data and inbound_version >= 3 else None
+        raw_generated_at = data.get('generated_at') if data and inbound_version >= 3 else None
         self.distribution_type = (
             distribution_type if distribution_type is not None else raw_dist_type
         )
@@ -834,6 +837,11 @@ class DistributionCache(object):
         )
         self.python_version = (
             python_version if python_version is not None else raw_py_version
+        )
+        eff_generated_at = generated_at if generated_at is not None else raw_generated_at
+        self.generated_at = (
+            format_utc_timestamp(eff_generated_at, strip_microseconds=True)
+            if eff_generated_at is not None else None
         )
 
         self._distribution_file_data = data['distribution_file'] if data else distribution_file_data
@@ -906,6 +914,7 @@ class DistributionCache(object):
         self.__dict__.setdefault('distribution_type', None)
         self.__dict__.setdefault('distribution_status', None)
         self.__dict__.setdefault('python_version', None)
+        self.__dict__.setdefault('generated_at', None)
         self.__dict__.setdefault('_config_inferred', False)
         self.__dict__.setdefault('_rosdep_merge_candidates', None)
         self._lock = threading.RLock()
@@ -938,25 +947,13 @@ class DistributionCache(object):
 
     @staticmethod
     def _parse_timestamp(value):
-        if value is None:
-            return None
-        if isinstance(value, datetime.datetime):
-            return value
-        if isinstance(value, str):
-            raw = value[:-1] + '+00:00' if value.endswith('Z') else value
-            try:
-                return datetime.datetime.fromisoformat(raw)
-            except ValueError:
-                return None
-        return None
+        return parse_iso_timestamp(value)
 
     def record_source_repo_failure(
         self, repo_name, url, version=None, error=None, permanent=False, failed_at=None
     ):
         """Record a failed source repository fetch for within-run and cross-run negative caching."""
-        ts = failed_at if failed_at is not None else _utc_now()
-        if isinstance(ts, datetime.datetime):
-            ts = ts.isoformat()
+        ts = format_utc_timestamp(failed_at)
         entry = {
             'url': str(url),
             'version': version,
@@ -1299,6 +1296,10 @@ class DistributionCache(object):
         data['type'] = 'cache'
         data['version'] = 3
         data['name'] = self.distribution_file.name
+        data['generated_at'] = (
+            format_utc_timestamp(self.generated_at, strip_microseconds=True)
+            if self.generated_at is not None else format_utc_timestamp(strip_microseconds=True)
+        )
         if self.distribution_type is not None:
             data['distribution_type'] = self.distribution_type
         if self.distribution_status is not None:
@@ -2130,6 +2131,9 @@ class DistributionCache(object):
             ),
             python_version=(
                 base.python_version if base.python_version is not None else other.python_version
+            ),
+            generated_at=(
+                base.generated_at if base.generated_at is not None else other.generated_at
             ),
         )
         target_dist_file = merged.distribution_file
