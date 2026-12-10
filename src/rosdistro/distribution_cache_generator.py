@@ -80,6 +80,7 @@ from .distribution_cache import (
 )
 from .fetch_reporter import format_phase_summary, report_fetch
 from .manifest_provider.sanitize import (
+    DOC_FILENAME_TO_METADATA_KEY,
     DOC_METADATA_KEYS,
     TRUNCATION_KEY,
     get_truncation_entry,
@@ -280,7 +281,8 @@ def _project_source_repo_cache(source_cache, source_config, target_config, verif
             if key in ('_ref', '_last_update_time', TRUNCATION_KEY):
                 continue
             meta_name = key[1:]
-            if meta_name not in enabled_metadata:
+            effective_meta = DOC_FILENAME_TO_METADATA_KEY.get(meta_name, meta_name)
+            if effective_meta not in enabled_metadata:
                 continue
             copied_meta = copy.deepcopy(val)
             trunc_meta = None

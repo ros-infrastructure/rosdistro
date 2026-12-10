@@ -36,6 +36,14 @@ from xml.dom import minidom
 
 TRUNCATION_KEY = '_truncation'
 DOC_METADATA_KEYS = ('contributing', 'readme')
+DOC_METADATA_FILENAME_MAP = {
+    'contributing': 'contributing_filename',
+    'readme': 'readme_filename',
+}
+DOC_FILENAME_TO_METADATA_KEY = {
+    v: k for k, v in DOC_METADATA_FILENAME_MAP.items()
+}
+DOC_FILENAME_METADATA_KEYS = tuple(DOC_METADATA_FILENAME_MAP.values())
 
 
 def get_truncation_entry(container, key):

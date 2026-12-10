@@ -55,6 +55,7 @@ from rosdistro.manifest_provider.engine import (
     provider_for,
 )
 from rosdistro.manifest_provider.sanitize import (  # noqa: F401
+    DOC_METADATA_FILENAME_MAP,
     DOC_METADATA_KEYS,
     TRUNCATION_KEY,
     get_truncation_entry,
@@ -751,6 +752,9 @@ class CachedSourceManifestProvider(_CachedProviderBase):
                         set_truncation_entry(repo_cache._data, meta_key, trunc_meta)
                     else:
                         set_truncation_entry(repo_cache._data, meta_key, None)
+                        filename_key = DOC_METADATA_FILENAME_MAP.get(meta_doc)
+                        if filename_key:
+                            repo_cache._data.pop('_' + filename_key, None)
                 for package_name, pkg_entries in repo_cache._data.items():
                     if package_name.startswith('_') or not isinstance(pkg_entries, dict):
                         continue

@@ -327,6 +327,18 @@ class SourceRepositoryCache(object):
         """
         self.set_metadata('contributing', contributing)
 
+    def contributing_filename(self):
+        """
+        Return the matched repository root CONTRIBUTING filename, or None if not available.
+        """
+        return self.get_metadata('contributing_filename')
+
+    def set_contributing_filename(self, filename):
+        """
+        Set the matched repository root CONTRIBUTING filename.
+        """
+        self.set_metadata('contributing_filename', filename)
+
     def readme(self):
         """
         Return the repository root README contents, or None if not available.
@@ -338,6 +350,18 @@ class SourceRepositoryCache(object):
         Set the repository root README contents.
         """
         self.set_metadata('readme', readme)
+
+    def readme_filename(self):
+        """
+        Return the matched repository root README filename, or None if not available.
+        """
+        return self.get_metadata('readme_filename')
+
+    def set_readme_filename(self, filename):
+        """
+        Set the matched repository root README filename.
+        """
+        self.set_metadata('readme_filename', filename)
 
     def launch_files(self, package_name):
         """

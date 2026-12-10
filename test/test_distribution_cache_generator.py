@@ -2296,6 +2296,133 @@ def test_compress_gzip_pigz_and_stdlib_fallback(monkeypatch):
         assert gzip.decompress(live_out) == payload
 
 
+def test_root_doc_filenames_captured_projected_and_pruned(tmp_path):
+    import subprocess
+    from jsonschema import Draft202012Validator
+    from rosdistro import (
+        CacheConfig,
+        Distribution,
+        DistributionCache,
+        get_cached_distribution,
+        get_index,
+        load_cache_data,
+    )
+    from rosdistro.common import path_to_url
+    from rosdistro.distribution_cache_generator import (
+        _project_source_repo_cache,
+        generate_distribution_caches,
+    )
+    from rosdistro.manifest_provider.cache import CachedManifestProvider, CachedSourceManifestProvider
+
+    git_env = dict(
+        os.environ,
+        GIT_AUTHOR_NAME='Test',
+        GIT_AUTHOR_EMAIL='test@example.com',
+        GIT_COMMITTER_NAME='Test',
+        GIT_COMMITTER_EMAIL='test@example.com',
+    )
+
+    def _make_git_repo(repo_dir, pkg_name, readme_name, readme_body, contrib_name=None, contrib_body=None):
+        repo_dir.mkdir(parents=True)
+        (repo_dir / 'package.xml').write_text(
+            '<?xml version="1.0"?>\n'
+            '<package format="3">\n'
+            f'  <name>{pkg_name}</name>\n'
+            '  <version>1.0.0</version>\n'
+            '  <description>desc</description>\n'
+            '  <maintainer email="dev@example.com">Dev</maintainer>\n'
+            '  <license>BSD</license>\n'
+            '</package>\n',
+            encoding='utf-8',
+        )
+        if readme_name:
+            (repo_dir / readme_name).write_text(readme_body, encoding='utf-8')
+        if contrib_name:
+            (repo_dir / contrib_name).write_text(contrib_body, encoding='utf-8')
+        subprocess.run(['git', 'init', '-b', 'main'], cwd=repo_dir, check=True, env=git_env)
+        subprocess.run(['git', 'add', '.'], cwd=repo_dir, check=True, env=git_env)
+        subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo_dir, check=True, env=git_env)
+
+    rst_repo = tmp_path / 'rst_repo'
+    _make_git_repo(rst_repo, 'rst_pkg', 'README.rst', 'Title\n=====\n\nRST body\n', 'CONTRIBUTING.rst', 'Contrib RST\n')
+    md_repo = tmp_path / 'md_repo'
+    _make_git_repo(md_repo, 'md_pkg', 'README.md', '# MD title\n')
+
+    dist_dir = tmp_path / 'rolling'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'rst_repo': {'source': {'type': 'git', 'url': path_to_url(str(rst_repo)), 'version': 'main'}},
+            'md_repo': {'source': {'type': 'git', 'url': path_to_url(str(md_repo)), 'version': 'main'}},
+        },
+    }), encoding='utf-8')
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': 4,
+        'distributions': {'rolling': {'distribution': ['rolling/distribution.yaml']}},
+    }), encoding='utf-8')
+
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    caches = generate_distribution_caches(
+        str(index_path), dist_names=['rolling'], preclean=True, config='extended', output_dir=str(out_dir),
+    )
+    cache = caches['rolling']
+    rst_rc = cache.source_repo_resources['rst_repo']
+    md_rc = cache.source_repo_resources['md_repo']
+
+    assert rst_rc.readme_filename() == 'README.rst'
+    assert rst_rc.contributing_filename() == 'CONTRIBUTING.rst'
+    assert rst_rc.get_metadata('readme_filename') == 'README.rst'
+    assert rst_rc.get_metadata('contributing_filename') == 'CONTRIBUTING.rst'
+    assert md_rc.readme_filename() == 'README.md'
+    assert md_rc.contributing_filename() is None
+
+    # Distribution API + require_crawled=True works for *_filename companion keys
+    dist = get_cached_distribution(
+        get_index(path_to_url(str(index_path))), 'rolling', cache=cache, allow_lazy_load=False
+    )
+    assert dist.get_source_repo_metadata('rst_repo', 'readme_filename', require_crawled=True) == 'README.rst'
+    assert dist.get_source_repo_metadata('rst_repo', 'contributing_filename', require_crawled=True) == 'CONTRIBUTING.rst'
+    assert dist.get_source_repo_metadata('md_repo', 'readme_filename', require_crawled=True) == 'README.md'
+    assert dist.get_source_repo_metadata('md_repo', 'contributing_filename', require_crawled=True) is None
+
+    # Validate serialized Format 3 JSON + Format 2 isolation
+    raw_v3 = load_cache_data(
+        (out_dir / 'rolling-extended-cache.json.gz').read_bytes(),
+        filename='rolling-extended-cache.json.gz',
+    )
+    Draft202012Validator(_load_schema()).validate(raw_v3)
+    inferred_cfg = CacheConfig.from_cache_data({k: v for k, v in raw_v3.items() if k != 'config'})
+    assert 'readme_filename' not in inferred_cfg['source_repo_metadata']
+    assert 'contributing_filename' not in inferred_cfg['source_repo_metadata']
+
+    # Projection preserves *_filename when parent doc metadata is enabled, omits when disabled
+    readme_only_cfg = CacheConfig({
+        'source_package_resources': {'package.xml': True},
+        'source_repo_metadata': {'readme': True, 'contributing': False},
+    })
+    projected = _project_source_repo_cache(rst_rc, cache.config, readme_only_cfg)
+    assert projected.readme_filename() == 'README.rst'
+    assert projected.contributing_filename() is None
+
+    # apply_config prunes *_filename when parent doc metadata is disabled
+    cache_copy = DistributionCache('rolling', data=raw_v3)
+    cache_copy.apply_config(readme_only_cfg)
+    assert cache_copy.source_repo_resources['rst_repo'].readme_filename() == 'README.rst'
+    assert cache_copy.source_repo_resources['rst_repo'].contributing_filename() is None
+    offline_dist = Distribution(
+        cache_copy.distribution_file,
+        [CachedManifestProvider(cache_copy, None)],
+        [CachedSourceManifestProvider(cache_copy, None)],
+    )
+    assert offline_dist.get_source_repo_metadata('rst_repo', 'readme_filename', require_crawled=True) == 'README.rst'
+
+
+
 
 
 
