@@ -283,7 +283,7 @@ def test_custom_resource_uses_generic_reporting_without_custom_code(tmp_path, mo
     assert '[rolling] [source:repo] custom_repo via=github (ok,' in out
     assert '[rolling] [cache:write] rolling-cache.yaml via=legacy_yaml (ok,' in out
     assert '[rolling] [cache:write] rolling-extended-cache.json via=extended_json (ok,' in out
-    assert '[rolling] [cache:write] rolling-extended-cache.json.zst via=extended_zstd (ok,' in out
+    assert '[rolling] [cache:write] rolling-extended-cache.json.gz via=extended_gzip (ok,' in out
 
 
 def test_update_distribution_validation_console_output(capsys):

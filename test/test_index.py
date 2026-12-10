@@ -166,16 +166,16 @@ def test_index_extended_distribution_cache_urls():
     assert dist_ext.name == 'foo'
 
 
-def test_derive_extended_cache_url_and_json_zstd_loading(tmp_path):
+def test_derive_extended_cache_url_and_json_gzip_loading(tmp_path):
     import json
     import pytest
     import yaml
-    from rosdistro import _derive_extended_cache_url, compress_zstd
+    from rosdistro import _derive_extended_cache_url, compress_gzip
 
     cases = [
-        ('https://example.org/rosdistro/rolling-cache.yaml.gz', 'https://example.org/rosdistro/rolling-extended-cache.json.zst'),
+        ('https://example.org/rosdistro/rolling-cache.yaml.gz', 'https://example.org/rosdistro/rolling-extended-cache.json.gz'),
         ('https://example.org/rosdistro/rolling-cache.yaml', 'https://example.org/rosdistro/rolling-extended-cache.json'),
-        ('https://example.org/rosdistro/foo.yaml.gz', 'https://example.org/rosdistro/foo-extended.json.zst'),
+        ('https://example.org/rosdistro/foo.yaml.gz', 'https://example.org/rosdistro/foo-extended.json.gz'),
         ('https://example.org/rosdistro/foo.yaml', 'https://example.org/rosdistro/foo-extended.json'),
     ]
     for raw_url, expected in cases:
@@ -213,7 +213,7 @@ def test_derive_extended_cache_url_and_json_zstd_loading(tmp_path):
     }
     raw_json = json.dumps(cache_payload, separators=(',', ':'), sort_keys=True, ensure_ascii=False)
     (tmp_path / 'rolling-extended-cache.json').write_text(raw_json, encoding='utf-8')
-    (tmp_path / 'rolling-extended-cache.json.zst').write_bytes(compress_zstd(raw_json.encode('utf-8')))
+    (tmp_path / 'rolling-extended-cache.json.gz').write_bytes(compress_gzip(raw_json.encode('utf-8')))
 
     base_url = path_to_url(str(tmp_path))
     for dist_cache_ref in ('rolling-cache.yaml', 'rolling-cache.yaml.gz'):
@@ -245,7 +245,7 @@ def test_derive_extended_cache_url_and_json_zstd_loading(tmp_path):
                 'rolling': {
                     'distribution': ['distribution.yaml'],
                     'distribution_cache': 'rolling-cache.yaml',
-                    'extended_distribution_cache': 'rolling-extended-cache.json.gz',
+                    'extended_distribution_cache': 'rolling-extended-cache.json.bz2',
                 },
             },
         },

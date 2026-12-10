@@ -9,7 +9,7 @@ from jsonschema import validate
 import pytest
 import yaml
 
-from rosdistro import compress_zstd, get_index
+from rosdistro import compress_gzip, get_index
 from rosdistro.distribution_cache import CacheConfig, DistributionCache
 from rosdistro.distribution_cache_generator import (
     generate_distribution_cache,
@@ -330,7 +330,7 @@ def test_on_disk_neighbor_cache_discovery_and_preserves_ttl(tmp_path, monkeypatc
     )
     dumped = json.dumps(neighbor.get_data(version=3)).encode('utf-8')
     if compressed:
-        (tmp_path / 'distro_a-extended-cache.json.zst').write_bytes(compress_zstd(dumped))
+        (tmp_path / 'distro_a-extended-cache.json.gz').write_bytes(compress_gzip(dumped))
     else:
         (tmp_path / 'distro_a-extended-cache.json').write_bytes(dumped)
 

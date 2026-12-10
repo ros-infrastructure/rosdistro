@@ -83,7 +83,7 @@ Because spans are emitted through `opentelemetry.trace` with `rosdistro.*` attri
 
 This repository provides two decoupled reusable GitHub Actions workflows (`on: workflow_call` only — they do not run or deploy in `ros-infrastructure/rosdistro` itself):
 
-- `.github/workflows/build_cache.yaml`: Installs the matching `rosdistro` commit (via `job.workflow_repository` and `job.workflow_sha`), restores and saves `_cache/*-extended-cache.json.zst` in the caller repository's GitHub Actions cache (`if: always()` so partial per-distro progress is retained on failures or timeouts), runs `rosdistro_build_cache`, stages files for distributions listed in the index, and uploads a backend-agnostic workflow artifact (`rosdistro-cache` by default). Requires only `contents: read`.
+- `.github/workflows/build_cache.yaml`: Installs the matching `rosdistro` commit (via `job.workflow_repository` and `job.workflow_sha`), restores and saves `_cache/*-extended-cache.json.gz` in the caller repository's GitHub Actions cache (`if: always()` so partial per-distro progress is retained on failures or timeouts), runs `rosdistro_build_cache` (which uses `pigz -11` automatically when `pigz` is available on `PATH`, falling back to Python's stdlib `gzip`, configurable via `ROSDISTRO_USE_PIGZ=0`), stages files for distributions listed in the index, and uploads a backend-agnostic workflow artifact (`rosdistro-cache` by default). Requires only `contents: read`.
 - `.github/workflows/publish_cache_pages.yaml`: Downloads the staged cache artifact by `artifact-name`, generates a lightweight `index.html` directory listing for directories that do not already contain one (disable with `generate-index: false`), packages the site with `actions/upload-pages-artifact`, and deploys it in a separate job with `actions/deploy-pages` (requires `contents: read`, `pages: write`, and `id-token: write`). Replace this job (or add a sibling job consuming the same `artifact-name`) when publishing to external flat-file hosting such as `ros.org` (which provides its own directory listings).
 
 ### Example Caller Repository Setup
@@ -140,7 +140,7 @@ jobs:
       distribution:
         - https://raw.githubusercontent.com/ros/rosdistro/master/rolling/distribution.yaml
       distribution_cache: https://<owner>.github.io/<repo>/rolling-cache.yaml.gz
-      extended_distribution_cache: https://<owner>.github.io/<repo>/rolling-extended-cache.json.zst
+      extended_distribution_cache: https://<owner>.github.io/<repo>/rolling-extended-cache.json.gz
       distribution_status: rolling
       distribution_type: ros2
       python_version: 3

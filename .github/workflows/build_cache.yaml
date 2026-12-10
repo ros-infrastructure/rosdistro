@@ -86,7 +86,7 @@ on:  # yamllint disable-line rule:truthy
         description: 'Prefix for GitHub Actions cache keys'
         type: string
         required: false
-        default: 'rosdistro-extended-cache-v3-json-zst'
+        default: 'rosdistro-extended-cache-v3-json-gz'
       artifact-name:
         description: 'Name of the uploaded staged cache artifact'
         type: string
@@ -209,7 +209,7 @@ jobs:
         if: ${{ !inputs.preclean }}
         uses: actions/cache/restore@v6
         with:
-          path: _cache/*-extended-cache.json.zst
+          path: _cache/*-extended-cache.json.gz
           key: ${{ steps.cache-key.outputs.key }}
           restore-keys: |
             ${{ steps.cache-key.outputs.restore_exact }}
@@ -292,7 +292,7 @@ jobs:
         id: check-cache
         if: always()
         run: |
-          if compgen -G "_cache/*-extended-cache.json.zst" > /dev/null; then
+          if compgen -G "_cache/*-extended-cache.json.gz" > /dev/null; then
             echo "has_files=true" >> "${GITHUB_OUTPUT}"
           else
             echo "has_files=false" >> "${GITHUB_OUTPUT}"
@@ -302,7 +302,7 @@ jobs:
         if: always() && steps.check-cache.outputs.has_files == 'true'
         uses: actions/cache/save@v6
         with:
-          path: _cache/*-extended-cache.json.zst
+          path: _cache/*-extended-cache.json.gz
           key: ${{ steps.cache-key.outputs.key }}
 
       - name: Upload profiling artifact
@@ -337,7 +337,7 @@ jobs:
           include_uncomp = os.environ['INCLUDE_UNCOMPRESSED'] == 'true'
           include_index = os.environ['INCLUDE_INDEX'] == 'true'
 
-          suffixes = ['-extended-cache.json.zst']
+          suffixes = ['-extended-cache.json.gz']
           if include_legacy:
               suffixes.append('-cache.yaml.gz')
           if include_uncomp:
