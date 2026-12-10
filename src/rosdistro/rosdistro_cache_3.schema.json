@@ -305,7 +305,7 @@
       "type": "object",
       "properties": {
         "distribution": {
-          "oneOf": [
+          "anyOf": [
             {
               "$ref": "#/$defs/distribution_repository"
             },
@@ -315,7 +315,7 @@
           ]
         },
         "metadata": {
-          "oneOf": [
+          "anyOf": [
             {
               "$ref": "#/$defs/repository_metadata"
             },
@@ -334,7 +334,7 @@
           }
         },
         "source_failure": {
-          "oneOf": [
+          "anyOf": [
             {
               "$ref": "#/$defs/failed_repo_entry"
             },
@@ -423,7 +423,7 @@
       "type": "object",
       "properties": {
         "release": {
-          "oneOf": [
+          "anyOf": [
             {
               "$ref": "#/$defs/release_package_resources"
             },
@@ -433,7 +433,7 @@
           ]
         },
         "source": {
-          "oneOf": [
+          "anyOf": [
             {
               "$ref": "#/$defs/source_package_resources"
             },
@@ -633,7 +633,7 @@
       "type": "object",
       "properties": {
         "doc": {
-          "oneOf": [
+          "anyOf": [
             {
               "$ref": "#/$defs/doc_repository_spec"
             },
@@ -643,7 +643,7 @@
           ]
         },
         "release": {
-          "oneOf": [
+          "anyOf": [
             {
               "$ref": "#/$defs/release_repository_spec"
             },
@@ -653,7 +653,7 @@
           ]
         },
         "source": {
-          "oneOf": [
+          "anyOf": [
             {
               "$ref": "#/$defs/source_repository_spec"
             },
