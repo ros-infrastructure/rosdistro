@@ -28,12 +28,28 @@ on:  # yamllint disable-line rule:truthy
         required: false
         default: ''
       min-update-delta:
-        description: 'Minimum source cache age in seconds before revalidation'
+        description: >-
+          Minimum source cache age in seconds before revalidation
+          (defaults to 21600s / 6h so partial-cache resumes do not expire
+          distros built earlier in the same 5h job; pass '0' to force)
+        type: string
+        required: false
+        default: '21600'
+      jobs:
+        description: 'Parallel worker threads for release and source queries'
         type: string
         required: false
         default: ''
-      jobs:
-        description: 'Parallel worker threads for source repo queries'
+      use-pigz:
+        description: >-
+          Use pigz (Zopfli -11 by default) for gzip cache compression when
+          available (set false for faster stdlib gzip)
+        type: boolean
+        required: false
+        default: true
+      pigz-level:
+        description: >-
+          Optional pigz compression level (1-11; empty uses default 11)
         type: string
         required: false
         default: ''
@@ -224,6 +240,8 @@ jobs:
           ROSDEP_BASE_URL: ${{ inputs.rosdep-base-url }}
           MIN_UPDATE_DELTA: ${{ inputs.min-update-delta }}
           JOBS: ${{ inputs.jobs }}
+          USE_PIGZ: ${{ inputs.use-pigz }}
+          PIGZ_LEVEL: ${{ inputs.pigz-level }}
           LIMIT: ${{ inputs.limit }}
           PRECLEAN: ${{ inputs.preclean }}
           IGNORE_REMOTE: ${{ inputs.ignore-remote }}
@@ -270,6 +288,8 @@ jobs:
           [ -n "${MIN_UPDATE_DELTA}" ] && \
             args+=(--min-update-delta "${MIN_UPDATE_DELTA}")
           [ -n "${JOBS}" ] && args+=(--jobs "${JOBS}")
+          [ "${USE_PIGZ}" = "false" ] && args+=(--no-pigz)
+          [ -n "${PIGZ_LEVEL}" ] && args+=(--pigz-level "${PIGZ_LEVEL}")
           [ -n "${LIMIT}" ] && args+=(--limit "${LIMIT}")
           [ "${PRECLEAN}" = "true" ] && args+=(--preclean)
           [ "${IGNORE_REMOTE}" = "true" ] && args+=(--ignore-remote)
