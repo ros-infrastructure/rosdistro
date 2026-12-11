@@ -293,8 +293,11 @@ def test_cached_manifest_provider_singleflight_thread_safety_and_pickle():
 
     # Verify pickle round-trip restores locks cleanly for both classes.
     spec = RepositorySpecification('r1', {'url': 'https://github.com/org/r1-release.git'})
+    spec.record_verified_remote_tag('v1.0.0')
+    spec._prefetched_tag_files = {('v1.0.0', 'package.xml'): '<package/>'}
     spec_copy = pickle.loads(pickle.dumps(spec))
-    assert spec_copy.url == spec.url
+    assert spec_copy.has_remote_tag('v1.0.0') is True
+    assert not hasattr(spec_copy, '_prefetched_tag_files')
 
     prov_copy = pickle.loads(pickle.dumps(CachedManifestProvider(cache, [])))
     assert prov_copy('rolling', repo, 'pkg_a', 'package.xml') == results[0]

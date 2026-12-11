@@ -534,3 +534,263 @@ def test_graphql_otel_profiling_metadata_and_slowest_filter(monkeypatch):
     # Sub-5ms github_graphql validation hits must not flood slowest_events
     assert all(ev['fetch_type'] != 'github_graphql' for ev in profile['slowest_events'])
     profiler.shutdown()
+
+
+_RELEASE_TAG_RE = re.compile(r'(t\d+):\s*ref\(qualifiedName:\s*"([^"]+)"\)')
+_RELEASE_OBJ_RE = re.compile(r'(f\d+_\d+):\s*object\(expression:\s*"([^"]+)"\)')
+
+
+def _build_release_graphql_response(query, tag_table, blob_table, rate_limit=None, errors=None, repo_overrides=None):
+    data = {}
+    repo_overrides = repo_overrides or {}
+    pos = 0
+    while True:
+        m = re.search(r'(r\d+):\s*repository\(owner:\s*"([^"]+)",\s*name:\s*"([^"]+)"\)\s*\{', query[pos:])
+        if not m:
+            break
+        alias, owner, name = m.group(1), m.group(2), m.group(3)
+        body_start = pos + m.end()
+        depth = 1
+        i = body_start
+        while i < len(query) and depth > 0:
+            if query[i] == '{':
+                depth += 1
+            elif query[i] == '}':
+                depth -= 1
+            i += 1
+        block = query[body_start:i - 1]
+        pos = i
+
+        if (owner, name) in repo_overrides:
+            data[alias] = repo_overrides[(owner, name)]
+            continue
+
+        repo_obj = {}
+        for t_alias, qname in _RELEASE_TAG_RE.findall(block):
+            repo_obj[t_alias] = tag_table.get((owner, name, qname))
+        for f_alias, expr in _RELEASE_OBJ_RE.findall(block):
+            repo_obj[f_alias] = blob_table.get((owner, name, expr))
+        data[alias] = repo_obj
+
+    data['rateLimit'] = rate_limit if rate_limit is not None else {
+        'remaining': 4999, 'resetAt': '2026-11-20T07:00:00Z', 'cost': 1,
+    }
+    resp_obj = {'data': data}
+    if errors is not None:
+        resp_obj['errors'] = errors
+    return _mock_http_response(json.dumps(resp_obj))
+
+
+def test_graphql_release_prefetch_batches_tags_and_blobs_skips_ls_remote_and_raw(tmp_path, monkeypatch):
+    import yaml
+    from rosdistro.distribution_cache_generator import generate_distribution_caches
+    from rosdistro.manifest_provider.github import github_manifest_provider
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('GITHUB_TOKEN', 'test-token')
+    monkeypatch.delenv('ROSDISTRO_GITHUB_GRAPHQL', raising=False)
+    monkeypatch.setenv('ROSDISTRO_GITHUB_GRAPHQL_BATCH_SIZE', '50')
+    monkeypatch.setenv('ROSDISTRO_GITHUB_BLOB_BATCH_SIZE', '4')
+
+    def _xml(name, version='1.0.0'):
+        return (
+            '<?xml version="1.0"?><package format="2">'
+            '<name>%s</name><version>%s</version>'
+            '<description>d</description><maintainer email="dev@example.com">Dev</maintainer><license>BSD</license>'
+            '</package>'
+        ) % (name, version)
+
+    repos = {
+        'shared_rel': {
+            'release': {
+                'packages': ['pkg_a', 'pkg_b'],
+                'tags': {'release': 'release/rolling/{package}/{version}'},
+                'url': 'https://github.com/ros2-gbp/shared-release.git',
+                'version': '1.0.0-1',
+            }
+        },
+        'binary_rel': {
+            'release': {
+                'packages': ['pkg_bin'],
+                'tags': {'release': 'release/rolling/{package}/{version}'},
+                'url': 'https://github.com/ros2-gbp/bin-release.git',
+                'version': '1.0.0-1',
+            }
+        },
+        'missing_tag_rel': {
+            'release': {
+                'packages': ['pkg_missing_tag'],
+                'tags': {'release': 'release/rolling/{package}/{version}'},
+                'url': 'https://github.com/ros2-gbp/missing-release.git',
+                'version': '1.0.0-1',
+            }
+        },
+    }
+    dist_dir = tmp_path / 'rolling'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution', 'version': 2, 'repositories': repos,
+    }))
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': 4,
+        'distributions': {'rolling': {'distribution': ['rolling/distribution.yaml']}},
+    }))
+
+    tag_a = 'refs/tags/release/rolling/pkg_a/1.0.0-1'
+    tag_b = 'refs/tags/release/rolling/pkg_b/1.0.0-1'
+    tag_bin = 'refs/tags/release/rolling/pkg_bin/1.0.0-1'
+    tag_table = {
+        ('ros2-gbp', 'shared-release', tag_a): {'target': {'oid': _make_sha(1)}},
+        ('ros2-gbp', 'shared-release', tag_b): {'target': {'target': {'oid': _make_sha(2)}}},
+        ('ros2-gbp', 'bin-release', tag_bin): {'target': {'oid': _make_sha(3)}},
+        # missing-release tag intentionally absent (None)
+    }
+    blob_table = {
+        ('ros2-gbp', 'shared-release', '%s:package.xml' % tag_a): {'text': _xml('pkg_a'), 'isBinary': False},
+        ('ros2-gbp', 'shared-release', '%s:README.md' % tag_a): {'text': '# pkg_a', 'isBinary': False},
+        # pkg_a CHANGELOG.rst absent -> None -> cached as not_found without hitting raw!
+        ('ros2-gbp', 'shared-release', '%s:package.xml' % tag_b): {'text': _xml('pkg_b'), 'isBinary': False},
+        ('ros2-gbp', 'shared-release', '%s:README.md' % tag_b): {'text': '# pkg_b', 'isBinary': False},
+        ('ros2-gbp', 'shared-release', '%s:CHANGELOG.rst' % tag_b): {'text': '1.0.0', 'isBinary': False},
+        ('ros2-gbp', 'bin-release', '%s:package.xml' % tag_bin): {'text': _xml('pkg_bin'), 'isBinary': False},
+        # Binary README falls back to raw.githubusercontent.com
+        ('ros2-gbp', 'bin-release', '%s:README.md' % tag_bin): {'text': None, 'isBinary': True},
+        ('ros2-gbp', 'bin-release', '%s:CHANGELOG.rst' % tag_bin): None,
+    }
+
+    gql_queries = []
+    raw_urls = []
+    ls_remote_urls = []
+    lock = threading.Lock()
+
+    def fake_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if url == github_mp.GITHUB_GRAPHQL_URL:
+            query = _parse_graphql_request(req)
+            with lock:
+                gql_queries.append(query)
+            return _build_release_graphql_response(query, tag_table, blob_table)
+        with lock:
+            raw_urls.append(url)
+        if 'bin-release/release/rolling/pkg_bin/1.0.0-1/README.md' in url:
+            return _mock_http_response('# fallback raw README')
+        raise AssertionError('Unexpected raw URL fetched: %s' % url)
+
+    def fake_git_cmd(self, *args):
+        if args and args[0] == 'ls-remote':
+            with lock:
+                ls_remote_urls.append(args[1])
+            return {'returncode': 0, 'output': ''}
+        raise AssertionError('Unexpected git command: %r' % (args,))
+
+    cfg = CacheConfig({
+        'release_package_resources': {
+            'package.xml': True,
+            'README.md': True,
+            'CHANGELOG.rst': True,
+        },
+        'source_package_resources': {},
+        'source_repo_metadata': {},
+    })
+
+    with patch('rosdistro.manifest_provider.github.urlopen', side_effect=fake_urlopen), \
+            patch('rosdistro.repository_specification.Git.command', fake_git_cmd), \
+            patch('rosdistro.Distribution.default_manifest_providers', [github_manifest_provider]):
+        caches = generate_distribution_caches(
+            str(index_path), dist_names=['rolling'], preclean=True, config=cfg,
+            include_source=False, max_workers=4,
+        )
+
+    # 4 packages * 3 files = 12 blobs packed with blob_batch_size=4 -> multiple GraphQL batches
+    assert len(gql_queries) >= 3
+    # Only missing-release (unverified tag) should have called git ls-remote
+    assert ls_remote_urls == ['https://github.com/ros2-gbp/missing-release.git']
+    # Only the binary README should have fallen back to raw.githubusercontent.com
+    assert len(raw_urls) == 1
+    assert raw_urls[0].endswith('/bin-release/release/rolling/pkg_bin/1.0.0-1/README.md')
+
+    cache = caches['rolling']
+    assert '<name>pkg_a</name>' in cache.release_resources['pkg_a']['package.xml']
+    assert cache.release_resources['pkg_a']['README.md'] == '# pkg_a'
+    assert cache.release_resources['pkg_a']['CHANGELOG.rst'] is None
+    assert cache.release_resources['pkg_b']['CHANGELOG.rst'] == '1.0.0'
+    assert cache.release_resources['pkg_bin']['README.md'] == '# fallback raw README'
+    assert 'pkg_missing_tag' not in cache.release_resources
+
+    # Temporary _prefetched_tag_files attribute must be cleaned up on repo objects.
+    for r in cache.distribution_file.repositories.values():
+        if r.release_repository is not None:
+            assert not hasattr(r.release_repository, '_prefetched_tag_files')
+
+
+def test_graphql_release_prefetch_rate_limit_disable_and_errors(monkeypatch):
+    reqs = [
+        ('https://github.com/org/repo_a.git', 'v1.0.0', ['package.xml', 'README.md']),
+        ('https://github.com/org/repo_b.git', 'v1.0.0', ['package.xml', 'README.md']),
+    ]
+
+    # Disabled via env var or missing token -> zero network calls.
+    monkeypatch.setenv('GITHUB_TOKEN', 'test-token')
+    monkeypatch.setenv('ROSDISTRO_GITHUB_GRAPHQL', '0')
+    with patch('rosdistro.manifest_provider.github.urlopen', side_effect=AssertionError('should not call')):
+        assert github_mp.prefetch_github_release_resources(reqs) == ({}, {})
+
+    monkeypatch.delenv('ROSDISTRO_GITHUB_GRAPHQL', raising=False)
+    monkeypatch.delenv('GITHUB_TOKEN', raising=False)
+    with patch('rosdistro.manifest_provider.github.urlopen', side_effect=AssertionError('should not call')):
+        assert github_mp.prefetch_github_release_resources(reqs) == ({}, {})
+
+    # Low rateLimit.remaining stops remaining batches cleanly, and directories ({}) / errored fields are omitted.
+    monkeypatch.setenv('GITHUB_TOKEN', 'test-token')
+    tag_table = {
+        ('org', 'repo_a', 'refs/tags/v1.0.0'): {'target': {'oid': _make_sha(1)}},
+        ('org', 'repo_b', 'refs/tags/v1.0.0'): {'target': {'oid': _make_sha(2)}},
+    }
+    blob_table = {
+        ('org', 'repo_a', 'refs/tags/v1.0.0:package.xml'): {'text': '<package/>', 'isBinary': False},
+        # Empty dict represents a non-Blob GraphQL object (e.g. Tree/directory) -> must be omitted, not None.
+        ('org', 'repo_a', 'refs/tags/v1.0.0:README.md'): {},
+        ('org', 'repo_b', 'refs/tags/v1.0.0:package.xml'): {'text': '<package/>', 'isBinary': False},
+    }
+    calls = []
+
+    def fake_low_rl(req, timeout=None):
+        query = _parse_graphql_request(req)
+        calls.append(query)
+        return _build_release_graphql_response(
+            query, tag_table, blob_table,
+            rate_limit={'remaining': 10, 'resetAt': '2026-11-20T07:00:00Z', 'cost': 1},
+        )
+
+    with patch('rosdistro.manifest_provider.github.urlopen', side_effect=fake_low_rl):
+        tags, files = github_mp.prefetch_github_release_resources(
+            reqs, batch_size=1, blob_batch_size=10, max_workers=1,
+        )
+
+    assert len(calls) == 1
+    assert ('https://github.com/org/repo_a.git', 'v1.0.0') in tags
+    assert ('https://github.com/org/repo_b.git', 'v1.0.0') not in tags
+    assert files == {('https://github.com/org/repo_a.git', 'v1.0.0', 'package.xml'): '<package/>'}
+
+    # HTTP 403 (non-rate-limit permanent) stops remaining batches cleanly without raising.
+    import io
+    err_403 = HTTPError(
+        github_mp.GITHUB_GRAPHQL_URL, 403, 'Forbidden',
+        {'X-RateLimit-Remaining': '4999'},
+        io.BytesIO(b'{"message": "Resource not accessible by integration"}'),
+    )
+    calls.clear()
+
+    def fake_403(req, timeout=None):
+        calls.append(req)
+        raise err_403
+
+    with patch('rosdistro.manifest_provider.github.urlopen', side_effect=fake_403):
+        tags2, files2 = github_mp.prefetch_github_release_resources(
+            reqs, batch_size=1, blob_batch_size=10, max_workers=1,
+        )
+    assert len(calls) == 1
+    assert tags2 == {} and files2 == {}
+

@@ -48,6 +48,7 @@ class RepositorySpecification(object):
         self.url = data['url']
         self.version = data.get('version', None)
         self._remote_refs = None
+        self._verified_remote_tags = set()
         self._lock = threading.RLock()
 
         # for backward compatibility only
@@ -57,10 +58,12 @@ class RepositorySpecification(object):
     def __getstate__(self):
         state = self.__dict__.copy()
         state.pop('_lock', None)
+        state.pop('_prefetched_tag_files', None)
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self.__dict__.setdefault('_verified_remote_tags', set())
         self._lock = threading.RLock()
 
     def get_data(self):
@@ -73,7 +76,16 @@ class RepositorySpecification(object):
             raise RuntimeError('VCS url "%s" does not match expected format.' % self.url)
         return match.groups()
 
+    def record_verified_remote_tag(self, tag):
+        """Record *tag* as verified on the remote repository (e.g. via batched GraphQL)."""
+        if tag:
+            with self._lock:
+                self._verified_remote_tags.add(tag)
+
     def has_remote_tag(self, tag):
+        with self._lock:
+            if tag in self._verified_remote_tags:
+                return True
         return tag in self.remote_tags
 
     @property
