@@ -32,6 +32,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 import re
+import threading
 
 from .vcs import Git, normalize_git_url
 
@@ -47,10 +48,20 @@ class RepositorySpecification(object):
         self.url = data['url']
         self.version = data.get('version', None)
         self._remote_refs = None
+        self._lock = threading.RLock()
 
         # for backward compatibility only
         self.status = None
         self.status_description = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop('_lock', None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
 
     def get_data(self):
         return self._get_data()
@@ -67,18 +78,20 @@ class RepositorySpecification(object):
 
     @property
     def remote_refs(self):
-        if not self._remote_refs:
-            result = Git().command('ls-remote', normalize_git_url(self.url))
-            if result['returncode'] != 0:
-                error_msg = 'Could not git ls-remote repository "%s"' % self.url
-                if result.get('error'):
-                    error_msg += ': %s' % result['error']
-                raise RuntimeError(error_msg)
-            self._remote_refs = {}
-            for row in result['output'].strip().splitlines():
-                sha, name = row.split('\t')
-                self._remote_refs[name] = sha
-        return self._remote_refs
+        with self._lock:
+            if not self._remote_refs:
+                result = Git().command('ls-remote', normalize_git_url(self.url))
+                if result['returncode'] != 0:
+                    error_msg = 'Could not git ls-remote repository "%s"' % self.url
+                    if result.get('error'):
+                        error_msg += ': %s' % result['error']
+                    raise RuntimeError(error_msg)
+                refs = {}
+                for row in result['output'].strip().splitlines():
+                    sha, name = row.split('\t')
+                    refs[name] = sha
+                self._remote_refs = refs
+            return self._remote_refs
 
     @property
     def remote_tags(self):

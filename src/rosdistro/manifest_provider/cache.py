@@ -205,7 +205,34 @@ class CachedManifestProvider(_CachedProviderBase):
         self._manifest_providers = manifest_providers
         self._failed_requests = set()
         self._failed_tags = set()
+        self._lock = threading.RLock()
+        self._inflight_locks = {}
         self.last_fetch_infos = {}
+
+    def __getstate__(self):
+        state = super(CachedManifestProvider, self).__getstate__()
+        state.pop('_lock', None)
+        state.pop('_inflight_locks', None)
+        return state
+
+    def __setstate__(self, state):
+        super(CachedManifestProvider, self).__setstate__(state)
+        self._lock = threading.RLock()
+        self._inflight_locks = {}
+
+    def _get_cache_lock(self):
+        lock = getattr(self._distribution_cache, '_lock', None)
+        if lock is not None and hasattr(lock, '__enter__') and hasattr(lock, '__exit__'):
+            return lock
+        return self._lock
+
+    def _get_tag_lock(self, tag_key):
+        with self._lock:
+            lock = self._inflight_locks.get(tag_key)
+            if lock is None:
+                lock = threading.Lock()
+                self._inflight_locks[tag_key] = lock
+            return lock
 
     @property
     def last_fetch_infos(self):
@@ -249,6 +276,7 @@ class CachedManifestProvider(_CachedProviderBase):
 
     def _fetch_legacy_release_cache(self, dist_name, repo, pkg_name, ordered_fps, start_s):
         results = {}
+        cache_lock = self._get_cache_lock()
         for filepath in ordered_fps:
             resource_type = 'release:%s' % filepath
             if filepath != 'package.xml':
@@ -258,10 +286,12 @@ class CachedManifestProvider(_CachedProviderBase):
                 )
                 results[filepath] = None
                 continue
-            package_xml = self._distribution_cache.release_package_xmls.get(pkg_name, None)
+            with cache_lock:
+                package_xml = self._distribution_cache.release_package_xmls.get(pkg_name, None)
             if package_xml:
                 package_xml = self._sanitize_resource(filepath, package_xml)
-                self._distribution_cache.release_package_xmls[pkg_name] = package_xml
+                with cache_lock:
+                    self._distribution_cache.release_package_xmls[pkg_name] = package_xml
                 self.last_fetch_infos[filepath] = self._record_and_report(
                     resource_type, pkg_name, 'cache', 'ok', start_s, dist_name=dist_name,
                 )
@@ -276,7 +306,9 @@ class CachedManifestProvider(_CachedProviderBase):
                 continue
             tag_key = self._get_release_failure_key(repo, pkg_name)
             req_key = (tag_key[0], tag_key[1], filepath)
-            if tag_key in self._failed_tags or req_key in self._failed_requests:
+            with self._lock:
+                is_failed = tag_key in self._failed_tags or req_key in self._failed_requests
+            if is_failed:
                 self.last_fetch_infos[filepath] = self._record_and_report(
                     resource_type, pkg_name, 'cached_failure', 'skipped', start_s,
                     dist_name=dist_name,
@@ -292,15 +324,17 @@ class CachedManifestProvider(_CachedProviderBase):
                 accept=lambda raw: REJECT if raw is None else self._sanitize_resource('package.xml', raw),
             )
             if not outcome.succeeded:
-                self._failed_requests.add(req_key)
-                self._failed_tags.add(tag_key)
+                with self._lock:
+                    self._failed_requests.add(req_key)
+                    self._failed_tags.add(tag_key)
                 self._log_release_failure('package.xml', pkg_name, repo.url, outcome.attempts)
                 self.last_fetch_infos[filepath] = self._record_and_report(
                     resource_type, pkg_name, 'failed', 'failed', start_s, dist_name=dist_name,
                 )
                 results[filepath] = None
                 continue
-            self._distribution_cache.release_package_xmls[pkg_name] = outcome.result
+            with cache_lock:
+                self._distribution_cache.release_package_xmls[pkg_name] = outcome.result
             self.last_fetch_infos[filepath] = self._record_and_report(
                 resource_type, pkg_name, outcome.provider_name, 'ok', start_s,
                 provider=outcome.provider_name, dist_name=dist_name,
@@ -311,6 +345,7 @@ class CachedManifestProvider(_CachedProviderBase):
     def _fetch_pending_single(self, dist_name, repo, pkg_name, filepath, tag_key, start_s):
         resource_type = 'release:%s' % filepath
         req_key = (tag_key[0], tag_key[1], filepath)
+        cache_lock = self._get_cache_lock()
         outcome = run_provider_chain(
             self._manifest_providers,
             lambda mp: call_release_provider(mp, dist_name, repo, pkg_name, filepath),
@@ -320,18 +355,20 @@ class CachedManifestProvider(_CachedProviderBase):
         )
         content, trunc_meta = outcome.result if outcome.succeeded else (None, None)
         if not outcome.succeeded or (filepath == 'package.xml' and content is None):
-            self._failed_requests.add(req_key)
-            if outcome.permanent or filepath == 'package.xml':
-                self._failed_tags.add(tag_key)
+            with self._lock:
+                self._failed_requests.add(req_key)
+                if outcome.permanent or filepath == 'package.xml':
+                    self._failed_tags.add(tag_key)
             self._log_release_failure(filepath, pkg_name, repo.url, outcome.attempts)
             self.last_fetch_infos[filepath] = self._record_and_report(
                 resource_type, pkg_name, 'failed', 'failed', start_s, dist_name=dist_name,
             )
             return None
 
-        pkg_entry = self._distribution_cache.release_resources.setdefault(pkg_name, {})
-        pkg_entry[filepath] = content
-        set_truncation_entry(pkg_entry, filepath, trunc_meta)
+        with cache_lock:
+            pkg_entry = self._distribution_cache.release_resources.setdefault(pkg_name, {})
+            pkg_entry[filepath] = content
+            set_truncation_entry(pkg_entry, filepath, trunc_meta)
         status = 'ok' if content is not None else 'not_found'
         self.last_fetch_infos[filepath] = self._record_and_report(
             resource_type, pkg_name, outcome.provider_name, status, start_s,
@@ -479,13 +516,15 @@ class CachedManifestProvider(_CachedProviderBase):
                     resolved[fp] = (sanitized, trunc_meta, provider_name)
 
         results = {}
+        cache_lock = self._get_cache_lock()
         pkg_xml_failed = (
             'package.xml' in ordered
             and ('package.xml' not in resolved or resolved['package.xml'][0] is None)
         )
         if pkg_xml_failed:
-            self._failed_tags.add(tag_key)
-            self._failed_requests.add((tag_key[0], tag_key[1], 'package.xml'))
+            with self._lock:
+                self._failed_tags.add(tag_key)
+                self._failed_requests.add((tag_key[0], tag_key[1], 'package.xml'))
             self._log_release_failure('package.xml', pkg_name, repo.url, attempts_by_fp['package.xml'])
             self.last_fetch_infos['package.xml'] = self._record_and_report(
                 'release:package.xml', pkg_name, 'failed', 'failed', start_s, dist_name=dist_name,
@@ -505,9 +544,10 @@ class CachedManifestProvider(_CachedProviderBase):
             resource_type = 'release:%s' % fp
             req_key = (tag_key[0], tag_key[1], fp)
             if fp not in resolved:
-                self._failed_requests.add(req_key)
-                if permanent_by_fp[fp]:
-                    self._failed_tags.add(tag_key)
+                with self._lock:
+                    self._failed_requests.add(req_key)
+                    if permanent_by_fp[fp]:
+                        self._failed_tags.add(tag_key)
                 self._log_release_failure(fp, pkg_name, repo.url, attempts_by_fp[fp])
                 self.last_fetch_infos[fp] = self._record_and_report(
                     resource_type, pkg_name, 'failed', 'failed', start_s, dist_name=dist_name,
@@ -516,9 +556,10 @@ class CachedManifestProvider(_CachedProviderBase):
                 continue
 
             content, trunc_meta, fetched_provider = resolved[fp]
-            pkg_entry = self._distribution_cache.release_resources.setdefault(pkg_name, {})
-            pkg_entry[fp] = content
-            set_truncation_entry(pkg_entry, fp, trunc_meta)
+            with cache_lock:
+                pkg_entry = self._distribution_cache.release_resources.setdefault(pkg_name, {})
+                pkg_entry[fp] = content
+                set_truncation_entry(pkg_entry, fp, trunc_meta)
             status = 'ok' if content is not None else 'not_found'
             self.last_fetch_infos[fp] = self._record_and_report(
                 resource_type, pkg_name, fetched_provider, status, start_s,
@@ -531,6 +572,11 @@ class CachedManifestProvider(_CachedProviderBase):
     def fetch_many(self, dist_name, repo, pkg_name, filepaths):
         """Fetch multiple release resources for *pkg_name*, using one query per unified provider."""
         assert repo.version
+        tag_key = self._get_release_failure_key(repo, pkg_name)
+        with self._get_tag_lock(tag_key):
+            return self._fetch_many_locked(dist_name, repo, pkg_name, filepaths, tag_key)
+
+    def _fetch_many_locked(self, dist_name, repo, pkg_name, filepaths, tag_key):
         start_s = time.perf_counter()
         self.last_fetch_info = None
         self.last_fetch_infos = {}
@@ -544,22 +590,26 @@ class CachedManifestProvider(_CachedProviderBase):
 
         results = {}
         pending = []
-        pkg_resources = self._distribution_cache.release_resources.get(pkg_name, {})
-        tag_key = self._get_release_failure_key(repo, pkg_name)
+        cache_lock = self._get_cache_lock()
 
         for filepath in ordered_fps:
             resource_type = 'release:%s' % filepath
-            if filepath in pkg_resources:
-                existing_trunc = get_truncation_entry(pkg_resources, filepath)
+            with cache_lock:
+                pkg_resources = self._distribution_cache.release_resources.get(pkg_name, {})
+                has_cached = filepath in pkg_resources
+                raw_cached = pkg_resources.get(filepath) if has_cached else None
+                existing_trunc = get_truncation_entry(pkg_resources, filepath) if has_cached else None
+            if has_cached:
                 manifest_content, trunc_meta = self._sanitize_resource_with_metadata(
-                    filepath, pkg_resources[filepath], existing_truncation=existing_trunc
+                    filepath, raw_cached, existing_truncation=existing_trunc
                 )
-                pkg_entry = self._distribution_cache.release_resources[pkg_name]
-                if manifest_content is not None:
-                    pkg_entry[filepath] = manifest_content
-                    set_truncation_entry(pkg_entry, filepath, trunc_meta)
-                else:
-                    set_truncation_entry(pkg_entry, filepath, None)
+                with cache_lock:
+                    pkg_entry = self._distribution_cache.release_resources[pkg_name]
+                    if manifest_content is not None:
+                        pkg_entry[filepath] = manifest_content
+                        set_truncation_entry(pkg_entry, filepath, trunc_meta)
+                    else:
+                        set_truncation_entry(pkg_entry, filepath, None)
                 status = 'ok' if manifest_content is not None else 'not_found'
                 self.last_fetch_infos[filepath] = self._record_and_report(
                     resource_type, pkg_name, 'cache', status, start_s, dist_name=dist_name,
@@ -574,7 +624,9 @@ class CachedManifestProvider(_CachedProviderBase):
                 results[filepath] = None
                 continue
             req_key = (tag_key[0], tag_key[1], filepath)
-            if tag_key in self._failed_tags or req_key in self._failed_requests:
+            with self._lock:
+                is_failed = tag_key in self._failed_tags or req_key in self._failed_requests
+            if is_failed:
                 self.last_fetch_infos[filepath] = self._record_and_report(
                     resource_type, pkg_name, 'cached_failure', 'skipped', start_s,
                     dist_name=dist_name,
@@ -621,7 +673,10 @@ class CachedSourceManifestProvider(_CachedProviderBase):
         self._inflight_locks = {}
 
     def _get_cache_lock(self):
-        return getattr(self._distribution_cache, '_lock', None) or self._lock
+        lock = getattr(self._distribution_cache, '_lock', None)
+        if lock is not None and hasattr(lock, '__enter__') and hasattr(lock, '__exit__'):
+            return lock
+        return self._lock
 
     def _get_source_key_lock(self, source_key):
         with self._lock:

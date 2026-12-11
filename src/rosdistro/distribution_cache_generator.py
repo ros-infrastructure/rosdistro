@@ -634,16 +634,38 @@ def _resolve_fetch_status(info, content, resource_name):
     return 'provider', 'not_found'
 
 
+def _get_cache_lock(cache):
+    lock = getattr(cache, '_lock', None)
+    if lock is not None and hasattr(lock, '__enter__') and hasattr(lock, '__exit__'):
+        return lock
+    return _noop_context()
+
+
 def _cleanup_failed_release_pkg(cache, has_release_cache_dict, pkg_name, drop_keys):
-    if has_release_cache_dict and pkg_name in cache.release_resources:
-        pkg_data = cache.release_resources[pkg_name]
-        pkg_data.pop('package.xml', None)
-        set_truncation_entry(pkg_data, 'package.xml', None)
-        for k in (drop_keys or ()):
-            pkg_data.pop(k, None)
-            set_truncation_entry(pkg_data, k, None)
-        if set(pkg_data.keys()) <= {'version'}:
-            del cache.release_resources[pkg_name]
+    if not has_release_cache_dict:
+        return
+    with _get_cache_lock(cache):
+        if pkg_name in cache.release_resources:
+            pkg_data = cache.release_resources[pkg_name]
+            pkg_data.pop('package.xml', None)
+            set_truncation_entry(pkg_data, 'package.xml', None)
+            for k in (drop_keys or ()):
+                pkg_data.pop(k, None)
+                set_truncation_entry(pkg_data, k, None)
+            if set(pkg_data.keys()) <= {'version'}:
+                del cache.release_resources[pkg_name]
+
+
+def _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name):
+    if not has_release_cache_dict:
+        return False
+    with _get_cache_lock(cache):
+        pkg_data = cache.release_resources.get(pkg_name)
+        if not isinstance(pkg_data, dict):
+            return False
+        if resource_name == 'package.xml':
+            return bool(pkg_data.get('package.xml'))
+        return resource_name in pkg_data
 
 
 def _validate_release_package_xml(
@@ -697,15 +719,9 @@ def _fetch_release_package_resources(
 
     # 1. Resolve cache hits and neighbor copies first so only truly missing files hit providers.
     pending = []
+    cache_lock = _get_cache_lock(cache)
     for resource_name in all_release_resources:
-        if resource_name == 'package.xml':
-            was_cached = bool(
-                has_release_cache_dict and cache.release_resources[pkg_name].get('package.xml')
-            )
-        else:
-            was_cached = bool(
-                has_release_cache_dict and resource_name in cache.release_resources[pkg_name]
-            )
+        was_cached = _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name)
         if was_cached:
             content, fetch_type, _, dur_s = _fetch_release_resource(
                 dist, dist_name, cache, pkg_name, repo, resource_name,
@@ -735,8 +751,10 @@ def _fetch_release_package_resources(
                     dist_name=dist_name,
                     deferred_label=True,
                 ) as nspan:
-                    cache.release_resources[pkg_name][resource_name] = copied_val
-                    set_truncation_entry(cache.release_resources[pkg_name], resource_name, copied_trunc)
+                    with cache_lock:
+                        pkg_entry = cache.release_resources.setdefault(pkg_name, {})
+                        pkg_entry[resource_name] = copied_val
+                        set_truncation_entry(pkg_entry, resource_name, copied_trunc)
                     if resource_name == 'package.xml':
                         content = dist.get_release_package_xml(pkg_name)
                     else:
@@ -855,14 +873,8 @@ def _fetch_release_resource(
 ):
     """Fetch a single release resource via cache, local neighbor, or manifest providers,
     recording timing and emitting standardized framework output."""
-    if resource_name == 'package.xml':
-        was_cached = bool(
-            has_release_cache_dict and cache.release_resources[pkg_name].get('package.xml')
-        )
-    else:
-        was_cached = bool(
-            has_release_cache_dict and resource_name in cache.release_resources[pkg_name]
-        )
+    cache_lock = _get_cache_lock(cache)
+    was_cached = _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name)
 
     copied_from_neighbor = False
     neighbor_dist = None
@@ -881,8 +893,10 @@ def _fetch_release_resource(
                 dist_name, pkg_name, repo, resource_name, cache_config
             )
             if found:
-                cache.release_resources[pkg_name][resource_name] = copied_val
-                set_truncation_entry(cache.release_resources[pkg_name], resource_name, copied_trunc)
+                with cache_lock:
+                    pkg_entry = cache.release_resources.setdefault(pkg_name, {})
+                    pkg_entry[resource_name] = copied_val
+                    set_truncation_entry(pkg_entry, resource_name, copied_trunc)
                 copied_from_neighbor = True
 
         if resource_name == 'package.xml':
@@ -944,7 +958,7 @@ def _fetch_source_repo(
     cache_config, neighbor_pool, has_source_cache_dict, active_profiler,
 ):
     """Fetch a single source repository via cache, local neighbor, or manifest providers."""
-    cache_lock = getattr(cache, '_lock', None) or _noop_context()
+    cache_lock = _get_cache_lock(cache)
     with cache_lock:
         was_cached = bool(
             has_source_cache_dict and cache.source_repo_resources.get(repo_name) is not None
@@ -1239,9 +1253,13 @@ def _generate_distribution_cache_impl(
         ' (limited to %d of %d)' % (len(release_pkgs), len(all_release_pkgs))
         if effective_limit is not None and len(all_release_pkgs) > effective_limit else ''
     )
+    rel_worker_note = (
+        ', %d workers' % min(effective_workers, len(release_pkgs))
+        if effective_workers > 1 and len(release_pkgs) > 1 else ''
+    )
     print(
-        '- fetch release resources (%d packages%s: %s)'
-        % (len(release_pkgs), limit_note, ', '.join(all_release_resources)),
+        '- fetch release resources (%d packages%s%s: %s)'
+        % (len(release_pkgs), limit_note, rel_worker_note, ', '.join(all_release_resources)),
         flush=True,
     )
 
@@ -1250,7 +1268,8 @@ def _generate_distribution_cache_impl(
     rel_durations = {}
     rel_phase_start = time.perf_counter()
     with active_profiler.span('phase:release_fetch', kind='phase', dist_name=dist_name):
-        for pkg_name in release_pkgs:
+        release_work_items = []
+        for idx, pkg_name in enumerate(release_pkgs):
             repo = dist.repositories[dist.release_packages[pkg_name].repository_name].release_repository
             if repo.version is None:
                 active_profiler.record_instant_fetch(
@@ -1274,12 +1293,34 @@ def _generate_distribution_cache_impl(
                 else:
                     cache.release_resources[pkg_name] = {}
                 cache.release_resources[pkg_name]['version'] = repo.version
+            release_work_items.append((idx, pkg_name, repo))
 
+        def _fetch_rel_item(item):
+            idx, pkg_name, repo = item
+            local_counts = {}
+            local_durations = {}
+            local_errors = []
             _fetch_release_package_resources(
                 dist, dist_name, cache, pkg_name, repo, all_release_resources,
                 cache_config, neighbor_pool, has_release_cache_dict, active_profiler,
-                rel_counts, rel_durations, errors,
+                local_counts, local_durations, local_errors,
             )
+            return idx, local_counts, local_durations, local_errors
+
+        indexed_errors = []
+        for idx, local_counts, local_durations, local_errors in _run_parallel(
+            release_work_items, _fetch_rel_item, effective_workers, 'rosdistro-rel'
+        ):
+            for k, v in local_counts.items():
+                rel_counts[k] = rel_counts.get(k, 0) + v
+            for k, v in local_durations.items():
+                rel_durations[k] = rel_durations.get(k, 0.0) + v
+            if local_errors:
+                indexed_errors.append((idx, local_errors))
+
+        indexed_errors.sort(key=lambda item: item[0])
+        for _, local_errors in indexed_errors:
+            errors.extend(local_errors)
 
     rel_phase_dur = time.perf_counter() - rel_phase_start
     print(
