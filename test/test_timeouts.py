@@ -1169,3 +1169,241 @@ def test_temp_git_clone_does_not_retry_full_clone_after_shallow_timeout():
     assert '--depth' not in fallback_calls[1]
 
 
+def test_cross_run_release_negative_cache_ttl_invalidation_and_rate_limit(tmp_path, monkeypatch):
+    import datetime
+    from jsonschema import Draft202012Validator
+    import yaml
+    from rosdistro.distribution_cache_generator import generate_distribution_caches
+    from rosdistro.rate_limiter import HostRateLimitError
+
+    schema_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'src', 'rosdistro', 'rosdistro_cache_3.schema.json',
+    )
+    validator = Draft202012Validator(json.load(open(schema_path, 'r', encoding='utf-8')))
+
+    def _valid_pkg_xml(name, version='1.0.0'):
+        return (
+            '<?xml version="1.0"?><package format="2">'
+            '<name>%s</name><version>%s</version>'
+            '<description>desc</description>'
+            '<maintainer email="dev@example.com">Dev</maintainer>'
+            '<license>BSD</license></package>'
+        ) % (name, version)
+
+    dist_file_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'andino_rel': {
+                'release': {
+                    'packages': ['andino_pkg', 'sibling_pkg'],
+                    'tags': {'release': 'release/humble/{package}/{version}'},
+                    'url': 'https://github.com/Ekumen-OS/andino-release.git',
+                    'version': '1.0.0-1',
+                }
+            }
+        }
+    }
+
+    # 1. HostRateLimitError must NOT poison failed_release_packages.
+    cache_rl = DistributionCache(
+        'humble',
+        distribution_file_data=dist_file_data,
+        config={'release_package_resources': {'package.xml': True}, 'failure_retry_delta': 3600},
+    )
+    rl_mp = MagicMock(side_effect=HostRateLimitError('github.com', 60.0, reason='429 rate limited'))
+    with _capture_logs(level=logging.ERROR):
+        assert CachedManifestProvider(cache_rl, [rl_mp])(
+            'humble',
+            cache_rl.distribution_file.repositories['andino_rel'].release_repository,
+            'andino_pkg',
+            'package.xml',
+        ) is None
+    assert 'andino_pkg' not in cache_rl.failed_release_packages
+
+    # 2. Run 1: andino_pkg fails permanently; sibling_pkg succeeds in same repo.
+    cache1 = DistributionCache(
+        'humble',
+        distribution_file_data=dist_file_data,
+        config={'release_package_resources': {'package.xml': True}, 'failure_retry_delta': 3600},
+    )
+    rel_repo1 = cache1.distribution_file.repositories['andino_rel'].release_repository
+
+    def mixed_mp(dist_name, repo, pkg_name, filepath='package.xml'):
+        if pkg_name == 'andino_pkg':
+            raise PermanentManifestError('specified tag is not a git tag')
+        return _valid_pkg_xml(pkg_name, '1.0.0')
+
+    with _capture_logs(level=logging.ERROR):
+        prov1 = CachedManifestProvider(cache1, [mixed_mp])
+        assert prov1('humble', rel_repo1, 'andino_pkg', 'package.xml') is None
+        assert prov1('humble', rel_repo1, 'sibling_pkg', 'package.xml') is not None
+    assert 'andino_pkg' in cache1.failed_release_packages
+    assert cache1.failed_release_packages['andino_pkg']['permanent'] is True
+    assert cache1.failed_release_packages['andino_pkg']['tag'] == 'release/humble/andino_pkg/1.0.0-1'
+    assert 'sibling_pkg' not in cache1.failed_release_packages
+    assert 'sibling_pkg' in cache1.release_resources
+
+    # Format 3 colocates release_failures under repositories[repo] (keeping packages clean) and validates;
+    # legacy Format 2 omits it.
+    v3_data = cache1.get_data(version=3)
+    validator.validate(v3_data)
+    assert 'andino_pkg' not in v3_data['repositories']['andino_rel']['packages']
+    assert 'andino_pkg' in v3_data['repositories']['andino_rel']['release_failures']
+    assert 'release' in v3_data['repositories']['andino_rel']['packages']['sibling_pkg']
+    assert 'failed_release_packages' not in v3_data
+    legacy_data = cache1.get_legacy_data()
+    assert 'failed_release_packages' not in legacy_data
+
+    # 3. Persist to JSON and reload in Run 2 (within TTL): skips network fetch completely.
+    loaded = json.loads(json.dumps(v3_data))
+    cache2 = DistributionCache('humble', data=loaded)
+    cache2.update_distribution([dist_file_data])
+    assert 'andino_pkg' in cache2.failed_release_packages
+    never_called = MagicMock(side_effect=AssertionError('Must skip release pkg within failure_retry_delta'))
+    prov2 = CachedManifestProvider(cache2, [never_called])
+    assert prov2(
+        'humble',
+        cache2.distribution_file.repositories['andino_rel'].release_repository,
+        'andino_pkg',
+        'package.xml',
+    ) is None
+    assert prov2.last_fetch_info['fetch_type'] == 'cached_failure'
+    never_called.assert_not_called()
+
+    # 4. Run 3: distribution.yaml bumps version -> invalidated immediately and retried.
+    bumped_dist_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'andino_rel': {
+                'release': {
+                    'packages': ['andino_pkg', 'sibling_pkg'],
+                    'tags': {'release': 'release/humble/{package}/{version}'},
+                    'url': 'https://github.com/Ekumen-OS/andino-release.git',
+                    'version': '1.1.0-1',
+                }
+            }
+        }
+    }
+    cache3 = DistributionCache('humble', data=loaded)
+    cache3.update_distribution([bumped_dist_data])
+    assert 'andino_pkg' not in cache3.failed_release_packages
+    ok_mp = MagicMock(return_value=_valid_pkg_xml('andino_pkg', '1.1.0'))
+    assert CachedManifestProvider(cache3, [ok_mp])(
+        'humble',
+        cache3.distribution_file.repositories['andino_rel'].release_repository,
+        'andino_pkg',
+        'package.xml',
+    ) is not None
+    assert ok_mp.call_count == 1
+    assert 'andino_pkg' in cache3.release_resources
+    assert 'andino_pkg' not in cache3.failed_release_packages
+
+    # 5. Run 4: changing release tag template also invalidates cached release failure.
+    retagged_dist_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'andino_rel': {
+                'release': {
+                    'packages': ['andino_pkg', 'sibling_pkg'],
+                    'tags': {'release': 'v2/humble/{package}/{version}'},
+                    'url': 'https://github.com/Ekumen-OS/andino-release.git',
+                    'version': '1.0.0-1',
+                }
+            }
+        }
+    }
+    cache_retag = DistributionCache('humble', data=loaded)
+    cache_retag.update_distribution([retagged_dist_data])
+    assert 'andino_pkg' not in cache_retag.failed_release_packages
+
+    # 6. Run 5: TTL expired -> pruned during update_distribution.
+    cache4 = DistributionCache('humble', data=loaded)
+    cache4.failed_release_packages['andino_pkg']['failed_at'] = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
+    ).isoformat()
+    cache4.update_distribution([dist_file_data])
+    assert 'andino_pkg' not in cache4.failed_release_packages
+
+    # 7. failure_retry_delta=0 or removing package from distribution.yaml clears failed_release_packages.
+    cache5 = DistributionCache('humble', data=loaded)
+    assert 'andino_pkg' in cache5.failed_release_packages
+    cache5.apply_config({'failure_retry_delta': 0})
+    cache5.update_distribution([dist_file_data])
+    assert cache5.failed_release_packages == {}
+
+    cache6 = DistributionCache('humble', data=loaded)
+    cache6.update_distribution([{'type': 'distribution', 'version': 2, 'repositories': {}}])
+    assert cache6.failed_release_packages == {}
+
+    # 8. End-to-end InvalidPackage failure is cached across runs and skips GraphQL prefetch too.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('GITHUB_TOKEN', 'test-token')
+    dist_dir = tmp_path / 'humble'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'bad_xml_rel': {
+                'release': {
+                    'packages': ['bad_xml_pkg'],
+                    'tags': {'release': 'release/humble/{package}/{version}'},
+                    'url': 'https://github.com/org/bad-xml-release.git',
+                    'version': '1.0.0-1',
+                }
+            }
+        }
+    }), encoding='utf-8')
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': 4,
+        'distributions': {'humble': {'distribution': ['humble/distribution.yaml']}},
+    }), encoding='utf-8')
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+
+    fetch_calls = []
+
+    def invalid_xml_mp(dist_name, repo, pkg_name, filepath='package.xml'):
+        fetch_calls.append((pkg_name, filepath))
+        return '<package format="2"><name>bad_xml_pkg</name><version>1.0.0</version></package>'
+
+    cfg = {
+        'release_package_resources': {'package.xml': True, 'README.md': True},
+        'source_package_resources': {},
+        'source_repo_metadata': {},
+        'failure_retry_delta': 3600,
+    }
+    with patch('rosdistro.Distribution.default_manifest_providers', [invalid_xml_mp]), \
+            _capture_logs(level=logging.ERROR):
+        caches_r1 = generate_distribution_caches(
+            str(index_path), dist_names=['humble'], preclean=True, config=cfg,
+            include_source=False, output_dir=str(out_dir), use_pigz=False,
+        )
+    assert 'bad_xml_pkg' in caches_r1['humble'].failed_release_packages
+    assert caches_r1['humble'].failed_release_packages['bad_xml_pkg']['permanent'] is True
+    assert 'invalid package.xml' in caches_r1['humble'].failed_release_packages['bad_xml_pkg']['error']
+    assert 'bad_xml_pkg' not in caches_r1['humble'].release_resources
+    assert len(fetch_calls) == 1
+
+    # Warm Run 2 skips both provider fetch and GraphQL prefetch.
+    fetch_calls.clear()
+    with patch('rosdistro.Distribution.default_manifest_providers', [invalid_xml_mp]), \
+            patch(
+                'rosdistro.manifest_provider.github.prefetch_github_release_resources',
+                side_effect=AssertionError('Must skip GraphQL prefetch for cached release failure'),
+            ), \
+            _capture_logs(level=logging.ERROR):
+        caches_r2 = generate_distribution_caches(
+            str(index_path), dist_names=['humble'], preclean=False, config=cfg,
+            include_source=False, output_dir=str(out_dir), use_pigz=False,
+        )
+    assert fetch_calls == []
+    assert 'bad_xml_pkg' in caches_r2['humble'].failed_release_packages
+
+

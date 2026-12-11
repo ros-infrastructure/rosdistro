@@ -2032,3 +2032,123 @@ def test_merge_caches_and_merge_rosdep_offline_non_mutation_and_mirror_isolation
     assert merged_compat['keys']['k1']['resolved']['ubuntu']['*']['pip']['packages']['numpy']['version'] == '9.9-pypi-b'
     assert 'k2_extra' not in merged_compat['keys']
 
+
+def test_merge_failed_release_packages_rules(tmp_path, monkeypatch):
+    validator = _load_validator()
+    local_dir = tmp_path / 'local'
+    remote_dir = tmp_path / 'remote'
+    local_dir.mkdir()
+    remote_dir.mkdir()
+    monkeypatch.chdir(local_dir)
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    fresh_older = now_utc - datetime.timedelta(minutes=25)
+    fresh_newer = now_utc - datetime.timedelta(minutes=5)
+
+    def _rel_stanza(url, pkgs, version='1.0.0-1'):
+        return {
+            'release': {
+                'packages': pkgs,
+                'tags': {'release': 'release/rolling/{package}/{version}'},
+                'url': url,
+                'version': version,
+            }
+        }
+
+    repos = {
+        'repo_remote_ok': _rel_stanza('https://example.com/ok-release.git', ['pkg_remote_ok']),
+        'repo_dead_remote': _rel_stanza('https://example.com/dead-release.git', ['pkg_dead_remote', 'pkg_ok_sibling']),
+        'repo_failed_both': _rel_stanza('https://example.com/both-release.git', ['pkg_failed_both']),
+    }
+    dist_data = {'type': 'distribution', 'version': 2, 'repositories': repos}
+    cfg = CacheConfig({
+        'release_package_resources': {'package.xml': True},
+        'source_package_resources': {},
+        'source_repo_metadata': {},
+        'failure_retry_delta': 3600,
+    })
+
+    local_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
+    remote_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
+
+    # 1. Local failed, remote succeeded -> remote wins and failure is cleared.
+    local_cache.record_release_package_failure(
+        'pkg_remote_ok', 'https://example.com/ok-release.git', '1.0.0-1',
+        tag='release/rolling/pkg_remote_ok/1.0.0-1',
+        error='transient local error', failed_at=fresh_newer,
+    )
+    remote_cache.release_resources['pkg_remote_ok'] = {
+        'version': '1.0.0-1',
+        'package.xml': _pkg_xml('pkg_remote_ok', '1.0.0'),
+    }
+
+    # 2. Multi-package repo: sibling succeeds locally while dead pkg only failed in remote -> inherited.
+    local_cache.release_resources['pkg_ok_sibling'] = {
+        'version': '1.0.0-1',
+        'package.xml': _pkg_xml('pkg_ok_sibling', '1.0.0'),
+    }
+    remote_cache.record_release_package_failure(
+        'pkg_dead_remote', 'https://example.com/dead-release.git', '1.0.0-1',
+        tag='release/rolling/pkg_dead_remote/1.0.0-1',
+        error='404 Not Found', permanent=True, failed_at=fresh_newer,
+    )
+
+    # 3. Failed in both -> keeps newer failed_at.
+    local_cache.record_release_package_failure(
+        'pkg_failed_both', 'https://example.com/both-release.git', '1.0.0-1',
+        tag='release/rolling/pkg_failed_both/1.0.0-1',
+        error='older local error', failed_at=fresh_older,
+    )
+    remote_cache.record_release_package_failure(
+        'pkg_failed_both', 'https://example.com/both-release.git', '1.0.0-1',
+        tag='release/rolling/pkg_failed_both/1.0.0-1',
+        error='newer remote error', failed_at=fresh_newer,
+    )
+
+    _write_extended_cache_gz(local_dir / 'rolling-extended-cache.json.gz', local_cache)
+    remote_gz = remote_dir / 'rolling-extended-cache.json.gz'
+    _write_extended_cache_gz(remote_gz, remote_cache)
+
+    dist_dir = tmp_path / 'rolling'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump(dist_data), encoding='utf-8')
+    index_path = _write_index(tmp_path, {
+        'rolling': {
+            'distribution': ['rolling/distribution.yaml'],
+            'extended_distribution_cache': path_to_url(str(remote_gz)),
+        },
+    })
+
+    rel_calls = []
+
+    def fake_rel(dist_name, repo, pkg_name, filepath='package.xml'):
+        rel_calls.append(pkg_name)
+        return _pkg_xml(pkg_name, '1.0.0')
+
+    with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel]):
+        caches = generate_distribution_caches(
+            index_path, dist_names=['rolling'], config=cfg, include_source=False, use_pigz=False,
+        )
+
+    merged = caches['rolling']
+    # Dead packages were skipped via cached_failure; working packages came from local/remote cache.
+    assert rel_calls == []
+    assert 'pkg_remote_ok' in merged.release_resources
+    assert 'pkg_remote_ok' not in merged.failed_release_packages
+    assert 'pkg_ok_sibling' in merged.release_resources
+    assert 'pkg_ok_sibling' not in merged.failed_release_packages
+    assert 'pkg_dead_remote' in merged.failed_release_packages
+    assert merged.failed_release_packages['pkg_dead_remote']['error'] == '404 Not Found'
+    assert merged.failed_release_packages['pkg_failed_both']['error'] == 'newer remote error'
+    validator.validate(merged.get_data(version=3))
+
+    # Offline merge follows the exact same rules (success beats failure; newest failed_at wins).
+    offline_merged = DistributionCache.merge_caches(local_cache, remote_cache)
+    assert 'pkg_remote_ok' in offline_merged.release_resources
+    assert 'pkg_remote_ok' not in offline_merged.failed_release_packages
+    assert 'pkg_ok_sibling' in offline_merged.release_resources
+    assert offline_merged.failed_release_packages['pkg_dead_remote']['error'] == '404 Not Found'
+    assert offline_merged.failed_release_packages['pkg_failed_both']['error'] == 'newer remote error'
+    validator.validate(offline_merged.get_data(version=3))
+
+
