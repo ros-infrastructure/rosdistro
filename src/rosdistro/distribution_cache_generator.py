@@ -75,6 +75,7 @@ from .distribution_cache import (
     _run_parallel,
     _utc_now,
     compress_gzip,
+    decompress_gzip,
     load_cache_data,
     resolve_git_remote_ref,
 )
@@ -1064,6 +1065,7 @@ def generate_distribution_caches(
     ignore_local=False, include_source=False, debug=False, limit=None, config=None,
     output_dir=None, profiler=None, strict=False, min_update_delta=None,
     max_workers=None, rate_limiter=None, ignore_remote=False, cache_only=False,
+    use_pigz=None, pigz_level=None,
 ):
     if preclean and cache_only:
         raise ValueError('Cannot combine preclean and cache_only')
@@ -1140,6 +1142,9 @@ def generate_distribution_caches(
                             include_source=include_source,
                             write_extended=write_extended,
                             output_dir=output_dir,
+                            use_pigz=use_pigz,
+                            pigz_level=pigz_level,
+                            refresh_generated_at=not cache_only,
                         )
             if errors:
                 raise RuntimeError('\n'.join(errors))
@@ -1532,7 +1537,31 @@ class CacheYamlDumper(yaml.SafeDumper):
         return yaml.SafeDumper.represent_mapping(self, tag, mapping, flow_style)
 
 
-def _write_cache_file(dist_name, filename, target_path, fetch_type, data_bytes, compression=None):
+def _serialize_extended_json(data):
+    return json.dumps(
+        data,
+        separators=(',', ':'),
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode('utf-8')
+
+
+def _read_existing_gzip_plain(target_path):
+    if not os.path.isfile(target_path):
+        return None
+    try:
+        with open(target_path, 'rb') as f:
+            raw = f.read()
+        return decompress_gzip(raw)
+    except Exception:
+        return None
+
+
+def _write_cache_file(
+    dist_name, filename, target_path, fetch_type, data_bytes,
+    compression=None, use_pigz=None, pigz_level=None,
+):
     with trace_span(
         'cache:write',
         kind='fetch',
@@ -1540,20 +1569,37 @@ def _write_cache_file(dist_name, filename, target_path, fetch_type, data_bytes, 
         fetch_type=fetch_type,
         target=filename,
         dist_name=dist_name,
+        deferred_label=True,
     ) as wspan:
+        unchanged = False
         if compression == 'gzip':
-            with trace_operation('gzip:write', target=filename):
-                compressed_bytes = compress_gzip(data_bytes)
-                with open(target_path, 'wb') as f:
-                    f.write(compressed_bytes)
+            prior_plain = _read_existing_gzip_plain(target_path)
+            if prior_plain is not None and prior_plain == data_bytes:
+                unchanged = True
+            else:
+                with trace_operation('gzip:write', target=filename):
+                    compressed_bytes = compress_gzip(
+                        data_bytes, use_pigz=use_pigz, pigz_level=pigz_level
+                    )
+                    with open(target_path, 'wb') as f:
+                        f.write(compressed_bytes)
         else:
-            with open(target_path, 'wb') as f:
-                f.write(data_bytes)
+            if os.path.isfile(target_path):
+                try:
+                    with open(target_path, 'rb') as f:
+                        if f.read() == data_bytes:
+                            unchanged = True
+                except OSError:
+                    pass
+            if not unchanged:
+                with open(target_path, 'wb') as f:
+                    f.write(data_bytes)
+        wspan.status = 'unchanged' if unchanged else 'ok'
     report_fetch(
         'cache:write',
         filename,
         fetch_type,
-        status='ok',
+        status=wspan.status,
         duration_s=wspan.duration_s,
         dist_name=dist_name,
         detail=('path=%s' % target_path) if target_path != filename else None,
@@ -1562,7 +1608,8 @@ def _write_cache_file(dist_name, filename, target_path, fetch_type, data_bytes, 
 
 
 def write_distribution_cache(
-    dist_name, cache, include_source=False, write_extended=False, output_dir='.'
+    dist_name, cache, include_source=False, write_extended=False, output_dir='.',
+    use_pigz=None, pigz_level=None, refresh_generated_at=True,
 ):
     """Serialize and write cache files for a single distribution."""
     if output_dir not in (None, '', '.'):
@@ -1586,29 +1633,30 @@ def write_distribution_cache(
         _write_cache_file(
             dist_name, legacy_gz_name, _target(legacy_gz_name),
             'legacy_gzip', legacy_data, compression='gzip',
+            use_pigz=use_pigz, pigz_level=pigz_level,
         )
 
         # Write the extended Format 3 cache when requested (e.g. --config or --extended)
         if write_extended:
-            cache.generated_at = format_utc_timestamp(strip_microseconds=True)
-            with trace_operation('json:dump', fetch_type='extended_json', target=dist_name):
-                ext_data = _ensure_str_keys(cache.get_data(version=3))
-                extended_data = json.dumps(
-                    ext_data,
-                    separators=(',', ':'),
-                    sort_keys=True,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                ).encode('utf-8')
             extended_json_name = '%s-extended-cache.json' % dist_name
+            extended_json_path = _target(extended_json_name)
+            extended_gz_name = '%s-extended-cache.json.gz' % dist_name
+            extended_gz_path = _target(extended_gz_name)
+
+            with trace_operation('json:dump', fetch_type='extended_json', target=dist_name):
+                if refresh_generated_at or cache.generated_at is None:
+                    cache.generated_at = format_utc_timestamp(strip_microseconds=True)
+                ext_data = _ensure_str_keys(cache.get_data(version=3))
+                extended_data = _serialize_extended_json(ext_data)
+
             _write_cache_file(
-                dist_name, extended_json_name, _target(extended_json_name),
+                dist_name, extended_json_name, extended_json_path,
                 'extended_json', extended_data, compression=None,
             )
-            extended_gz_name = '%s-extended-cache.json.gz' % dist_name
             _write_cache_file(
-                dist_name, extended_gz_name, _target(extended_gz_name),
+                dist_name, extended_gz_name, extended_gz_path,
                 'extended_gzip', extended_data, compression='gzip',
+                use_pigz=use_pigz, pigz_level=pigz_level,
             )
 
 
