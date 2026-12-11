@@ -1112,3 +1112,60 @@ def test_zero_package_repo_is_cache_hit_and_preserves_metadata():
     dist = Distribution(cache.distribution_file, source_manifest_providers=[])
     dist._source_repo_resources['docs_only'] = empty_pkg_cache
     assert dist.is_source_metadata_crawled('readme', repo_name='docs_only') is True
+
+
+def test_temp_git_clone_does_not_retry_full_clone_after_shallow_timeout():
+    repo = SourceRepositorySpecification('stalled_host', {
+        'type': 'git',
+        'url': 'https://dead.example.invalid/org/repo.git',
+        'version': 'main',
+    })
+
+    # 1. Shallow clone timeout -> fail fast without a second full git clone.
+    timeout_calls = []
+
+    def fake_timeout_cmd(self, *args):
+        if args == ('--version',):
+            return {'returncode': 0, 'output': 'git version 2.40.0'}
+        timeout_calls.append(args)
+        return {
+            'returncode': 124,
+            'timed_out': True,
+            'output': '',
+            'error': 'Command timed out after 120 seconds',
+        }
+
+    with patch('rosdistro.manifest_provider.git.Git.command', fake_timeout_cmd):
+        try:
+            git_source_manifest_provider(repo)
+            assert False, 'Expected RuntimeError on shallow clone timeout'
+        except RuntimeError as e:
+            assert 'timed out' in str(e)
+    assert len(timeout_calls) == 1
+    assert '--depth' in timeout_calls[0]
+
+    # 2. Non-timeout shallow clone error (e.g. server rejects shallow clone of SHA) -> falls back to full clone.
+    fallback_calls = []
+
+    def fake_non_timeout_cmd(self, *args):
+        if args == ('--version',):
+            return {'returncode': 0, 'output': 'git version 2.40.0'}
+        fallback_calls.append(args)
+        return {
+            'returncode': 128,
+            'timed_out': False,
+            'output': '',
+            'error': 'fatal: Remote branch deadbeef not found in upstream origin',
+        }
+
+    with patch('rosdistro.manifest_provider.git.Git.command', fake_non_timeout_cmd):
+        try:
+            git_source_manifest_provider(repo)
+            assert False, 'Expected RuntimeError when both shallow and full clone fail'
+        except RuntimeError:
+            pass
+    assert len(fallback_calls) == 2
+    assert '--depth' in fallback_calls[0]
+    assert '--depth' not in fallback_calls[1]
+
+
