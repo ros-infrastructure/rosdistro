@@ -84,7 +84,7 @@ Because spans are emitted through `opentelemetry.trace` with `rosdistro.*` attri
 This repository provides two decoupled reusable GitHub Actions workflows (`on: workflow_call` only — they do not run or deploy in `ros-infrastructure/rosdistro` itself):
 
 - `.github/workflows/build_cache.yaml`: Installs the matching `rosdistro` commit (via `job.workflow_repository` and `job.workflow_sha`), restores and saves `_cache/*-extended-cache.json.gz` in the caller repository's GitHub Actions cache (`if: always()` so partial per-distro progress is retained on failures or timeouts), runs `rosdistro_build_cache` (which uses `pigz -11` automatically when `pigz` is available on `PATH`, falling back to Python's stdlib `gzip`, configurable via `ROSDISTRO_USE_PIGZ=0`), stages files for distributions listed in the index, and uploads a backend-agnostic workflow artifact (`rosdistro-cache` by default). Requires only `contents: read`.
-- `.github/workflows/publish_cache_pages.yaml`: Downloads the staged cache artifact by `artifact-name`, generates a lightweight `index.html` directory listing for directories that do not already contain one (disable with `generate-index: false`), packages the site with `actions/upload-pages-artifact`, and deploys it in a separate job with `actions/deploy-pages` (requires `contents: read`, `pages: write`, and `id-token: write`). Replace this job (or add a sibling job consuming the same `artifact-name`) when publishing to external flat-file hosting such as `ros.org` (which provides its own directory listings).
+- `.github/workflows/publish_cache_pages.yaml`: Downloads the staged cache artifact by `artifact-name`, generates a lightweight `index.html` directory listing and sibling DEB822 `Release` file manifest for directories that do not already contain an `index.html` (disable with `generate-index: false`), packages the site with `actions/upload-pages-artifact`, and deploys it in a separate job with `actions/deploy-pages` (requires `contents: read`, `pages: write`, and `id-token: write`). Each `Release` file lists indexed files under `SHA256:` (`<sha256> <size> <path>`) so downstream consumers can check which cache files changed before downloading them. Replace this job (or add a sibling job consuming the same `artifact-name`) when publishing to external flat-file hosting such as `ros.org` (which provides its own directory listings).
 
 ### Example Caller Repository Setup
 
@@ -159,3 +159,17 @@ jobs:
   - `secrets.github-token`: Optional token with a higher GitHub API rate limit than the default `GITHUB_TOKEN`.
 - **Scheduled runs**: GitHub only runs `schedule` triggers on the caller repository's default branch (`main`) and automatically pauses scheduled workflows in public repositories with no commits for 60 days.
 
+### Generated DEB822 `Release` Manifest
+
+When `publish_cache_pages.yaml` generates an `index.html` for a directory (and no `Release` file already exists there), it writes a sibling Debian-style DEB822 `Release` manifest indexing all non-hidden files under that directory (excluding `index.html` and `Release`) and links it from `index.html`:
+
+```text
+Origin: <owner>/<repo>
+Date: Fri, 11 Dec 2026 19:45:55 UTC
+Description: Index of /<repo>/
+SHA256:
+ <64-hex-sha256>           168988 rolling-cache.yaml.gz
+ <64-hex-sha256>           857071 rolling-extended-cache.json.gz
+```
+
+Consumers can parse `Release` with `debian.deb822.Release`, `apt_pkg`, or Python's stdlib `email.parser`, and compare each file's SHA-256 digest and byte size against previously fetched metadata to download only caches that have changed.
