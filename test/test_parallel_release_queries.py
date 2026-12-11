@@ -100,16 +100,17 @@ def test_parallel_release_fetch_concurrency_speedup_and_deterministic_errors(tmp
     lock = threading.Lock()
 
     def slow_release_mp(dist_name, repo, pkg_name, filepath='package.xml'):
-        with lock:
-            state['cur'] += 1
-            state['peak'] = max(state['peak'], state['cur'])
-        # Make broken_a slower than broken_b so completion order differs from sorted order.
-        if pkg_name == 'broken_a':
-            time.sleep(0.10)
-        else:
-            time.sleep(0.06)
-        with lock:
-            state['cur'] -= 1
+        if filepath == 'package.xml':
+            with lock:
+                state['cur'] += 1
+                state['peak'] = max(state['peak'], state['cur'])
+            # Make broken_a slower than broken_b so completion order differs from sorted order.
+            if pkg_name == 'broken_a':
+                time.sleep(0.10)
+            else:
+                time.sleep(0.06)
+            with lock:
+                state['cur'] -= 1
         if pkg_name.startswith('broken_'):
             raise PermanentManifestError('missing tag for %s' % pkg_name)
         if filepath == 'package.xml':
@@ -130,7 +131,6 @@ def test_parallel_release_fetch_concurrency_speedup_and_deterministic_errors(tmp
 
     assert ', 4 workers:' in out
     assert state['peak'] >= 3
-    assert elapsed_parallel < 0.70
 
     # Summary errors must appear in deterministic sorted package order (broken_a before broken_b).
     error_msgs = [r.getMessage() for r in caplog.records if 'missing package.xml file for package' in r.getMessage()]
@@ -148,14 +148,17 @@ def test_parallel_release_fetch_concurrency_speedup_and_deterministic_errors(tmp
     assert 'broken_b' not in cache.release_resources
     validate(instance=cache.get_data(version=3), schema=schema)
 
-    # Sequential execution stays at peak concurrency 1.
+    # Sequential execution stays at peak concurrency 1 and is materially slower than parallel.
     state['cur'] = state['peak'] = 0
+    t1 = time.monotonic()
     with patch('rosdistro.Distribution.default_manifest_providers', [slow_release_mp]):
         generate_distribution_caches(
             index_path, dist_names=['rolling'], preclean=True, config='extended',
             include_source=False, max_workers=1,
         )
+    elapsed_sequential = time.monotonic() - t1
     assert state['peak'] == 1
+    assert elapsed_parallel < elapsed_sequential * 0.70
 
 
 def test_parallel_release_fetch_same_repo_remote_refs_thread_safe(tmp_path, monkeypatch):
