@@ -656,6 +656,21 @@ def _cleanup_failed_release_pkg(cache, has_release_cache_dict, pkg_name, drop_ke
                 del cache.release_resources[pkg_name]
 
 
+def _has_github_release_provider(dist):
+    from .manifest_provider.engine import provider_for
+    from .manifest_provider.github import GitHubProvider
+    providers = getattr(dist, '_manifest_providers', None)
+    if not isinstance(providers, (list, tuple)):
+        return False
+    for mp in providers:
+        inner = getattr(mp, '_manifest_providers', None)
+        candidates = inner if isinstance(inner, (list, tuple)) else (mp,)
+        for cand in candidates:
+            if isinstance(provider_for(cand), GitHubProvider):
+                return True
+    return False
+
+
 def _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name):
     if not has_release_cache_dict:
         return False
@@ -1295,6 +1310,59 @@ def _generate_distribution_cache_impl(
                 cache.release_resources[pkg_name]['version'] = repo.version
             release_work_items.append((idx, pkg_name, repo))
 
+        prefetched_repos = []
+        if release_work_items and _has_github_release_provider(dist):
+            from .manifest_provider import github as github_mp
+            gh_requests = []
+            repos_by_url_tag = {}
+            for _, pkg_name, repo in release_work_items:
+                if getattr(repo, 'type', 'git') != 'git':
+                    continue
+                missing_fps = [
+                    fp for fp in all_release_resources
+                    if not _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, fp)
+                ]
+                if not missing_fps:
+                    continue
+                try:
+                    release_tag = repo.get_release_tag(pkg_name)
+                except KeyError:
+                    continue
+                if not release_tag:
+                    continue
+                gh_requests.append((repo.url, release_tag, missing_fps))
+                repos_by_url_tag.setdefault((repo.url, release_tag), []).append(repo)
+
+            if gh_requests:
+                with trace_operation(
+                    'cache:github_graphql_release_batch',
+                    fetch_type='github_graphql',
+                    target=dist_name,
+                ) as gql_span:
+                    verified_tags, prefetched_files = github_mp.prefetch_github_release_resources(
+                        gh_requests, max_workers=effective_workers
+                    )
+                    gql_span.detail = 'requested=%d, tags=%d, files=%d' % (
+                        len(gh_requests), len(verified_tags), len(prefetched_files)
+                    )
+                if verified_tags:
+                    for (url, tag) in verified_tags:
+                        for repo in repos_by_url_tag.get((url, tag), ()):
+                            if hasattr(repo, 'record_verified_remote_tag'):
+                                repo.record_verified_remote_tag(tag)
+                if prefetched_files:
+                    touched_ids = set()
+                    for (url, tag, norm_fp), content in prefetched_files.items():
+                        for repo in repos_by_url_tag.get((url, tag), ()):
+                            if id(repo) not in touched_ids:
+                                touched_ids.add(id(repo))
+                                prefetched_repos.append(repo)
+                            tag_map = getattr(repo, '_prefetched_tag_files', None)
+                            if tag_map is None:
+                                tag_map = {}
+                                repo._prefetched_tag_files = tag_map
+                            tag_map[(tag, norm_fp)] = content
+
         def _fetch_rel_item(item):
             idx, pkg_name, repo = item
             local_counts = {}
@@ -1308,15 +1376,20 @@ def _generate_distribution_cache_impl(
             return idx, local_counts, local_durations, local_errors
 
         indexed_errors = []
-        for idx, local_counts, local_durations, local_errors in _run_parallel(
-            release_work_items, _fetch_rel_item, effective_workers, 'rosdistro-rel'
-        ):
-            for k, v in local_counts.items():
-                rel_counts[k] = rel_counts.get(k, 0) + v
-            for k, v in local_durations.items():
-                rel_durations[k] = rel_durations.get(k, 0.0) + v
-            if local_errors:
-                indexed_errors.append((idx, local_errors))
+        try:
+            for idx, local_counts, local_durations, local_errors in _run_parallel(
+                release_work_items, _fetch_rel_item, effective_workers, 'rosdistro-rel'
+            ):
+                for k, v in local_counts.items():
+                    rel_counts[k] = rel_counts.get(k, 0) + v
+                for k, v in local_durations.items():
+                    rel_durations[k] = rel_durations.get(k, 0.0) + v
+                if local_errors:
+                    indexed_errors.append((idx, local_errors))
+        finally:
+            for repo in prefetched_repos:
+                if hasattr(repo, '_prefetched_tag_files'):
+                    delattr(repo, '_prefetched_tag_files')
 
         indexed_errors.sort(key=lambda item: item[0])
         for _, local_errors in indexed_errors:
