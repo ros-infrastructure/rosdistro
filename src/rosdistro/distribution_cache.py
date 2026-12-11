@@ -962,6 +962,7 @@ class DistributionCache(object):
 
         self.release_resources = {}
         raw_source_repos = {}
+        self.failed_release_packages = {}
         self.failed_source_repos = {}
 
         if data and inbound_version == 3:
@@ -982,6 +983,11 @@ class DistributionCache(object):
                     raw_source_repos[repo_name] = hydrated_src
                 if isinstance(repo_entry.get('source_failure'), dict):
                     self.failed_source_repos[repo_name] = copy.deepcopy(repo_entry['source_failure'])
+                rel_failures = repo_entry.get('release_failures')
+                if isinstance(rel_failures, dict):
+                    for pkg_name, fail_entry in rel_failures.items():
+                        if isinstance(fail_entry, dict):
+                            self.failed_release_packages[pkg_name] = copy.deepcopy(fail_entry)
             reconstructed_dist = {
                 'type': 'distribution',
                 'version': 2,
@@ -1025,6 +1031,7 @@ class DistributionCache(object):
         self._rosdep_merge_candidates = None
         if '_last_update_time' in self.rosdep_resources and 'last_update_time' not in self.rosdep_resources:
             self.rosdep_resources['last_update_time'] = self.rosdep_resources.pop('_last_update_time')
+        self._session_failed_release_packages = set()
         self._session_failed_source_repos = set()
         self._lock = threading.RLock()
         self.distribution_file.source_packages = self.get_source_packages()
@@ -1056,6 +1063,10 @@ class DistributionCache(object):
         self.__dict__.setdefault('generated_at', None)
         self.__dict__.setdefault('_config_inferred', False)
         self.__dict__.setdefault('_rosdep_merge_candidates', None)
+        self.__dict__.setdefault('failed_release_packages', {})
+        self.__dict__.setdefault('_session_failed_release_packages', set())
+        self.__dict__.setdefault('failed_source_repos', {})
+        self.__dict__.setdefault('_session_failed_source_repos', set())
         self._lock = threading.RLock()
 
     def set_distribution_metadata(
@@ -1087,6 +1098,64 @@ class DistributionCache(object):
     @staticmethod
     def _parse_timestamp(value):
         return parse_iso_timestamp(value)
+
+    @staticmethod
+    def _release_failure_session_key(pkg_name, url, version=None, tag=None):
+        if tag is not None:
+            return (url, version, tag)
+        return (pkg_name, url, version, None)
+
+    def record_release_package_failure(
+        self, pkg_name, url, version=None, tag=None, error=None, permanent=False, failed_at=None
+    ):
+        """Record a failed release package fetch for within-run and cross-run negative caching."""
+        ts = format_utc_timestamp(failed_at)
+        entry = {
+            'url': str(url),
+            'version': version,
+            'failed_at': ts,
+            'permanent': bool(permanent),
+        }
+        if tag is not None:
+            entry['tag'] = str(tag)
+        if error is not None:
+            error_str = str(error)
+            if len(error_str) > 500:
+                error_str = error_str[:497] + '...'
+            entry['error'] = error_str
+        session_key = self._release_failure_session_key(pkg_name, url, version, tag)
+        with self._lock:
+            self._session_failed_release_packages.add(session_key)
+            self.failed_release_packages[pkg_name] = entry
+
+    def clear_release_package_failure(self, pkg_name, url=None, version=None, tag=None):
+        """Clear any cached release failure record for *pkg_name*."""
+        with self._lock:
+            self.failed_release_packages.pop(pkg_name, None)
+            if url is not None:
+                session_key = self._release_failure_session_key(pkg_name, url, version, tag)
+                self._session_failed_release_packages.discard(session_key)
+
+    def is_release_package_failed(self, pkg_name, url, version=None, tag=None, now=None):
+        """Return True if *(pkg_name, url, version, tag)* failed earlier in this run or within TTL."""
+        session_key = self._release_failure_session_key(pkg_name, url, version, tag)
+        with self._lock:
+            if session_key in self._session_failed_release_packages:
+                return True
+            entry = self.failed_release_packages.get(pkg_name)
+        if not isinstance(entry, dict):
+            return False
+        if entry.get('url') != url or entry.get('version') != version:
+            return False
+        if tag is not None and entry.get('tag') is not None and entry.get('tag') != tag:
+            return False
+        retry_delta = self.config.failure_retry_delta
+        if retry_delta <= 0:
+            return False
+        failed_at = self._parse_timestamp(entry.get('failed_at'))
+        if failed_at is None:
+            return False
+        return _age_seconds(failed_at, now=now) < retry_delta
 
     def record_source_repo_failure(
         self, repo_name, url, version=None, error=None, permanent=False, failed_at=None
@@ -1218,6 +1287,8 @@ class DistributionCache(object):
                         del pkg_data[key]
                         set_truncation_entry(pkg_data, key, None)
             _prune_truncation_map(pkg_data)
+        if 'package.xml' not in enabled_rel:
+            self.failed_release_packages = {}
 
         # Reconcile source_repo_resources
         if not new_cfg.has_any_source_enabled():
@@ -1483,11 +1554,25 @@ class DistributionCache(object):
                 owner_repo = pkg_name
             release_pkgs_by_repo.setdefault(owner_repo, {})[pkg_name] = pkg_data
 
+        failed_release_pkgs_by_repo = {}
+        for pkg_name, fail_entry in self.failed_release_packages.items():
+            if not isinstance(fail_entry, dict):
+                continue
+            rel_pkg = self.distribution_file.release_packages.get(pkg_name)
+            if rel_pkg is not None:
+                owner_repo = rel_pkg.repository_name
+            elif pkg_name in source_pkg_to_repo:
+                owner_repo = source_pkg_to_repo[pkg_name]
+            else:
+                owner_repo = pkg_name
+            failed_release_pkgs_by_repo.setdefault(owner_repo, {})[pkg_name] = fail_entry
+
         all_repo_names = sorted(
             set(dist_repos_map.keys())
             | set(self.source_repo_resources.keys())
             | set(self.failed_source_repos.keys())
             | set(release_pkgs_by_repo.keys())
+            | set(failed_release_pkgs_by_repo.keys())
         )
         repositories = {}
         for repo_name in all_repo_names:
@@ -1508,6 +1593,11 @@ class DistributionCache(object):
 
             if repo_name in self.failed_source_repos:
                 repo_entry['source_failure'] = copy.deepcopy(self.failed_source_repos[repo_name])
+            if repo_name in failed_release_pkgs_by_repo:
+                repo_entry['release_failures'] = {
+                    pkg_name: copy.deepcopy(fail_entry)
+                    for pkg_name, fail_entry in sorted(failed_release_pkgs_by_repo[repo_name].items())
+                }
             repositories[repo_name] = repo_entry
 
         data['repositories'] = repositories
@@ -1981,6 +2071,65 @@ class DistributionCache(object):
         )
         return fetch_type, status
 
+    def _merge_and_prune_failed_release_packages(
+        self, dist_file, existing_local_failures, prepared_secondaries
+    ):
+        """Merge and prune historical release negative-cache entries after release validation."""
+        dist_name = self.distribution_file.name
+        all_failure_maps = [(0, existing_local_failures)] + [
+            (idx + 1, getattr(sec_cache, 'failed_release_packages', None) or {})
+            for idx, (_, sec_cache) in enumerate(prepared_secondaries)
+        ]
+        all_pkg_names = set()
+        for _, fmap in all_failure_maps:
+            if isinstance(fmap, dict):
+                all_pkg_names.update(fmap.keys())
+        if not all_pkg_names:
+            return
+
+        with trace_operation('cache:prune_failed_release', target=dist_name):
+            now = _utc_now()
+            failure_retry_delta = self.config.failure_retry_delta
+            if failure_retry_delta <= 0:
+                return
+            for pkg_name in sorted(all_pkg_names):
+                rel_entry = self.release_resources.get(pkg_name)
+                if (
+                    (isinstance(rel_entry, dict) and rel_entry.get('package.xml'))
+                    or pkg_name in self.failed_release_packages
+                ):
+                    continue
+                target_identity = self._get_release_identity(dist_file, pkg_name)
+                if target_identity is None or target_identity[2] is None:
+                    continue
+                _, target_url, target_version, target_tag = target_identity
+                best_key = None
+                best_entry = None
+                for priority, fmap in all_failure_maps:
+                    if not isinstance(fmap, dict):
+                        continue
+                    entry = fmap.get(pkg_name)
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get('url') != target_url or entry.get('version') != target_version:
+                        continue
+                    if (
+                        target_tag is not None
+                        and entry.get('tag') is not None
+                        and entry.get('tag') != target_tag
+                    ):
+                        continue
+                    failed_at = self._parse_timestamp(entry.get('failed_at'))
+                    if failed_at is None or _age_seconds(failed_at, now=now) >= failure_retry_delta:
+                        continue
+                    ts_utc = _to_utc_datetime(failed_at)
+                    key = (ts_utc.timestamp(), -priority)
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_entry = entry
+                if best_entry is not None:
+                    self.failed_release_packages[pkg_name] = copy.deepcopy(best_entry)
+
     def _merge_and_prune_failed_source_repos(
         self, dist_file, existing_local_failures, prepared_secondaries, shared_refs
     ):
@@ -2093,8 +2242,15 @@ class DistributionCache(object):
         self._distribution_file_data = distribution_file_data
         dist_file = create_distribution_file(dist_name, self._distribution_file_data)
 
+        # Snapshot historical local release failures; merge/prune after release validation.
+        existing_local_release_failures = dict(self.failed_release_packages)
+        self.failed_release_packages = {}
+
         # Validate and merge release package caches against target distribution_file
         self._validate_and_merge_release_resources(dist_file, prepared_secondaries)
+        self._merge_and_prune_failed_release_packages(
+            dist_file, existing_local_release_failures, prepared_secondaries
+        )
 
         # Snapshot historical local failures; validation may record brand-new failures into
         # self.failed_source_repos, and historical failures are merged/pruned afterwards.
@@ -2246,6 +2402,11 @@ class DistributionCache(object):
         for rc in (getattr(cache, 'source_repo_resources', None) or {}).values():
             if isinstance(rc, SourceRepositoryCache):
                 ts = _to_utc_datetime(rc.last_update_time())
+                if ts is not None and (latest is None or ts > latest):
+                    latest = ts
+        for entry in (getattr(cache, 'failed_release_packages', None) or {}).values():
+            if isinstance(entry, dict):
+                ts = _to_utc_datetime(cls._parse_timestamp(entry.get('failed_at')))
                 if ts is not None and (latest is None or ts > latest):
                     latest = ts
         for entry in (getattr(cache, 'failed_source_repos', None) or {}).values():
@@ -2463,7 +2624,42 @@ class DistributionCache(object):
             merged.source_repo_resources[repo_name] = copy.deepcopy(winner.repo_cache)
             src_counts[winner.source] += 1
 
-        # 3. Merge failed_source_repos (success always beats failure; newest failed_at wins)
+        # 3. Merge failed_release_packages and failed_source_repos
+        #    (success always beats failure; newest failed_at wins)
+        for pkg_name in sorted(
+            set(base.failed_release_packages) | set(other.failed_release_packages)
+        ):
+            rel_entry = merged.release_resources.get(pkg_name)
+            if isinstance(rel_entry, dict) and rel_entry.get('package.xml'):
+                continue
+            target_identity = cls._get_release_identity(target_dist_file, pkg_name)
+            if target_identity is None or target_identity[2] is None:
+                continue
+            _, target_url, target_version, target_tag = target_identity
+            best_key = None
+            best_entry = None
+            for priority, fmap in (
+                (0, base.failed_release_packages), (1, other.failed_release_packages)
+            ):
+                entry = fmap.get(pkg_name)
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get('url') != target_url or entry.get('version') != target_version:
+                    continue
+                if (
+                    target_tag is not None
+                    and entry.get('tag') is not None
+                    and entry.get('tag') != target_tag
+                ):
+                    continue
+                ts = _to_utc_datetime(cls._parse_timestamp(entry.get('failed_at')))
+                key = (1 if ts is not None else 0, ts.timestamp() if ts is not None else float('-inf'), -priority)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_entry = entry
+            if best_entry is not None:
+                merged.failed_release_packages[pkg_name] = copy.deepcopy(best_entry)
+
         for repo_name in sorted(set(base.failed_source_repos) | set(other.failed_source_repos)):
             if repo_name in merged.source_repo_resources:
                 continue
@@ -2537,3 +2733,7 @@ class DistributionCache(object):
             if pkg_name not in self.distribution_file.release_packages:
                 logger.debug('Removing obsolete release resources for "%s"' % pkg_name)
                 del self.release_resources[pkg_name]
+        for pkg_name in list(self.failed_release_packages.keys()):
+            if pkg_name not in self.distribution_file.release_packages:
+                logger.debug('Removing obsolete release failure for "%s"' % pkg_name)
+                del self.failed_release_packages[pkg_name]

@@ -684,6 +684,37 @@ def _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resourc
         return resource_name in pkg_data
 
 
+def _get_release_tag_safe(repo, pkg_name):
+    try:
+        return repo.get_release_tag(pkg_name)
+    except Exception:
+        return None
+
+
+def _is_release_pkg_failed(cache, pkg_name, repo):
+    if not isinstance(getattr(cache, 'failed_release_packages', None), dict):
+        return False
+    if not hasattr(cache, 'is_release_package_failed'):
+        return False
+    tag = _get_release_tag_safe(repo, pkg_name)
+    return bool(
+        cache.is_release_package_failed(
+            pkg_name, getattr(repo, 'url', None), getattr(repo, 'version', None), tag=tag,
+        )
+    )
+
+
+def _clear_release_pkg_failure(cache, pkg_name, repo):
+    if (
+        isinstance(getattr(cache, 'failed_release_packages', None), dict)
+        and hasattr(cache, 'clear_release_package_failure')
+    ):
+        tag = _get_release_tag_safe(repo, pkg_name)
+        cache.clear_release_package_failure(
+            pkg_name, url=getattr(repo, 'url', None), version=getattr(repo, 'version', None), tag=tag,
+        )
+
+
 def _validate_release_package_xml(
     dist_name, pkg_name, repo, content, cache, has_release_cache_dict, errors, drop_keys=None,
 ):
@@ -697,6 +728,18 @@ def _validate_release_package_xml(
     except InvalidPackage as e:
         errors.append('%s: invalid package.xml file for package "%s": %s' % (dist_name, pkg_name, e))
         _cleanup_failed_release_pkg(cache, has_release_cache_dict, pkg_name, drop_keys)
+        if (
+            isinstance(getattr(cache, 'failed_release_packages', None), dict)
+            and hasattr(cache, 'record_release_package_failure')
+        ):
+            cache.record_release_package_failure(
+                pkg_name,
+                getattr(repo, 'url', ''),
+                getattr(repo, 'version', None),
+                tag=_get_release_tag_safe(repo, pkg_name),
+                error='invalid package.xml: %s' % e,
+                permanent=True,
+            )
         return False
     if not re.match(r'^%s(-[\dA-z~\+\.]+)?$' % re.escape(pkg.version), repo.version):
         errors.append(
@@ -736,6 +779,8 @@ def _fetch_release_package_resources(
     # 1. Resolve cache hits and neighbor copies first so only truly missing files hit providers.
     pending = []
     cache_lock = _get_cache_lock(cache)
+    pkg_xml_cached = _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, 'package.xml')
+    is_known_failed = (not pkg_xml_cached) and _is_release_pkg_failed(cache, pkg_name, repo)
     for resource_name in all_release_resources:
         was_cached = _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name)
         if was_cached:
@@ -752,7 +797,7 @@ def _fetch_release_package_resources(
                     return
             continue
 
-        if neighbor_pool is not None and has_release_cache_dict:
+        if not is_known_failed and neighbor_pool is not None and has_release_cache_dict:
             found, copied_val, neighbor_dist, copied_trunc = neighbor_pool.find_release_resource(
                 dist_name, pkg_name, repo, resource_name, cache_config
             )
@@ -771,6 +816,8 @@ def _fetch_release_package_resources(
                         pkg_entry = cache.release_resources.setdefault(pkg_name, {})
                         pkg_entry[resource_name] = copied_val
                         set_truncation_entry(pkg_entry, resource_name, copied_trunc)
+                    if resource_name == 'package.xml' and copied_val:
+                        _clear_release_pkg_failure(cache, pkg_name, repo)
                     if resource_name == 'package.xml':
                         content = dist.get_release_package_xml(pkg_name)
                     else:
@@ -891,6 +938,7 @@ def _fetch_release_resource(
     recording timing and emitting standardized framework output."""
     cache_lock = _get_cache_lock(cache)
     was_cached = _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name)
+    is_known_failed = (not was_cached) and _is_release_pkg_failed(cache, pkg_name, repo)
 
     copied_from_neighbor = False
     neighbor_dist = None
@@ -904,7 +952,7 @@ def _fetch_release_resource(
         dist_name=dist_name,
         deferred_label=True,
     ) as fetch_span:
-        if not was_cached and neighbor_pool is not None and has_release_cache_dict:
+        if not was_cached and not is_known_failed and neighbor_pool is not None and has_release_cache_dict:
             found, copied_val, neighbor_dist, copied_trunc = neighbor_pool.find_release_resource(
                 dist_name, pkg_name, repo, resource_name, cache_config
             )
@@ -913,6 +961,8 @@ def _fetch_release_resource(
                     pkg_entry = cache.release_resources.setdefault(pkg_name, {})
                     pkg_entry[resource_name] = copied_val
                     set_truncation_entry(pkg_entry, resource_name, copied_trunc)
+                if resource_name == 'package.xml' and copied_val:
+                    _clear_release_pkg_failure(cache, pkg_name, repo)
                 copied_from_neighbor = True
 
         if resource_name == 'package.xml':
@@ -928,6 +978,9 @@ def _fetch_release_resource(
         elif was_cached:
             fetch_type = 'cache'
             status = 'ok' if content is not None else 'not_found'
+        elif is_known_failed:
+            fetch_type = 'cached_failure'
+            status = 'skipped'
         else:
             info = _get_last_provider_fetch_info(dist, '_manifest_providers')
             if info is not None:
@@ -1310,9 +1363,10 @@ def _generate_distribution_cache_impl(
                     if cached_ver is not None and cached_ver != repo.version:
                         logger.debug("Invalidating package '%s' due to version mismatch" % pkg_name)
                         cache.release_resources[pkg_name] = {}
-                else:
-                    cache.release_resources[pkg_name] = {}
-                cache.release_resources[pkg_name]['version'] = repo.version
+                if not _is_release_pkg_failed(cache, pkg_name, repo):
+                    if pkg_name not in cache.release_resources:
+                        cache.release_resources[pkg_name] = {}
+                    cache.release_resources[pkg_name]['version'] = repo.version
             release_work_items.append((idx, pkg_name, repo))
 
         prefetched_repos = []
@@ -1322,6 +1376,8 @@ def _generate_distribution_cache_impl(
             repos_by_url_tag = {}
             for _, pkg_name, repo in release_work_items:
                 if getattr(repo, 'type', 'git') != 'git':
+                    continue
+                if _is_release_pkg_failed(cache, pkg_name, repo):
                     continue
                 missing_fps = [
                     fp for fp in all_release_resources

@@ -342,6 +342,15 @@
               "type": "null"
             }
           ]
+        },
+        "release_failures": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/failed_release_entry"
+          }
         }
       },
       "additionalProperties": false
@@ -476,6 +485,44 @@
           "type": "string"
         },
         "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "permanent": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "url",
+        "failed_at"
+      ],
+      "additionalProperties": false
+    },
+    "failed_release_entry": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
           "type": [
             "string",
             "null"
