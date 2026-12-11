@@ -21,7 +21,8 @@ on:  # yamllint disable-line rule:truthy
         default: 1
       generate-index:
         description: >-
-          Generate an index.html directory listing for directories without one
+          Generate an index.html directory listing and DEB822 Release
+          manifest for directories without an index.html
         type: boolean
         required: false
         default: true
@@ -52,7 +53,7 @@ jobs:
         id: pages
         uses: actions/configure-pages@v6
 
-      - name: Generate directory index
+      - name: Generate directory index and manifest
         if: ${{ inputs.generate-index }}
         env:
           BASE_PATH: ${{ steps.pages.outputs.base_path }}
@@ -61,18 +62,23 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import hashlib
           import html
           import os
           from datetime import datetime, timezone
+          from email.utils import format_datetime
           from urllib.parse import quote
 
           root = '_site'
+          release_name = 'Release'
           base = os.environ.get('BASE_PATH', '').strip('/')
           prefix = f'/{base}' if base else ''
           repo = os.environ.get('REPO_NAME', '')
           server = os.environ.get('SERVER_URL', '').rstrip('/')
-          now = datetime.now(timezone.utc).strftime(
-              '%Y-%m-%d %H:%M:%S UTC'
+          now_dt = datetime.now(timezone.utc)
+          now_html = now_dt.strftime('%Y-%m-%d %H:%M:%S UTC')
+          now_rfc2822 = (
+              format_datetime(now_dt, usegmt=True)[:-3] + 'UTC'
           )
 
           def fmt_size(size):
@@ -88,6 +94,50 @@ jobs:
               ts = os.path.getmtime(path)
               dt = datetime.fromtimestamp(ts, tz=timezone.utc)
               return dt.strftime('%Y-%m-%d %H:%M:%S')
+
+          file_meta_cache = {}
+
+          def file_size_and_sha256(path):
+              cached = file_meta_cache.get(path)
+              if cached is not None:
+                  return cached
+              digest = hashlib.sha256()
+              size = 0
+              with open(path, 'rb') as fh:
+                  while True:
+                      chunk = fh.read(65536)
+                      if not chunk:
+                          break
+                      size += len(chunk)
+                      digest.update(chunk)
+              res = (size, digest.hexdigest())
+              file_meta_cache[path] = res
+              return res
+
+          def collect_release_entries(base_dir):
+              entries = []
+              for cur, dirs, fnames in os.walk(base_dir):
+                  dirs[:] = sorted(
+                      d for d in dirs if not d.startswith('.')
+                  )
+                  rel_dir = os.path.relpath(cur, base_dir)
+                  for fn in sorted(fnames):
+                      if (
+                          fn in ('index.html', release_name)
+                          or fn.startswith('.')
+                      ):
+                          continue
+                      full = os.path.join(cur, fn)
+                      if not os.path.isfile(full):
+                          continue
+                      rel_file = (
+                          fn if rel_dir == '.'
+                          else f'{rel_dir.replace(os.sep, "/")}/{fn}'
+                      )
+                      size, sha256 = file_size_and_sha256(full)
+                      entries.append((rel_file, size, sha256))
+              entries.sort(key=lambda item: item[0])
+              return entries
 
           css = (
               ':root{color-scheme:light dark}'
@@ -118,6 +168,31 @@ jobs:
                   sub = rel.replace(os.sep, '/')
                   display_path = f'{prefix}/{sub}/'
 
+              release_path = os.path.join(dirpath, release_name)
+              if not os.path.exists(release_path):
+                  entries = collect_release_entries(dirpath)
+                  lines = []
+                  if repo:
+                      lines.append(f'Origin: {repo}')
+                  lines.append(f'Date: {now_rfc2822}')
+                  lines.append(f'Description: Index of {display_path}')
+                  lines.append('SHA256:')
+                  for rel_file, size, sha256 in entries:
+                      lines.append(f' {sha256} {size:16d} {rel_file}')
+                  with open(release_path, 'w', encoding='utf-8') as out:
+                      out.write('\n'.join(lines) + '\n')
+                  print(f'Generated {release_path}')
+
+              has_release = os.path.isfile(release_path)
+              html_files = sorted(
+                  f for f in filenames
+                  if f != 'index.html'
+                  and not f.startswith('.')
+                  and os.path.isfile(os.path.join(dirpath, f))
+              )
+              if has_release and release_name not in html_files:
+                  html_files = sorted(html_files + [release_name])
+
               rows = []
               if rel != '.':
                   rows.append(
@@ -135,11 +210,7 @@ jobs:
                       f'<td class="num">-</td>'
                       f'<td class="num">{mtime}</td></tr>'
                   )
-              files = sorted(
-                  f for f in filenames
-                  if f != 'index.html' and not f.startswith('.')
-              )
-              for f in files:
+              for f in html_files:
                   full = os.path.join(dirpath, f)
                   size = os.path.getsize(full)
                   href = html.escape(quote(f, safe=''), quote=True)
@@ -168,7 +239,15 @@ jobs:
                   )
               elif repo:
                   meta.append(f'Source: {html.escape(repo)}')
-              meta.append(f'Generated {now}')
+              if has_release:
+                  r_href = html.escape(
+                      quote(release_name, safe=''), quote=True
+                  )
+                  r_label = html.escape(release_name)
+                  meta.append(
+                      f'Manifest: <a href="{r_href}">{r_label}</a>'
+                  )
+              meta.append(f'Generated {now_html}')
               footer = ' &middot; '.join(meta)
               body_rows = '\n'.join(rows) or (
                   '<tr><td colspan="3">(empty)</td></tr>'
