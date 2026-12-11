@@ -118,7 +118,7 @@ def parse_args(args=None):
         help='Fail and skip writing a distribution cache if any release package.xml is missing, invalid, or has a version mismatch')
     add(
         '-j', '--jobs', type=_positive_int, default=None, metavar='N',
-        help='Number of parallel worker threads for source repository queries '
+        help='Number of parallel worker threads for release and source repository queries '
              '(default: ROSDISTRO_SOURCE_WORKERS or %d)' % DEFAULT_SOURCE_WORKERS)
     add(
         '--profile', action='store_true', default=False,

@@ -187,22 +187,27 @@ class Distribution(object):
                 raise ResourceNotCrawledError(
                     "Release resource '%s' was not crawled in the cache for '%s'" % (filepath, self._distribution_file.name)
                 )
-        if pkg_name not in self._release_resources:
-            self._release_resources[pkg_name] = {}
-        if filepath not in self._release_resources[pkg_name]:
-            if pkg_name not in self._distribution_file.release_packages:
-                return (None, None) if include_truncation else None
-            pkg = self._distribution_file.release_packages[pkg_name]
-            repo_name = pkg.repository_name
-            repo = self._distribution_file.repositories[repo_name]
-            if repo.release_repository is None:
-                return (None, None) if include_truncation else None
-            repo = repo.release_repository
-            if repo.version is None:
-                return (None, None) if include_truncation else None
+        with self._lock:
+            pkg_cache = self._release_resources.setdefault(pkg_name, {})
+            has_cached = filepath in pkg_cache
+            cached_val = pkg_cache.get(filepath) if has_cached else None
+            if not has_cached:
+                if pkg_name not in self._distribution_file.release_packages:
+                    return (None, None) if include_truncation else None
+                pkg = self._distribution_file.release_packages[pkg_name]
+                repo_name = pkg.repository_name
+                repo = self._distribution_file.repositories[repo_name]
+                if repo.release_repository is None:
+                    return (None, None) if include_truncation else None
+                repo = repo.release_repository
+                if repo.version is None:
+                    return (None, None) if include_truncation else None
+                providers = list(self._manifest_providers)
+
+        if not has_cached:
             content = None
             final_exception = None
-            for mp in self._manifest_providers:
+            for mp in providers:
                 try:
                     content = call_release_provider(
                         mp, self._distribution_file.name, repo, pkg_name, filepath
@@ -218,15 +223,22 @@ class Distribution(object):
             if final_exception is not None and content is None:
                 raise final_exception
 
-            self._release_resources[pkg_name][filepath] = content
-        content = self._release_resources.get(pkg_name, {}).get(filepath, None)
+            with self._lock:
+                self._release_resources.setdefault(pkg_name, {})[filepath] = content
+            cached_val = content
+
+        content = cached_val
         if not include_truncation:
             return content
-        truncation = (
-            get_truncation_entry(self._cache.release_resources.get(pkg_name), filepath)
-            if self._cache is not None and hasattr(self._cache, 'release_resources')
-            else None
-        )
+        cache_lock = getattr(self._cache, '_lock', None)
+        if self._cache is not None and hasattr(self._cache, 'release_resources'):
+            if cache_lock is not None and hasattr(cache_lock, '__enter__') and hasattr(cache_lock, '__exit__'):
+                with cache_lock:
+                    truncation = get_truncation_entry(self._cache.release_resources.get(pkg_name), filepath)
+            else:
+                truncation = get_truncation_entry(self._cache.release_resources.get(pkg_name), filepath)
+        else:
+            truncation = None
         return content, truncation
 
     def _supports_batched_release_fetch(self):
@@ -252,88 +264,93 @@ class Distribution(object):
                     )
         if not ordered_fps:
             return {}
-        if pkg_name not in self._release_resources:
-            self._release_resources[pkg_name] = {}
-
-        missing = [fp for fp in ordered_fps if fp not in self._release_resources[pkg_name]]
-        if missing:
+        with self._lock:
+            pkg_cache = self._release_resources.setdefault(pkg_name, {})
+            missing = [fp for fp in ordered_fps if fp not in pkg_cache]
+            if not missing:
+                return {fp: pkg_cache.get(fp) for fp in ordered_fps}
             if pkg_name not in self._distribution_file.release_packages:
-                return {fp: self._release_resources[pkg_name].get(fp) for fp in ordered_fps}
+                return {fp: pkg_cache.get(fp) for fp in ordered_fps}
             pkg = self._distribution_file.release_packages[pkg_name]
             repo_entry = self._distribution_file.repositories[pkg.repository_name]
             repo = repo_entry.release_repository
             if repo is None or repo.version is None:
-                return {fp: self._release_resources[pkg_name].get(fp) for fp in ordered_fps}
+                return {fp: pkg_cache.get(fp) for fp in ordered_fps}
+            providers = list(self._manifest_providers)
 
-            if len(self._manifest_providers) == 1 and isinstance(
-                self._manifest_providers[0], CachedManifestProvider
-            ):
-                fetched = self._manifest_providers[0].fetch_many(
-                    self._distribution_file.name, repo, pkg_name, missing
-                )
+        if len(providers) == 1 and isinstance(providers[0], CachedManifestProvider):
+            fetched = providers[0].fetch_many(
+                self._distribution_file.name, repo, pkg_name, missing
+            )
+            with self._lock:
+                pkg_cache = self._release_resources.setdefault(pkg_name, {})
                 for fp in missing:
-                    self._release_resources[pkg_name][fp] = fetched.get(fp)
-            elif self._supports_batched_release_fetch():
-                resolved = {}
-                final_exception = None
-                for mp in self._manifest_providers:
-                    remaining = [fp for fp in missing if fp not in resolved]
-                    if not remaining:
-                        break
-                    if isinstance(mp, CachedManifestProvider):
+                    pkg_cache[fp] = fetched.get(fp)
+        elif self._supports_batched_release_fetch():
+            resolved = {}
+            final_exception = None
+            for mp in providers:
+                remaining = [fp for fp in missing if fp not in resolved]
+                if not remaining:
+                    break
+                if isinstance(mp, CachedManifestProvider):
+                    try:
+                        fetched = mp.fetch_many(
+                            self._distribution_file.name, repo, pkg_name, remaining
+                        )
+                    except Exception as e:
+                        logger.debug('Skipped "%s()": %s' % (getattr(mp, '__name__', str(mp)), e))
+                        final_exception = e
+                        continue
+                    for fp in remaining:
+                        if fp in fetched:
+                            resolved[fp] = fetched[fp]
+                    continue
+                unified = provider_for(mp)
+                if unified is not None:
+                    try:
+                        unified.accepts(repo)
+                        query = ManifestQuery.for_release(repo, pkg_name, filepaths=tuple(remaining))
+                        res = execute_query(unified, query)
+                    except Exception as e:
+                        logger.debug('Skipped "%s()": %s' % (getattr(mp, '__name__', str(mp)), e))
+                        final_exception = e
+                        continue
+                    pkg_manifest = res.packages.get(pkg_name)
+                    pkg_files = pkg_manifest.files if pkg_manifest is not None else {}
+                    for fp in remaining:
+                        if fp in res.errors:
+                            final_exception = res.errors[fp]
+                            continue
+                        resolved[fp] = pkg_files.get(fp)
+                else:
+                    for fp in remaining:
                         try:
-                            fetched = mp.fetch_many(
-                                self._distribution_file.name, repo, pkg_name, remaining
+                            content = call_release_provider(
+                                mp, self._distribution_file.name, repo, pkg_name, fp
                             )
                         except Exception as e:
-                            logger.debug('Skipped "%s()": %s' % (getattr(mp, '__name__', str(mp)), e))
+                            logger.debug(
+                                'Skipped "%s()": %s' % (getattr(mp, '__name__', str(mp)), e)
+                            )
                             final_exception = e
                             continue
-                        for fp in remaining:
-                            if fp in fetched:
-                                resolved[fp] = fetched[fp]
-                        continue
-                    unified = provider_for(mp)
-                    if unified is not None:
-                        try:
-                            unified.accepts(repo)
-                            query = ManifestQuery.for_release(repo, pkg_name, filepaths=tuple(remaining))
-                            res = execute_query(unified, query)
-                        except Exception as e:
-                            logger.debug('Skipped "%s()": %s' % (getattr(mp, '__name__', str(mp)), e))
-                            final_exception = e
-                            continue
-                        pkg_manifest = res.packages.get(pkg_name)
-                        pkg_files = pkg_manifest.files if pkg_manifest is not None else {}
-                        for fp in remaining:
-                            if fp in res.errors:
-                                final_exception = res.errors[fp]
-                                continue
-                            resolved[fp] = pkg_files.get(fp)
-                    else:
-                        for fp in remaining:
-                            try:
-                                content = call_release_provider(
-                                    mp, self._distribution_file.name, repo, pkg_name, fp
-                                )
-                            except Exception as e:
-                                logger.debug(
-                                    'Skipped "%s()": %s' % (getattr(mp, '__name__', str(mp)), e)
-                                )
-                                final_exception = e
-                                continue
-                            if content is not None:
-                                resolved[fp] = content
+                        if content is not None:
+                            resolved[fp] = content
 
-                if final_exception is not None and any(fp not in resolved for fp in missing):
-                    raise final_exception
+            if final_exception is not None and any(fp not in resolved for fp in missing):
+                raise final_exception
+            with self._lock:
+                pkg_cache = self._release_resources.setdefault(pkg_name, {})
                 for fp in missing:
-                    self._release_resources[pkg_name][fp] = resolved.get(fp)
-            else:
-                for fp in missing:
-                    self.get_release_resource(pkg_name, fp, require_crawled=require_crawled)
+                    pkg_cache[fp] = resolved.get(fp)
+        else:
+            for fp in missing:
+                self.get_release_resource(pkg_name, fp, require_crawled=require_crawled)
 
-        return {fp: self._release_resources.get(pkg_name, {}).get(fp) for fp in ordered_fps}
+        with self._lock:
+            pkg_cache = self._release_resources.get(pkg_name, {})
+            return {fp: pkg_cache.get(fp) for fp in ordered_fps}
 
     def get_release_package_xml(self, pkg_name):
         return self.get_release_resource(pkg_name, 'package.xml')
