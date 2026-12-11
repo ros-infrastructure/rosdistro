@@ -2875,6 +2875,23 @@ def test_warm_crawl_updates_generated_at_while_cache_only_preserves_it(tmp_path,
     assert spy_gz.call_count == 1  # Format 3 .json.gz refreshed; Format 2 .yaml.gz unchanged & skipped
 
 
+def test_build_cache_workflow_defaults():
+    workflow_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        '.github', 'workflows', 'build_cache.yaml',
+    )
+    raw = open(workflow_path, 'r', encoding='utf-8').read()
+    parsed = yaml.safe_load(raw)
+    on_block = parsed.get('on') or parsed.get(True)
+    inputs = on_block['workflow_call']['inputs']
+    assert inputs['min-update-delta']['default'] == '21600'
+    assert inputs['use-pigz']['type'] == 'boolean'
+    assert inputs['use-pigz']['default'] is True
+    assert inputs['pigz-level']['default'] == ''
+    assert '--no-pigz' in raw
+    assert '--pigz-level' in raw
+
+
 
 
 
