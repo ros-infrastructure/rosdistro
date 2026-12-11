@@ -189,6 +189,11 @@ def _temp_git_clone(url, ref):
                         0.0,
                         reason='Could not clone repository "%s": %s' % (url, result.get('error') or 'rate limited'),
                     )
+                if result.get('timed_out'):
+                    error_msg = 'Could not clone repository "%s"' % url
+                    if result.get('error'):
+                        error_msg += ': %s' % result['error']
+                    raise RuntimeError(error_msg)
                 logger.debug(
                     'Shallow clone of "%s" at reference "%s" failed, '
                     'falling back to full clone.' % (url, ref))
