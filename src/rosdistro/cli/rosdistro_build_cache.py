@@ -38,7 +38,7 @@ import sys
 
 from rosdistro import logger
 from rosdistro.cache_profiler import CacheProfiler, use_profiler
-from rosdistro.distribution_cache import CacheConfig
+from rosdistro.distribution_cache import CacheConfig, PIGZ_COMPRESSION_LEVEL
 from rosdistro.distribution_cache_generator import (
     DEFAULT_SOURCE_WORKERS,
     generate_distribution_caches,
@@ -64,6 +64,16 @@ def _positive_int(value):
         raise argparse.ArgumentTypeError(str(e))
     if parsed < 1:
         raise argparse.ArgumentTypeError('must be >= 1, got %r' % (value,))
+    return parsed
+
+
+def _pigz_level_int(value):
+    try:
+        parsed = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+    if not (1 <= parsed <= 11):
+        raise argparse.ArgumentTypeError('must be between 1 and 11, got %r' % (value,))
     return parsed
 
 
@@ -120,6 +130,18 @@ def parse_args(args=None):
         '-j', '--jobs', type=_positive_int, default=None, metavar='N',
         help='Number of parallel worker threads for release and source repository queries '
              '(default: ROSDISTRO_SOURCE_WORKERS or %d)' % DEFAULT_SOURCE_WORKERS)
+    pigz_group = parser.add_mutually_exclusive_group()
+    pigz_group.add_argument(
+        '--pigz', dest='use_pigz', action='store_true', default=None,
+        help='Use pigz (Zopfli -%d by default) when available for .gz compression '
+             '(enabled by default unless ROSDISTRO_USE_PIGZ=0)' % PIGZ_COMPRESSION_LEVEL)
+    pigz_group.add_argument(
+        '--no-pigz', dest='use_pigz', action='store_false',
+        help='Disable pigz and use Python stdlib gzip compression instead')
+    add(
+        '--pigz-level', type=_pigz_level_int, default=None, metavar='1-11',
+        help='Compression level passed to pigz (1-11; default: ROSDISTRO_PIGZ_LEVEL or %d)'
+             % PIGZ_COMPRESSION_LEVEL)
     add(
         '--profile', action='store_true', default=False,
         help='Collect OpenTelemetry profiling timings and print a timing summary report')
@@ -175,7 +197,8 @@ def main(args=None):
                         cache_only=args.cache_only, include_source=args.include_source,
                         debug=args.debug, limit=args.limit, config=config,
                         output_dir='.', strict=args.strict,
-                        min_update_delta=args.min_update_delta, max_workers=args.jobs)
+                        min_update_delta=args.min_update_delta, max_workers=args.jobs,
+                        use_pigz=args.use_pigz, pigz_level=args.pigz_level)
                 except (RuntimeError, ValueError) as e:
                     print(str(e), file=sys.stderr)
                     rc = 1

@@ -2641,6 +2641,241 @@ def test_format3_shape_a_colocated_roundtrip_and_edge_cases():
     assert dist.get_source_package_xml('split_pkg') is not None
 
 
+def test_pigz_level_config_and_cli_flags(monkeypatch, tmp_path):
+    import subprocess
+    from unittest.mock import Mock
+    from rosdistro.cli.rosdistro_build_cache import main as build_cache_main
+    from rosdistro.cli.rosdistro_build_cache import parse_args as build_cache_parse_args
+    from rosdistro.distribution_cache import _resolve_pigz_level
+
+    payload = b'{"package":"demo"}\n' * 10
+    expected_gz = gzip.compress(payload, compresslevel=6)
+
+    # _resolve_pigz_level defaults to 11, validates explicit args, and falls back on invalid env vars.
+    monkeypatch.delenv('ROSDISTRO_PIGZ_LEVEL', raising=False)
+    assert _resolve_pigz_level() == 11
+    assert _resolve_pigz_level(6) == 6
+    with pytest.raises(ValueError):
+        _resolve_pigz_level(0)
+    with pytest.raises(ValueError):
+        _resolve_pigz_level(99)
+    monkeypatch.setenv('ROSDISTRO_PIGZ_LEVEL', '9')
+    assert _resolve_pigz_level() == 9
+    assert _resolve_pigz_level(5) == 5
+    monkeypatch.setenv('ROSDISTRO_PIGZ_LEVEL', 'not-an-int')
+    assert _resolve_pigz_level() == 11
+    monkeypatch.setenv('ROSDISTRO_PIGZ_LEVEL', '12')
+    assert _resolve_pigz_level() == 11
+    monkeypatch.delenv('ROSDISTRO_PIGZ_LEVEL', raising=False)
+
+    # compress_gzip passes custom pigz_level to pigz CLI.
+    with patch('rosdistro.distribution_cache.shutil.which', return_value='/usr/bin/pigz'), \
+            patch('rosdistro.distribution_cache.subprocess.run', return_value=Mock(returncode=0, stdout=expected_gz, stderr=b'')) as mock_run:
+        out = compress_gzip(payload, pigz_level=6)
+        assert out == expected_gz
+        mock_run.assert_called_once_with(
+            ['/usr/bin/pigz', '-6', '-n', '-c'],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+    # CLI flags default to use_pigz=None (enabled by default unless env overrides) and pigz_level=None.
+    args_default = build_cache_parse_args(['index.yaml', 'rolling'])
+    assert args_default.use_pigz is None
+    assert args_default.pigz_level is None
+
+    assert build_cache_parse_args(['index.yaml', 'rolling', '--no-pigz']).use_pigz is False
+    assert build_cache_parse_args(['index.yaml', 'rolling', '--pigz']).use_pigz is True
+    assert build_cache_parse_args(['index.yaml', 'rolling', '--pigz-level', '9']).pigz_level == 9
+
+    with pytest.raises(SystemExit):
+        build_cache_parse_args(['index.yaml', 'rolling', '--pigz', '--no-pigz'])
+    with pytest.raises(SystemExit):
+        build_cache_parse_args(['index.yaml', 'rolling', '--pigz-level', '0'])
+    with pytest.raises(SystemExit):
+        build_cache_parse_args(['index.yaml', 'rolling', '--pigz-level', '12'])
+
+    index_path = str(tmp_path / 'index.yaml')
+    with patch('rosdistro.cli.rosdistro_build_cache.generate_distribution_caches') as mock_gen:
+        rc = build_cache_main([index_path, 'rolling', '--no-pigz', '--pigz-level', '7'])
+    assert not rc
+    assert mock_gen.call_args.kwargs['use_pigz'] is False
+    assert mock_gen.call_args.kwargs['pigz_level'] == 7
+
+
+def test_write_distribution_cache_generated_at_and_skip_unchanged(tmp_path):
+    from rosdistro.distribution_cache import CacheConfig
+    from rosdistro.distribution_cache import compress_gzip as real_compress_gzip
+    from rosdistro.distribution_cache_generator import write_distribution_cache
+
+    dist_data = _sample_dist_file_data()
+    cache = DistributionCache(
+        'rolling',
+        distribution_file_data=[dist_data],
+        config=CacheConfig.extended(),
+    )
+    cache.release_resources['my_pkg'] = {
+        'version': '1.0.0-1',
+        'package.xml': _make_pkg_xml('my_pkg', '1.0.0'),
+    }
+
+    # 1. Initial write creates all 4 files (json, json.gz, yaml, yaml.gz).
+    write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(tmp_path))
+    ext_json = tmp_path / 'rolling-extended-cache.json'
+    ext_gz = tmp_path / 'rolling-extended-cache.json.gz'
+    leg_yaml = tmp_path / 'rolling-cache.yaml'
+    leg_gz = tmp_path / 'rolling-cache.yaml.gz'
+    assert ext_json.exists() and ext_gz.exists() and leg_yaml.exists() and leg_gz.exists()
+
+    # Pin an older generated_at on disk so any refresh is guaranteed to differ.
+    pinned_ts = '2026-01-01T00:00:00Z'
+    on_disk = json.loads(ext_json.read_text(encoding='utf-8'))
+    on_disk['generated_at'] = pinned_ts
+    pinned_bytes = json.dumps(on_disk, separators=(',', ':'), sort_keys=True, ensure_ascii=False).encode('utf-8')
+    ext_json.write_bytes(pinned_bytes)
+    ext_gz.write_bytes(real_compress_gzip(pinned_bytes, use_pigz=False))
+
+    ext_gz_mtime = ext_gz.stat().st_mtime_ns
+    leg_gz_mtime = leg_gz.stat().st_mtime_ns
+
+    # 2. Non-crawl write (refresh_generated_at=False) preserves generated_at and skips compress_gzip.
+    cache_same = DistributionCache('rolling', data=json.loads(pinned_bytes.decode('utf-8')))
+    with patch('rosdistro.distribution_cache_generator.compress_gzip', wraps=real_compress_gzip) as spy_gz:
+        write_distribution_cache(
+            'rolling', cache_same, write_extended=True, output_dir=str(tmp_path),
+            refresh_generated_at=False,
+        )
+    assert spy_gz.call_count == 0
+    assert cache_same.generated_at == pinned_ts
+    assert ext_gz.stat().st_mtime_ns == ext_gz_mtime
+    assert leg_gz.stat().st_mtime_ns == leg_gz_mtime
+
+    # 3. Non-crawl partial restore (e.g. only *-extended-cache.json.gz present):
+    #    extended .json.gz is still skipped, while missing legacy .yaml.gz IS written.
+    ext_json.unlink()
+    leg_yaml.unlink()
+    leg_gz.unlink()
+    with patch('rosdistro.distribution_cache_generator.compress_gzip', wraps=real_compress_gzip) as spy_gz:
+        write_distribution_cache(
+            'rolling', cache_same, write_extended=True, output_dir=str(tmp_path),
+            use_pigz=False, pigz_level=6, refresh_generated_at=False,
+        )
+    assert spy_gz.call_count == 1
+    assert spy_gz.call_args.kwargs['use_pigz'] is False
+    assert spy_gz.call_args.kwargs['pigz_level'] == 6
+    assert cache_same.generated_at == pinned_ts
+    assert ext_gz.stat().st_mtime_ns == ext_gz_mtime
+    assert leg_gz.exists() and ext_json.exists()
+
+    # 4. Crawled write (refresh_generated_at=True, default) always refreshes generated_at and
+    #    recompresses Format 3 .json.gz, while still skipping unchanged Format 2 .yaml.gz.
+    cache_crawled = DistributionCache('rolling', data=json.loads(pinned_bytes.decode('utf-8')))
+    with patch('rosdistro.distribution_cache_generator.compress_gzip', wraps=real_compress_gzip) as spy_gz:
+        write_distribution_cache(
+            'rolling', cache_crawled, write_extended=True, output_dir=str(tmp_path),
+            use_pigz=False,
+        )
+    assert spy_gz.call_count == 1  # extended .json.gz updated; legacy .yaml.gz unchanged & skipped
+    assert cache_crawled.generated_at != pinned_ts
+    reloaded = json.loads(decompress_gzip(ext_gz.read_bytes()).decode('utf-8'))
+    assert reloaded['generated_at'] == cache_crawled.generated_at
+
+
+def test_warm_crawl_updates_generated_at_while_cache_only_preserves_it(tmp_path, monkeypatch):
+    from rosdistro.distribution_cache import CacheConfig
+    from rosdistro.distribution_cache import compress_gzip as real_compress_gzip
+    from rosdistro.distribution_cache_generator import generate_distribution_caches
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('GITHUB_TOKEN', raising=False)
+    dist_dir = tmp_path / 'rolling'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'my_repo': {
+                'release': {
+                    'packages': ['my_pkg'],
+                    'tags': {'release': 'release/rolling/{package}/{version}'},
+                    'url': 'https://example.org/my_repo-release.git',
+                    'version': '1.0.0-1',
+                },
+                'source': {
+                    'type': 'git',
+                    'url': 'https://example.org/my_repo.git',
+                    'version': 'main',
+                },
+            }
+        },
+    }))
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': 4,
+        'distributions': {'rolling': {'distribution': ['rolling/distribution.yaml']}},
+    }))
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    cfg = CacheConfig({
+        'release_package_resources': {'package.xml': True},
+        'source_package_resources': {'package.xml': True},
+        'source_repo_metadata': {},
+        'min_update_delta': 3600,
+    })
+
+    def fake_rel_mp(dist_name, repo, pkg_name, filepath='package.xml'):
+        return _make_pkg_xml(pkg_name, '1.0.0')
+
+    def fake_src_mp(repo, filepaths=None, metadata=None):
+        rc = SourceRepositoryCache.from_ref('a' * 40)
+        rc.add('my_pkg', '', _make_pkg_xml('my_pkg', '1.0.0'), 'package.xml')
+        return rc
+
+    with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel_mp]), \
+            patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src_mp]):
+        generate_distribution_caches(
+            str(index_path), dist_names=['rolling'], preclean=True, config=cfg,
+            output_dir=str(out_dir), use_pigz=False,
+        )
+
+    # Pin an older generated_at on disk so any crawl refresh is guaranteed to differ.
+    pinned_ts = '2026-01-01T00:00:00Z'
+    ext_json = out_dir / 'rolling-extended-cache.json'
+    ext_gz = out_dir / 'rolling-extended-cache.json.gz'
+    on_disk = json.loads(ext_json.read_text(encoding='utf-8'))
+    on_disk['generated_at'] = pinned_ts
+    pinned_bytes = json.dumps(on_disk, separators=(',', ':'), sort_keys=True, ensure_ascii=False).encode('utf-8')
+    ext_json.write_bytes(pinned_bytes)
+    ext_gz.write_bytes(real_compress_gzip(pinned_bytes, use_pigz=False))
+
+    # 1. --cache-only / --no-crawl does NOT crawl -> preserves generated_at and skips recompression.
+    with patch('rosdistro.distribution_cache_generator.compress_gzip', wraps=real_compress_gzip) as spy_gz:
+        caches_no_crawl = generate_distribution_caches(
+            str(index_path), dist_names=['rolling'], cache_only=True, config=cfg,
+            output_dir=str(out_dir), use_pigz=False,
+        )
+    assert caches_no_crawl['rolling'].generated_at == pinned_ts
+    assert spy_gz.call_count == 0
+    assert json.loads(ext_json.read_text(encoding='utf-8'))['generated_at'] == pinned_ts
+
+    # 2. Warm crawl where release is cached and source is skipped due to recency (min_update_delta):
+    #    generated_at MUST update (Format 3 rewritten), while unchanged legacy Format 2 .yaml.gz is skipped.
+    with patch('rosdistro.Distribution.default_manifest_providers', [fake_rel_mp]), \
+            patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src_mp]), \
+            patch('rosdistro.distribution_cache_generator.compress_gzip', wraps=real_compress_gzip) as spy_gz:
+        caches_warm = generate_distribution_caches(
+            str(index_path), dist_names=['rolling'], preclean=False, config=cfg,
+            output_dir=str(out_dir), use_pigz=False,
+        )
+    assert caches_warm['rolling'].generated_at != pinned_ts
+    assert json.loads(ext_json.read_text(encoding='utf-8'))['generated_at'] == caches_warm['rolling'].generated_at
+    assert spy_gz.call_count == 1  # Format 3 .json.gz refreshed; Format 2 .yaml.gz unchanged & skipped
+
+
+
 
 
 

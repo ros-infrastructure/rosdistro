@@ -117,24 +117,49 @@ def _pigz_enabled():
     return raw.strip().lower() not in ('0', 'false', 'no', 'off')
 
 
-def compress_gzip(data, level=9, use_pigz=None, pigz_level=PIGZ_COMPRESSION_LEVEL):
+def _resolve_pigz_level(pigz_level=None):
+    if pigz_level is not None:
+        level = int(pigz_level)
+        if not (1 <= level <= 11):
+            raise ValueError('pigz_level must be between 1 and 11, got %r' % (pigz_level,))
+        return level
+    raw = os.getenv('ROSDISTRO_PIGZ_LEVEL')
+    if raw is None or raw.strip() == '':
+        return PIGZ_COMPRESSION_LEVEL
+    try:
+        level = int(raw.strip())
+    except ValueError:
+        logger.warning('Invalid ROSDISTRO_PIGZ_LEVEL=%r; using default %d', raw, PIGZ_COMPRESSION_LEVEL)
+        return PIGZ_COMPRESSION_LEVEL
+    if not (1 <= level <= 11):
+        logger.warning(
+            'ROSDISTRO_PIGZ_LEVEL=%r out of range 1..11; using default %d',
+            raw,
+            PIGZ_COMPRESSION_LEVEL,
+        )
+        return PIGZ_COMPRESSION_LEVEL
+    return level
+
+
+def compress_gzip(data, level=9, use_pigz=None, pigz_level=None):
     """Compress *data* (bytes or UTF-8 str) into a standard gzip stream.
 
     When *use_pigz* is enabled (default: True unless ``ROSDISTRO_USE_PIGZ`` is
     falsey) and ``pigz`` is found on ``PATH``, runs ``pigz -<pigz_level>``
-    (default ``-11``, Zopfli) for extra compression while producing standard
-    RFC 1952 ``.gz`` output. Falls back seamlessly to stdlib ``gzip`` when
-    ``pigz`` is unavailable or fails.
+    (default ``ROSDISTRO_PIGZ_LEVEL`` or ``11``, Zopfli) for extra compression
+    while producing standard RFC 1952 ``.gz`` output. Falls back seamlessly to
+    stdlib ``gzip`` when ``pigz`` is unavailable or fails.
     """
     if isinstance(data, str):
         data = data.encode('utf-8')
     should_use_pigz = _pigz_enabled() if use_pigz is None else bool(use_pigz)
     if should_use_pigz:
+        effective_pigz_level = _resolve_pigz_level(pigz_level)
         pigz_bin = shutil.which('pigz')
         if pigz_bin:
             try:
                 proc = subprocess.run(
-                    [pigz_bin, '-%d' % int(pigz_level), '-n', '-c'],
+                    [pigz_bin, '-%d' % effective_pigz_level, '-n', '-c'],
                     input=data,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -145,7 +170,7 @@ def compress_gzip(data, level=9, use_pigz=None, pigz_level=PIGZ_COMPRESSION_LEVE
                 err_msg = proc.stderr.decode('utf-8', errors='replace').strip() if proc.stderr else ''
                 logger.warning(
                     'pigz -%d failed (exit=%d%s); falling back to Python gzip',
-                    int(pigz_level),
+                    effective_pigz_level,
                     proc.returncode,
                     (': ' + err_msg) if err_msg else '',
                 )
@@ -966,7 +991,7 @@ class DistributionCache(object):
                 reconstructed_dist['release_platforms'] = copy.deepcopy(data['release_platforms'])
             if data.get('tags') is not None:
                 reconstructed_dist['tags'] = copy.deepcopy(data['tags'])
-            self._distribution_file_data = reconstructed_dist
+            self._distribution_file_data = [reconstructed_dist]
             self.distribution_file = create_distribution_file(name, self._distribution_file_data)
         else:
             self._distribution_file_data = data['distribution_file'] if data else distribution_file_data
