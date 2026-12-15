@@ -15,7 +15,6 @@ from rosdistro.distribution_cache_generator import (
     generate_distribution_cache,
     generate_distribution_caches,
 )
-from rosdistro.manifest_provider.cache import sanitize_and_truncate_docs
 from rosdistro.manifest_provider.sanitize import set_truncation_entry, truncate_doc_with_metadata
 from rosdistro.source_repository_cache import SourceRepositoryCache
 
@@ -575,10 +574,10 @@ def test_untruncated_neighbor_max_lines_none_truncates_identically_for_target(tm
     neighbor.release_resources['shared_pkg'] = {
         'version': '1.0.0-1',
         'package.xml': _pkg_xml('shared_pkg', '1.0.0'),
-        'README.md': sanitize_and_truncate_docs(long_readme, None),
+        'README.md': truncate_doc_with_metadata(long_readme, None)[0],
     }
     neighbor.source_repo_resources['shared_repo'] = _make_source_repo_cache(
-        sha, readme=sanitize_and_truncate_docs(long_readme, None),
+        sha, readme=truncate_doc_with_metadata(long_readme, None)[0],
         changelog=None, stars=None, description=None, tags=None,
         last_commit_time=None, contributing=None, root_readme=None,
         include_assets=False, last_update_time=datetime.datetime.now(),
@@ -598,7 +597,7 @@ def test_untruncated_neighbor_max_lines_none_truncates_identically_for_target(tm
 
     assert rel_calls == []
     assert src_calls == []
-    expected = sanitize_and_truncate_docs(long_readme, 5)
+    expected = truncate_doc_with_metadata(long_readme, 5)[0]
     assert caches['distro_b'].release_resources['shared_pkg']['README.md'] == expected
     assert caches['distro_b'].release_resources['shared_pkg']['_truncation'] == {
         'README.md': {'kept_lines': 5, 'total_lines': 14},
@@ -1361,7 +1360,7 @@ def test_source_package_resource_max_lines_upsize_rejected_downsize_projected(tm
             )
         assert len(src_calls) == 1
         assert cache_b.source_repo_resources['shared_repo']['shared_pkg']['README.md'] == (
-            sanitize_and_truncate_docs(long_readme, target_max)
+            truncate_doc_with_metadata(long_readme, target_max)[0]
         )
 
     # 2. Downsizing (100 -> 50) with structured _truncation projects locally preserving total_lines=120
@@ -1396,7 +1395,7 @@ def test_source_package_resource_max_lines_upsize_rejected_downsize_projected(tm
         )
     assert src_calls2 == []
     src_b = cache_b_down.source_repo_resources['shared_repo']
-    assert src_b['shared_pkg']['README.md'] == sanitize_and_truncate_docs(long_readme, 50)
+    assert src_b['shared_pkg']['README.md'] == truncate_doc_with_metadata(long_readme, 50)[0]
     assert src_b.get_resource_truncation('shared_pkg', 'README.md') == {'kept_lines': 50, 'total_lines': 120}
 
 

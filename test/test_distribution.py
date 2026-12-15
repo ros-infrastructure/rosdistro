@@ -193,6 +193,32 @@ def test_get_cached_distribution_resources():
         'version': 3,
         'name': 'foo',
         'generated_at': '2026-04-01T10:20:30Z',
+        'config': {
+            'release_package_resources': {
+                'package.xml': True,
+                'README.md': True,
+                'CHANGELOG.rst': True,
+            },
+            'source_package_resources': {
+                'package.xml': True,
+                'README.md': True,
+                'CHANGELOG.rst': True,
+                'launch_files': True,
+                'msg_files': True,
+                'srv_files': True,
+                'action_files': True,
+                'msg_definitions': True,
+                'srv_definitions': True,
+                'action_definitions': True,
+                'plugin_definitions': True,
+                'launch_summaries': True,
+            },
+            'source_repo_metadata': {
+                'last_commit_time': True,
+                'contributing': True,
+                'readme': True,
+            },
+        },
         'release_platforms': dist_file_data.get('release_platforms'),
         'repositories': {
             rname: {'distribution': rspec, 'packages': {}}
@@ -356,6 +382,18 @@ def test_distribution_doc_repository_fallback():
         'version': 3,
         'name': 'foo',
         'generated_at': '2026-04-01T10:20:30Z',
+        'config': {
+            'source_package_resources': {
+                'package.xml': True,
+                'README.md': True,
+                'CHANGELOG.rst': True,
+            },
+            'source_repo_metadata': {
+                'stars': True,
+                'description': True,
+                'tags': True,
+            },
+        },
         'repositories': {
             rname: {'distribution': rspec, 'packages': {}}
             for rname, rspec in dist_file_data['repositories'].items()

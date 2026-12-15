@@ -59,7 +59,6 @@ from rosdistro.manifest_provider.sanitize import (  # noqa: F401
     DOC_METADATA_KEYS,
     TRUNCATION_KEY,
     get_truncation_entry,
-    sanitize_and_truncate_docs,
     sanitize_interface_definition,
     sanitize_xml,
     set_truncation_entry,

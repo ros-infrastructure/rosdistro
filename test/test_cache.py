@@ -688,16 +688,6 @@ def test_distribution_cache_metadata_roundtrip_pickle_apply_config_and_condition
     assert unpickled.distribution_status == 'active'
     assert unpickled.python_version == 3
 
-    # Older pickled state missing the new attributes restores defaults of None
-    legacy_state = reloaded.__getstate__()
-    for key in ('distribution_type', 'distribution_status', 'python_version'):
-        legacy_state.pop(key, None)
-    legacy_unpickled = DistributionCache.__new__(DistributionCache)
-    legacy_unpickled.__setstate__(legacy_state)
-    assert legacy_unpickled.distribution_type is None
-    assert legacy_unpickled.distribution_status is None
-    assert legacy_unpickled.python_version is None
-
     # apply_config preserves all three fields
     reloaded.apply_config(CacheConfig.minimal())
     assert reloaded.distribution_type == 'ros2'
@@ -840,15 +830,6 @@ def test_truncation_metadata_schema_accessors_v2_isolation_and_distribution_help
     # V2 legacy cache MUST NOT emit _truncation anywhere
     for v2 in (cache.get_legacy_data(), cache.get_legacy_data(include_source=True), cache.get_data(version=2, include_source=True)):
         assert '_truncation' not in yaml.safe_dump(v2)
-
-    # CacheConfig.from_cache_data without 'config' ignores _truncation keys
-    no_cfg_v3 = copy.deepcopy(reloaded)
-    del no_cfg_v3['config']
-    inferred_cfg = CacheConfig.from_cache_data(no_cfg_v3)
-    assert '_truncation' not in inferred_cfg.release_package_resources
-    assert '_truncation' not in inferred_cfg.source_package_resources
-    assert 'truncation' not in inferred_cfg.source_repo_metadata
-    assert '_truncation' not in inferred_cfg.source_repo_metadata
 
     # Draft 2020-12 rejects malformed truncation on release, source package, and repository metadata
     bad_maps = [

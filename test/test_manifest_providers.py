@@ -16,7 +16,6 @@ from rosdistro.manifest_provider.bitbucket import bitbucket_manifest_provider
 from rosdistro.manifest_provider.cache import (
     CachedManifestProvider,
     CachedSourceManifestProvider,
-    sanitize_and_truncate_docs,
     sanitize_xml,
 )
 from rosdistro.manifest_provider.git import git_manifest_provider, git_source_manifest_provider
@@ -1012,7 +1011,6 @@ def test_structured_truncation_sanitize_and_provider_caching():
     assert 'Truncated content' not in text_100
     assert text_100.splitlines() == [f'Line {i}' for i in range(1, 101)]
     assert meta_100 == {'kept_lines': 100, 'total_lines': 185}
-    assert sanitize_and_truncate_docs(doc_185, max_length=100) == text_100
 
     # max_length=0 truncates non-empty doc to '' with kept_lines=0; empty doc stays untruncated
     assert truncate_doc_with_metadata(doc_185, max_length=0) == ('', {'kept_lines': 0, 'total_lines': 185})

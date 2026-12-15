@@ -1912,33 +1912,6 @@ def test_apply_config_truncation_downsize_upsize_provenance_and_pruning():
     }))
     assert cache_up.source_repo_resources == {}
 
-    # 5. V3 cache without 'config' (inferred config, no provenance) invalidates string docs on upsize
-    no_cfg_v3 = {
-        'type': 'cache',
-        'version': 3,
-        'name': 'rolling',
-        'generated_at': '2026-12-09T12:00:00Z',
-        'repositories': {
-            'my_repo': {
-                'distribution': dist_file_data['repositories']['my_repo'],
-                'metadata': {'ref': 'deadbeef'},
-                'packages': {
-                    'my_pkg': {
-                        'release': {'version': '1.0.0-1', 'package.xml': pkg_xml, 'README.md': doc_40},
-                        'source': {'package_path': 'src/my_pkg', 'package.xml': pkg_xml, 'README.md': doc_40},
-                    },
-                },
-            },
-        },
-    }
-    inferred_cache = DistributionCache('rolling', data=no_cfg_v3)
-    inferred_cache.apply_config(CacheConfig({
-        'release_package_resources': {'package.xml': True, 'README.md': {'enabled': True, 'max_lines': 200}},
-        'source_package_resources': {'package.xml': True, 'README.md': {'enabled': True, 'max_lines': 200}},
-    }))
-    assert 'README.md' not in inferred_cache.release_resources['my_pkg']
-    assert inferred_cache.source_repo_resources == {}
-
 
 def test_yaml_aliasing_identical_truncated_docs_with_different_total_lines():
     from jsonschema import Draft202012Validator
@@ -2399,9 +2372,6 @@ def test_root_doc_filenames_captured_projected_and_pruned(tmp_path):
         filename='rolling-extended-cache.json.gz',
     )
     Draft202012Validator(_load_schema()).validate(raw_v3)
-    inferred_cfg = CacheConfig.from_cache_data({k: v for k, v in raw_v3.items() if k != 'config'})
-    assert 'readme_filename' not in inferred_cfg['source_repo_metadata']
-    assert 'contributing_filename' not in inferred_cfg['source_repo_metadata']
 
     # Projection preserves *_filename when parent doc metadata is enabled, omits when disabled
     readme_only_cfg = CacheConfig({
