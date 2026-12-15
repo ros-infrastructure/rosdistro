@@ -152,10 +152,6 @@ class SourceRepositoryCache(object):
                     'package.xml': package_xml,
                 })
             elif isinstance(self._data[pkg_name], dict):
-                if '_last_update_time' in self._data[pkg_name]:
-                    pkg_update_time = self._data[pkg_name].pop('_last_update_time')
-                    if self._last_update_time is None and pkg_update_time is not None:
-                        self._last_update_time = pkg_update_time
                 if not isinstance(self._data[pkg_name], _PackageResourceDict):
                     self._data[pkg_name] = _PackageResourceDict(self._data[pkg_name])
 

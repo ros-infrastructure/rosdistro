@@ -49,7 +49,6 @@ from .common import format_utc_timestamp, parse_iso_timestamp
 from .distribution_file import create_distribution_file
 from .fetch_reporter import report_fetch
 from .manifest_provider.sanitize import (
-    DOC_FILENAME_METADATA_KEYS,
     DOC_FILENAME_TO_METADATA_KEY,
     DOC_METADATA_KEYS,
     TRUNCATION_KEY,
@@ -702,37 +701,6 @@ class CacheConfig(dict):
             if data.get('source_repo_package_xmls'):
                 cfg['source_package_resources']['package.xml'] = {'enabled': True}
             return cfg
-        # Infer crawled resources from Format 3 data when 'config' was omitted
-        if isinstance(data.get('repositories'), dict):
-            for repo_entry in data['repositories'].values():
-                if not isinstance(repo_entry, dict):
-                    continue
-                meta = repo_entry.get('metadata')
-                if isinstance(meta, dict):
-                    for k in meta:
-                        if k not in ('ref', 'last_update_time', 'truncation') and k not in DOC_FILENAME_METADATA_KEYS:
-                            cfg['source_repo_metadata'][k] = {'enabled': True}
-                packages = repo_entry.get('packages')
-                if isinstance(packages, dict):
-                    for pkg_entry in packages.values():
-                        if not isinstance(pkg_entry, dict):
-                            continue
-                        rel_pkg = pkg_entry.get('release')
-                        if isinstance(rel_pkg, dict):
-                            for res_key in rel_pkg:
-                                if res_key not in ('version', 'truncation', TRUNCATION_KEY):
-                                    cfg['release_package_resources'][res_key] = _normalize_resource_entry(
-                                        res_key, True, cls.DEFAULT_DOC_MAX_LINES
-                                    )
-                        src_pkg = pkg_entry.get('source')
-                        if isinstance(src_pkg, dict):
-                            for res_key in src_pkg:
-                                if res_key not in ('package_path', 'truncation', TRUNCATION_KEY):
-                                    cfg['source_package_resources'][res_key] = _normalize_resource_entry(
-                                        res_key, True, cls.DEFAULT_DOC_MAX_LINES
-                                    )
-        if data.get('rosdep_resources'):
-            cfg['rosdep']['enabled'] = True
         return cfg
 
 
@@ -825,7 +793,7 @@ def _export_package_resources(pkg_dict):
     """Export an internal release or source package dict to Format 3 JSON (``truncation`` key)."""
     out = {}
     for k, v in pkg_dict.items():
-        if k in (TRUNCATION_KEY, 'truncation'):
+        if k == TRUNCATION_KEY:
             if isinstance(v, dict) and v:
                 out['truncation'] = copy.deepcopy(v)
         else:
@@ -897,9 +865,6 @@ def _hydrate_source_repo_cache(repo_entry):
 def _export_rosdep_resources(rosdep_resources):
     """Normalize ``rosdep_resources`` for Format 3 JSON (string keys + ``last_update_time``)."""
     out = _ensure_str_keys(copy.deepcopy(rosdep_resources))
-    if '_last_update_time' in out:
-        legacy_ts = out.pop('_last_update_time')
-        out.setdefault('last_update_time', legacy_ts)
     ts = out.get('last_update_time')
     if isinstance(ts, str) and parse_iso_timestamp(ts) is not None:
         out['last_update_time'] = format_utc_timestamp(ts, strip_microseconds=True)
@@ -1029,19 +994,11 @@ class DistributionCache(object):
             if data and isinstance(data.get('rosdep_resources'), dict) else {}
         )
         self._rosdep_merge_candidates = None
-        if '_last_update_time' in self.rosdep_resources and 'last_update_time' not in self.rosdep_resources:
-            self.rosdep_resources['last_update_time'] = self.rosdep_resources.pop('_last_update_time')
         self._session_failed_release_packages = set()
         self._session_failed_source_repos = set()
         self._lock = threading.RLock()
         self.distribution_file.source_packages = self.get_source_packages()
 
-        self._config_inferred = (
-            inbound_version == 3
-            and config is None
-            and data is not None
-            and not isinstance(data.get('config'), dict)
-        )
         if config is not None:
             self.config = CacheConfig.from_input(config)
         elif data is not None:
@@ -1057,16 +1014,7 @@ class DistributionCache(object):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self.__dict__.setdefault('distribution_type', None)
-        self.__dict__.setdefault('distribution_status', None)
-        self.__dict__.setdefault('python_version', None)
-        self.__dict__.setdefault('generated_at', None)
-        self.__dict__.setdefault('_config_inferred', False)
-        self.__dict__.setdefault('_rosdep_merge_candidates', None)
-        self.__dict__.setdefault('failed_release_packages', {})
-        self.__dict__.setdefault('_session_failed_release_packages', set())
-        self.__dict__.setdefault('failed_source_repos', {})
-        self.__dict__.setdefault('_session_failed_source_repos', set())
+        self._rosdep_merge_candidates = None
         self._lock = threading.RLock()
 
     def set_distribution_metadata(
@@ -1228,24 +1176,18 @@ class DistributionCache(object):
         return True
 
     @staticmethod
-    def _source_repo_needs_recrawl(
-        repo_cache, config_has_provenance, increased_res, increased_meta,
-    ):
+    def _source_repo_needs_recrawl(repo_cache, increased_res, increased_meta):
         for m in increased_meta:
             meta_key = '_' + m
             val = repo_cache._data.get(meta_key)
-            if isinstance(val, str) and (
-                not config_has_provenance or get_truncation_entry(repo_cache._data, meta_key) is not None
-            ):
+            if isinstance(val, str) and get_truncation_entry(repo_cache._data, meta_key) is not None:
                 return True
         for pkg_name, pkg_entry in repo_cache._data.items():
             if pkg_name.startswith('_') or not isinstance(pkg_entry, dict):
                 continue
             for r in increased_res:
                 val = pkg_entry.get(r)
-                if isinstance(val, str) and (
-                    not config_has_provenance or get_truncation_entry(pkg_entry, r) is not None
-                ):
+                if isinstance(val, str) and get_truncation_entry(pkg_entry, r) is not None:
                     return True
         return False
 
@@ -1256,7 +1198,6 @@ class DistributionCache(object):
         """
         new_cfg = CacheConfig.from_input(new_config)
         old_cfg = self.config
-        config_has_provenance = not getattr(self, '_config_inferred', False)
 
         # Reconcile release_resources
         enabled_rel = set(new_cfg.enabled_release_resources())
@@ -1281,9 +1222,7 @@ class DistributionCache(object):
                 if _max_lines_decreased(old_max, new_max):
                     _downsize_doc_entry(pkg_data, key, new_max)
                 elif _max_lines_increased(old_max, new_max):
-                    if isinstance(pkg_data[key], str) and (
-                        not config_has_provenance or get_truncation_entry(pkg_data, key) is not None
-                    ):
+                    if isinstance(pkg_data[key], str) and get_truncation_entry(pkg_data, key) is not None:
                         del pkg_data[key]
                         set_truncation_entry(pkg_data, key, None)
             _prune_truncation_map(pkg_data)
@@ -1342,9 +1281,7 @@ class DistributionCache(object):
 
                 for repo_name in list(self.source_repo_resources.keys()):
                     repo_cache = self.source_repo_resources[repo_name]
-                    if self._source_repo_needs_recrawl(
-                        repo_cache, config_has_provenance, increased_res, increased_meta,
-                    ):
+                    if self._source_repo_needs_recrawl(repo_cache, increased_res, increased_meta):
                         del self.source_repo_resources[repo_name]
                         continue
 
@@ -1377,7 +1314,6 @@ class DistributionCache(object):
             self.rosdep_resources = {}
 
         self.distribution_file.source_packages = self.get_source_packages()
-        self._config_inferred = False
         self.config = new_cfg
 
     @property
@@ -1640,7 +1576,7 @@ class DistributionCache(object):
                 sec_cache = item
             if not isinstance(sec_cache, DistributionCache) or sec_cache is self:
                 continue
-            if sec_cache.config != self.config or getattr(sec_cache, '_config_inferred', False):
+            if sec_cache.config != self.config:
                 sec_copy = copy.deepcopy(sec_cache)
                 sec_copy.apply_config(self.config)
                 sec_cache = sec_copy
@@ -2416,7 +2352,7 @@ class DistributionCache(object):
                     latest = ts
         rosdep = getattr(cache, 'rosdep_resources', None)
         if isinstance(rosdep, dict):
-            rosdep_ts = rosdep.get('last_update_time') or rosdep.get('_last_update_time')
+            rosdep_ts = rosdep.get('last_update_time')
             if rosdep_ts:
                 ts = _to_utc_datetime(cls._parse_timestamp(rosdep_ts))
                 if ts is not None and (latest is None or ts > latest):

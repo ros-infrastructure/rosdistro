@@ -108,10 +108,6 @@ def truncate_doc_with_metadata(doc_string, max_length=100, existing_truncation=N
     return '\n'.join(lines), existing
 
 
-def sanitize_and_truncate_docs(doc_string, max_length=100):
-    return truncate_doc_with_metadata(doc_string, max_length=max_length)[0]
-
-
 def sanitize_interface_definition(content):
     """Sanitize a ROS ``.msg``, ``.srv``, or ``.action`` definition without truncating lines.
 

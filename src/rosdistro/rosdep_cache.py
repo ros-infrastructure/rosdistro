@@ -443,7 +443,7 @@ def _select_offline_fallback(candidates, resolved_urls):
     pool = matching if matching else candidates
 
     def _sort_key(c):
-        dt = _parse_utc_timestamp(c['data'].get('last_update_time') or c['data'].get('_last_update_time'))
+        dt = _parse_utc_timestamp(c['data'].get('last_update_time'))
         return (1 if dt is not None else 0, dt.timestamp() if dt is not None else float('-inf'), -c['priority'])
 
     return max(pool, key=_sort_key)['data']
@@ -808,9 +808,6 @@ def build_rosdep_cache(
 
 
 def _normalize_rosdep_timestamp(rosdep_dict):
-    if '_last_update_time' in rosdep_dict:
-        legacy_ts = rosdep_dict.pop('_last_update_time')
-        rosdep_dict.setdefault('last_update_time', legacy_ts)
     ts = rosdep_dict.get('last_update_time')
     if isinstance(ts, str) and parse_iso_timestamp(ts) is not None:
         rosdep_dict['last_update_time'] = format_utc_timestamp(ts, strip_microseconds=True)
@@ -839,8 +836,8 @@ def merge_rosdep_caches_offline(
     if not has_primary:
         return _normalize_rosdep_timestamp(_stringify_dict_keys(copy.deepcopy(secondary_rosdep)))
 
-    p_ts_raw = primary_rosdep.get('last_update_time') or primary_rosdep.get('_last_update_time')
-    s_ts_raw = secondary_rosdep.get('last_update_time') or secondary_rosdep.get('_last_update_time')
+    p_ts_raw = primary_rosdep.get('last_update_time')
+    s_ts_raw = secondary_rosdep.get('last_update_time')
     p_ts = _parse_utc_timestamp(p_ts_raw)
     s_ts = _parse_utc_timestamp(s_ts_raw)
     if s_ts is not None and (p_ts is None or s_ts > p_ts):
