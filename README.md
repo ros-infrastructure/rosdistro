@@ -3,6 +3,54 @@ rosdistro
 
 Tools to work with catkinized rosdistro files.
 
+## Pluggable Source-Tree Resource Scanners
+
+The resources that `rosdistro` scans for inside source repository trees are defined as pluggable extension points registered under the `rosdistro.resource_scanners` Python entry-point group. Built-in scanners ship as five cohesive classes:
+
+- `package_docs` (`PackageDocResourceScanner`): package-level `CHANGELOG.rst` and `README.md` (with `ExactPackageFileScanner` fallback for arbitrary configured package-relative filenames).
+- `interfaces` (`InterfaceResourceScanner`): `msg_files`, `srv_files`, `action_files`, `msg_definitions`, `srv_definitions`, and `action_definitions`.
+- `launch` (`LaunchResourceScanner`): `launch_files` and statically parsed `launch_summaries`.
+- `plugins` (`PluginResourceScanner`): `plugin_definitions` from both `package.xml` `<export>/*[@plugin]` and ROS 2 `ament_cmake` `CMakeLists.txt` exports.
+- `repo_docs` (`RepoDocResourceScanner`): repository-root `readme` (`readme_filename`) and `contributing` (`contributing_filename`) metadata.
+
+### Adding a Custom Resource Scanner Extension
+
+Third-party packages can contribute new package-scope or repository-scope resources by subclassing `SourceResourceScanner` (or the reusable `PatternPackageResourceScanner` / `ExactPackageFileScanner` helpers), declaring one or more `ResourceSpec` entries, and registering the class in `entry_points`:
+
+```python
+from rosdistro.resource_scanners import (
+    PatternGroup,
+    PatternPackageResourceScanner,
+    ResourceSpec,
+)
+
+class UrdfResourceScanner(PatternPackageResourceScanner):
+    name = 'urdf'
+    resources = (
+        ResourceSpec(name='urdf_files', scope='package', value_kind='path_list'),
+        ResourceSpec(name='urdf_definitions', scope='package', value_kind='path_map'),
+    )
+    pattern_groups = (
+        PatternGroup(
+            matcher=lambda p: p.endswith(('.urdf', '.xacro')),
+            list_resource='urdf_files',
+            content_resource='urdf_definitions',
+            file_label='URDF file',
+        ),
+    )
+```
+
+```python
+# In your package's setup.py (or [project.entry-points."rosdistro.resource_scanners"] in pyproject.toml)
+entry_points={
+    'rosdistro.resource_scanners': [
+        'urdf = my_package.urdf_scanner:UrdfResourceScanner',
+    ],
+}
+```
+
+Installed extensions default to `in_extended=True` so their resources are enabled automatically under `--extended` / `CacheConfig.extended()`, and participate automatically in batched GraphQL prefetching, POSIX path normalization, cache completeness checks, `apply_config` invalidation, and Format 3 JSON serialization. Set `in_extended=False` on a `ResourceSpec` to make a resource opt-in via a custom cache config YAML.
+
 ## Merging Local and Remote Caches
 
 When building a warm cache (`--preclean` not set), `rosdistro_build_cache` loads both the local cache file (if present) and the remote cache referenced by the index (`extended_distribution_cache`, falling back to `distribution_cache`), and merges them against the target `distribution.yaml` so upstream hosts are only queried for items out of date in **both** caches:
