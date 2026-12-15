@@ -67,7 +67,6 @@ from .common import format_utc_timestamp, path_to_url
 from .distribution_cache import (
     CacheConfig,
     DistributionCache,
-    NO_MAX_LINES_RESOURCES,
     _age_seconds,
     _effective_source_repo,
     _ensure_str_keys,
@@ -81,14 +80,13 @@ from .distribution_cache import (
 )
 from .fetch_reporter import format_phase_summary, report_fetch
 from .manifest_provider.sanitize import (
-    DOC_FILENAME_TO_METADATA_KEY,
-    DOC_METADATA_KEYS,
     TRUNCATION_KEY,
     get_truncation_entry,
     set_truncation_entry,
     truncate_doc_with_metadata,
 )
 from .rate_limiter import RateLimiter, get_active_rate_limiter, use_rate_limiter
+from .resource_scanners import get_resource_registry
 from .source_repository_cache import SourceRepositoryCache
 from .vcs import ref_is_hash
 
@@ -220,7 +218,7 @@ def _is_release_resource_compatible(
         if not re.match(r'^%s(-[\dA-z~\+\.]+)?$' % re.escape(parsed.version), repo.version):
             return False
         return True
-    if value is None or filepath in NO_MAX_LINES_RESOURCES:
+    if value is None or not get_resource_registry().resource_supports_max_lines(filepath):
         return True
     if not isinstance(value, str):
         return False
@@ -233,7 +231,7 @@ def _copy_release_resource_value(
     source_config, target_config, filepath, value, existing_truncation=None
 ):
     copied = copy.deepcopy(value)
-    if isinstance(copied, str) and filepath not in NO_MAX_LINES_RESOURCES:
+    if isinstance(copied, str) and get_resource_registry().resource_supports_max_lines(filepath):
         source_max = source_config.get_release_resource_max_lines(filepath)
         target_max = target_config.get_release_resource_max_lines(filepath)
         trunc_meta = copy.deepcopy(existing_truncation) if existing_truncation is not None else None
@@ -246,10 +244,11 @@ def _copy_release_resource_value(
 
 
 def _is_source_config_compatible(source_config, target_config):
+    registry = get_resource_registry()
     for res in target_config.enabled_source_resources():
         if not source_config.is_source_resource_enabled(res):
             return False
-        if res not in NO_MAX_LINES_RESOURCES:
+        if registry.resource_supports_max_lines(res):
             source_max = source_config.get_source_resource_max_lines(res)
             target_max = target_config.get_source_resource_max_lines(res)
             if not _is_max_lines_projectable(source_max, target_max):
@@ -257,7 +256,7 @@ def _is_source_config_compatible(source_config, target_config):
     for meta in target_config.enabled_source_metadata():
         if not source_config.is_source_metadata_enabled(meta):
             return False
-        if meta in DOC_METADATA_KEYS:
+        if registry.metadata_supports_max_lines(meta):
             source_max = source_config.get_source_metadata_max_lines(meta)
             target_max = target_config.get_source_metadata_max_lines(meta)
             if not _is_max_lines_projectable(source_max, target_max):
@@ -266,6 +265,7 @@ def _is_source_config_compatible(source_config, target_config):
 
 
 def _project_source_repo_cache(source_cache, source_config, target_config, verified_now=False):
+    registry = get_resource_registry()
     enabled_resources = set(target_config.enabled_source_resources())
     enabled_metadata = set(target_config.enabled_source_metadata())
 
@@ -282,12 +282,12 @@ def _project_source_repo_cache(source_cache, source_config, target_config, verif
             if key in ('_ref', '_last_update_time', TRUNCATION_KEY):
                 continue
             meta_name = key[1:]
-            effective_meta = DOC_FILENAME_TO_METADATA_KEY.get(meta_name, meta_name)
+            effective_meta = registry.companion_to_primary_metadata_key(meta_name)
             if effective_meta not in enabled_metadata:
                 continue
             copied_meta = copy.deepcopy(val)
             trunc_meta = None
-            if meta_name in DOC_METADATA_KEYS and isinstance(copied_meta, str):
+            if registry.metadata_supports_max_lines(meta_name) and isinstance(copied_meta, str):
                 trunc_meta = get_truncation_entry(source_cache._data, key)
                 source_max = source_config.get_source_metadata_max_lines(meta_name)
                 target_max = target_config.get_source_metadata_max_lines(meta_name)
@@ -304,7 +304,7 @@ def _project_source_repo_cache(source_cache, source_config, target_config, verif
                     continue
                 copied_res = copy.deepcopy(res_val)
                 trunc_meta = None
-                if isinstance(copied_res, str) and res_key not in NO_MAX_LINES_RESOURCES:
+                if isinstance(copied_res, str) and registry.resource_supports_max_lines(res_key):
                     trunc_meta = get_truncation_entry(val, res_key)
                     source_max = source_config.get_source_resource_max_lines(res_key)
                     target_max = target_config.get_source_resource_max_lines(res_key)

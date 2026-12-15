@@ -26,7 +26,7 @@ from rosdistro import (
     load_cache_data,
     load_cache_yaml,
 )
-from rosdistro.distribution_cache import CacheConfig, NO_MAX_LINES_RESOURCES
+from rosdistro.distribution_cache import CacheConfig
 from rosdistro.distribution_cache_generator import (
     generate_distribution_cache,
     generate_distribution_caches,
@@ -41,14 +41,15 @@ from rosdistro.manifest_provider.engine import (
 from rosdistro.manifest_provider.git import git_source_manifest_provider
 from rosdistro.manifest_provider.github import github_source_manifest_provider
 from rosdistro.manifest_provider.gitlab import gitlab_source_manifest_provider
-from rosdistro.manifest_provider.launch_parser import (
+from rosdistro.manifest_provider.tar import tar_source_manifest_provider
+from rosdistro.rate_limiter import HostRateLimitError
+from rosdistro.release_repository_specification import ReleaseRepositorySpecification
+from rosdistro.resource_scanners import get_resource_registry
+from rosdistro.resource_scanners.launch_parser import (
     MAX_DESCRIPTION_LENGTH,
     MAX_EXPR_LENGTH,
     parse_launch_file,
 )
-from rosdistro.manifest_provider.tar import tar_source_manifest_provider
-from rosdistro.rate_limiter import HostRateLimitError
-from rosdistro.release_repository_specification import ReleaseRepositorySpecification
 from rosdistro.source_repository_cache import SourceRepositoryCache
 from rosdistro.source_repository_specification import SourceRepositorySpecification
 
@@ -171,8 +172,9 @@ def _sample_dist_file_data():
 
 
 def test_launch_summaries_config_and_no_max_lines():
-    assert 'launch_summaries' in NO_MAX_LINES_RESOURCES
-    assert 'launch_summaries' in CacheConfig.DEFAULT_SOURCE_PACKAGE_RESOURCES
+    registry = get_resource_registry()
+    assert not registry.resource_supports_max_lines('launch_summaries')
+    assert 'launch_summaries' in registry.default_source_package_resources()
 
     minimal = CacheConfig.minimal()
     extended = CacheConfig.extended()

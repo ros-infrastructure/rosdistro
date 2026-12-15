@@ -43,20 +43,11 @@ from .manifest_provider.sanitize import (
     get_truncation_entry,
     set_truncation_entry,
 )
+from .resource_scanners import get_resource_registry
 
 
 PACKAGE_NAME_PATTERN = r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$'
 _PACKAGE_NAME_RE = re.compile(PACKAGE_NAME_PATTERN)
-
-_PATH_LIST_KEYS = ('launch_files', 'msg_files', 'srv_files', 'action_files')
-_PATH_MAP_KEYS = (
-    'msg_definitions',
-    'srv_definitions',
-    'action_definitions',
-    'plugin_definitions',
-    'launch_summaries',
-)
-_NORMALIZED_KEYS = ('package_path',) + _PATH_LIST_KEYS + _PATH_MAP_KEYS
 
 
 def _normalize_posix_path(path):
@@ -78,9 +69,10 @@ def _normalize_package_path(path):
 def _normalize_resource_value(key, value):
     if key == 'package_path':
         return _normalize_package_path(value)
-    if key in _PATH_LIST_KEYS and isinstance(value, (list, tuple)):
+    registry = get_resource_registry()
+    if key in registry.path_list_resources() and isinstance(value, (list, tuple)):
         return [_normalize_posix_path(p) for p in value]
-    if key in _PATH_MAP_KEYS and isinstance(value, dict):
+    if key in registry.path_map_resources() and isinstance(value, dict):
         items = [(_normalize_posix_path(k if isinstance(k, str) else str(k)), v) for k, v in value.items()]
         items.sort(key=lambda kv: kv[0])
         return dict(items)
@@ -93,26 +85,27 @@ class _PackageResourceDict(dict):
     pkg_data[0] -> package_path, pkg_data[1] -> package.xml.
     """
 
-    def __init__(self, *args, **kwargs):
-        super(_PackageResourceDict, self).__init__(*args, **kwargs)
-        for key in _NORMALIZED_KEYS:
-            if key in self:
+    def _normalize_existing(self):
+        registry = get_resource_registry()
+        path_list_keys = registry.path_list_resources()
+        path_map_keys = registry.path_map_resources()
+        for key in list(self.keys()):
+            if key == 'package_path' or key in path_list_keys or key in path_map_keys:
                 super(_PackageResourceDict, self).__setitem__(
                     key,
                     _normalize_resource_value(key, super(_PackageResourceDict, self).__getitem__(key)),
                 )
+
+    def __init__(self, *args, **kwargs):
+        super(_PackageResourceDict, self).__init__(*args, **kwargs)
+        self._normalize_existing()
 
     def __setitem__(self, key, value):
         super(_PackageResourceDict, self).__setitem__(key, _normalize_resource_value(key, value))
 
     def update(self, *args, **kwargs):
         super(_PackageResourceDict, self).update(*args, **kwargs)
-        for key in _NORMALIZED_KEYS:
-            if key in self:
-                super(_PackageResourceDict, self).__setitem__(
-                    key,
-                    _normalize_resource_value(key, super(_PackageResourceDict, self).__getitem__(key)),
-                )
+        self._normalize_existing()
 
     def setdefault(self, key, default=None):
         return super(_PackageResourceDict, self).setdefault(

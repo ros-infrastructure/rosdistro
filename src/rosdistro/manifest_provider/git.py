@@ -47,10 +47,7 @@ from rosdistro.manifest_provider.engine import (
     fetch_release_file,
     fetch_source_cache,
 )
-from rosdistro.manifest_provider.tree import (
-    DEFAULT_SOURCE_FILEPATHS,
-    list_local_repo_files,
-)
+from rosdistro.manifest_provider.tree import list_local_repo_files
 from rosdistro.rate_limiter import HostRateLimitError, extract_host, run_git_with_backoff
 from rosdistro.vcs import Git, normalize_git_url, ref_is_hash
 
@@ -142,7 +139,7 @@ def git_manifest_provider(_dist_name, repo, pkg_name, filepath='package.xml'):
 git_manifest_provider._unified_provider = GIT
 
 
-def git_source_manifest_provider(repo, filepaths=DEFAULT_SOURCE_FILEPATHS, metadata=None):
+def git_source_manifest_provider(repo, filepaths=None, metadata=None):
     GIT.accepts(repo)
     try:
         return fetch_source_cache(GIT, repo, filepaths=filepaths, metadata=metadata)
