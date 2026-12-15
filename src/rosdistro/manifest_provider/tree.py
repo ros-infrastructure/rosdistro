@@ -88,7 +88,7 @@ def is_launch_file(rel_path):
     return False
 
 
-def _iter_owned_package_files(blob_paths):
+def partition_package_tree(blob_paths):
     """Analyze *blob_paths* respecting ignore markers and nested package boundaries.
 
     Returns ``(package_xml_paths, root_files, owned_files)`` where ``owned_files``
@@ -190,7 +190,7 @@ def partition_repo_tree(blob_paths):
       with sorted package-relative paths.
     - ``root_files`` is the set of top-level file names at the repository root.
     """
-    package_xml_paths, root_files, owned_files = _iter_owned_package_files(blob_paths)
+    package_xml_paths, root_files, owned_files = partition_package_tree(blob_paths)
     package_assets = {
         pkg_dir: {'launch_files': [], 'msg_files': [], 'srv_files': [], 'action_files': []}
         for pkg_dir in package_xml_paths
@@ -221,7 +221,7 @@ def find_package_cmake_plugin_candidates(blob_paths):
     ``CMakeLists.txt`` paths for packages that own at least one non-``package.xml``,
     non-``.launch.xml`` XML file (candidate ``ament_cmake`` pluginlib packages).
     """
-    package_xml_paths, _, owned_files = _iter_owned_package_files(blob_paths)
+    package_xml_paths, _, owned_files = partition_package_tree(blob_paths)
     candidates = {}
     for pkg_dir in package_xml_paths:
         rel_paths = owned_files.get(pkg_dir, ())
