@@ -16,8 +16,8 @@ from rosdistro.manifest_provider.bitbucket import bitbucket_manifest_provider
 from rosdistro.manifest_provider.cache import (
     CachedManifestProvider,
     CachedSourceManifestProvider,
-    sanitize_xml,
 )
+from rosdistro.manifest_provider.sanitize import sanitize_xml, truncate_doc_with_metadata
 from rosdistro.manifest_provider.git import git_manifest_provider, git_source_manifest_provider
 from rosdistro.manifest_provider.gitlab import gitlab_manifest_provider, gitlab_source_manifest_provider
 from rosdistro.manifest_provider.tar import tar_manifest_provider, tar_source_manifest_provider
@@ -789,9 +789,9 @@ def test_git_and_tar_nested_package_path_posix(tmp_path):
         assert tar_cache.get_data(version=3)['roslib']['package_path'] == 'core/roslib'
         assert tar_cache.get_data(version=2)['roslib'][0] == 'core/roslib'
 
-    # Simulate Windows os.sep / os.path.relpath in list_local_repo_files + partition_repo_tree
+    # Simulate Windows os.sep / os.path.relpath in list_local_repo_files + partition_package_tree
     import os as _os
-    from rosdistro.manifest_provider.cache import list_local_repo_files, partition_repo_tree
+    from rosdistro.manifest_provider.tree import list_local_repo_files, partition_package_tree
 
     class _FakeWinOs:
         sep = '\\'
@@ -806,7 +806,7 @@ def test_git_and_tar_nested_package_path_posix(tmp_path):
         rel_files = list_local_repo_files(str(repo_dir))
         assert 'core/roslib/package.xml' in rel_files
         assert all('\\' not in f for f in rel_files)
-        pkg_paths, _, _ = partition_repo_tree(rel_files)
+        pkg_paths, _, _ = partition_package_tree(rel_files)
         assert pkg_paths == ['core/roslib']
 
 

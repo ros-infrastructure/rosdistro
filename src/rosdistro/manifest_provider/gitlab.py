@@ -59,7 +59,6 @@ from rosdistro.manifest_provider.engine import (
     fetch_release_file,
     fetch_source_cache,
 )
-from rosdistro.manifest_provider.tree import DEFAULT_SOURCE_FILEPATHS
 from rosdistro.rate_limiter import (
     HostRateLimitError,
     get_retry_max,
@@ -505,7 +504,7 @@ def gitlab_manifest_provider(_dist_name, repo, pkg_name, filepath='package.xml')
 gitlab_manifest_provider._unified_provider = GITLAB
 
 
-def gitlab_source_manifest_provider(repo, filepaths=DEFAULT_SOURCE_FILEPATHS, metadata=None):
+def gitlab_source_manifest_provider(repo, filepaths=None, metadata=None):
     return fetch_source_cache(GITLAB, repo, filepaths=filepaths, metadata=metadata)
 
 

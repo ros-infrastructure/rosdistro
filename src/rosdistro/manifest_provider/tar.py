@@ -48,7 +48,6 @@ from rosdistro.manifest_provider.engine import (
     fetch_release_file,
     fetch_source_cache,
 )
-from rosdistro.manifest_provider.tree import DEFAULT_SOURCE_FILEPATHS
 
 _TAR_USER = os.getenv('TAR_USER', None)
 _TAR_PASSWORD = os.getenv('TAR_PASSWORD', None)
@@ -143,7 +142,7 @@ def tar_manifest_provider(_dist_name, repo, pkg_name, filepath='package.xml'):
 tar_manifest_provider._unified_provider = TAR
 
 
-def tar_source_manifest_provider(repo, filepaths=DEFAULT_SOURCE_FILEPATHS, metadata=None):
+def tar_source_manifest_provider(repo, filepaths=None, metadata=None):
     TAR.accepts(repo)
     try:
         return fetch_source_cache(TAR, repo, filepaths=filepaths, metadata=metadata)

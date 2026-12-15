@@ -49,8 +49,6 @@ from .common import format_utc_timestamp, parse_iso_timestamp
 from .distribution_file import create_distribution_file
 from .fetch_reporter import report_fetch
 from .manifest_provider.sanitize import (
-    DOC_FILENAME_TO_METADATA_KEY,
-    DOC_METADATA_KEYS,
     TRUNCATION_KEY,
     get_truncation_entry,
     set_truncation_entry,
@@ -63,6 +61,7 @@ from .rate_limiter import (
     extract_host,
     run_git_with_backoff,
 )
+from .resource_scanners import get_resource_registry
 from .source_repository_cache import SourceRepositoryCache
 from .vcs import Git, normalize_git_url, ref_is_hash
 
@@ -301,24 +300,7 @@ def _effective_source_repo(dist_file, repo_name, fallback_src_to_doc):
 
 
 def _is_source_entry_complete(repo_cache, target_config):
-    from .manifest_provider.tree import PACKAGE_ASSET_LIST_RESOURCES, PACKAGE_DICT_RESOURCES
-    enabled_resources = target_config.enabled_source_resources()
-    required_assets = [r for r in enabled_resources if r in PACKAGE_ASSET_LIST_RESOURCES]
-    required_defs = [r for r in enabled_resources if r in PACKAGE_DICT_RESOURCES]
-    require_pkg_xml = target_config.is_source_resource_enabled('package.xml')
-    for pkg_name in repo_cache:
-        pkg_data = repo_cache[pkg_name]
-        if not isinstance(pkg_data, dict):
-            return False
-        if require_pkg_xml and not (isinstance(pkg_data.get('package.xml'), str) and pkg_data['package.xml']):
-            return False
-        for asset_key in required_assets:
-            if asset_key not in pkg_data or not isinstance(pkg_data[asset_key], list):
-                return False
-        for def_key in required_defs:
-            if def_key not in pkg_data or not isinstance(pkg_data[def_key], dict):
-                return False
-    return True
+    return get_resource_registry().is_source_entry_complete(repo_cache, target_config)
 
 
 class _SourceCandidate(object):
@@ -372,34 +354,21 @@ class ResourceNotCrawledError(KeyError):
     """
 
 
-NO_MAX_LINES_RESOURCES = (
-    'package.xml',
-    'launch_files',
-    'msg_files',
-    'srv_files',
-    'action_files',
-    'msg_definitions',
-    'srv_definitions',
-    'action_definitions',
-    'plugin_definitions',
-    'launch_summaries',
-)
-
-
 def _normalize_resource_entry(name, raw_value, default_max_lines=100):
+    supports_max_lines = get_resource_registry().resource_supports_max_lines(name)
     if isinstance(raw_value, bool):
         entry = {'enabled': raw_value}
-        if name not in NO_MAX_LINES_RESOURCES and default_max_lines is not None:
+        if supports_max_lines and default_max_lines is not None:
             entry['max_lines'] = default_max_lines
         return entry
     if isinstance(raw_value, int):
         entry = {'enabled': True}
-        if name not in NO_MAX_LINES_RESOURCES:
+        if supports_max_lines:
             entry['max_lines'] = raw_value
         return entry
     if isinstance(raw_value, dict):
         entry = {'enabled': bool(raw_value.get('enabled', True))}
-        if name not in NO_MAX_LINES_RESOURCES:
+        if supports_max_lines:
             if 'max_lines' in raw_value:
                 entry['max_lines'] = int(raw_value['max_lines']) if raw_value['max_lines'] is not None else None
             elif default_max_lines is not None:
@@ -465,28 +434,6 @@ class CacheConfig(dict):
     DEFAULT_FALLBACK_SRC_TO_DOC = True
     DEFAULT_MIN_UPDATE_DELTA = 3600
     DEFAULT_PACKAGE_RESOURCES = ('package.xml', 'README.md', 'CHANGELOG.rst')
-    DEFAULT_SOURCE_PACKAGE_RESOURCES = (
-        'package.xml',
-        'README.md',
-        'CHANGELOG.rst',
-        'launch_files',
-        'msg_files',
-        'srv_files',
-        'action_files',
-        'msg_definitions',
-        'srv_definitions',
-        'action_definitions',
-        'plugin_definitions',
-        'launch_summaries',
-    )
-    DEFAULT_REPO_METADATA = (
-        'stars',
-        'description',
-        'tags',
-        'last_commit_time',
-        'contributing',
-        'readme',
-    )
     VALID_CONFIG_KEYS = {
         'release_package_resources',
         'source_package_resources',
@@ -521,6 +468,7 @@ class CacheConfig(dict):
             if unknown_keys:
                 raise ValueError("Unknown cache configuration keys: %s" % ', '.join(sorted(unknown_keys)))
 
+        registry = get_resource_registry()
         rel_res = self._build_resource_map(
             raw.get('release_package_resources'),
             force_package_xml=True,
@@ -529,10 +477,10 @@ class CacheConfig(dict):
         src_res = self._build_resource_map(
             raw.get('source_package_resources'),
             force_package_xml=False,
-            default_resources=self.DEFAULT_SOURCE_PACKAGE_RESOURCES,
+            default_resources=registry.default_source_package_resources(),
         )
 
-        src_meta = {k: {'enabled': False} for k in self.DEFAULT_REPO_METADATA}
+        src_meta = {k: {'enabled': False} for k in registry.default_repo_metadata()}
         raw_meta = raw.get('source_repo_metadata', {})
         if isinstance(raw_meta, (list, tuple, set)):
             raw_meta = {k: True for k in raw_meta}
@@ -599,7 +547,7 @@ class CacheConfig(dict):
         return bool(self['release_package_resources'].get(filepath, {}).get('enabled', False))
 
     def get_release_resource_max_lines(self, filepath, default=DEFAULT_DOC_MAX_LINES):
-        if filepath in NO_MAX_LINES_RESOURCES:
+        if not get_resource_registry().resource_supports_max_lines(filepath):
             return None
         entry = self['release_package_resources'].get(filepath, {})
         return entry.get('max_lines', default)
@@ -614,7 +562,7 @@ class CacheConfig(dict):
         return bool(self['source_package_resources'].get(filepath, {}).get('enabled', False))
 
     def get_source_resource_max_lines(self, filepath, default=DEFAULT_DOC_MAX_LINES):
-        if filepath in NO_MAX_LINES_RESOURCES:
+        if not get_resource_registry().resource_supports_max_lines(filepath):
             return None
         entry = self['source_package_resources'].get(filepath, {})
         return entry.get('max_lines', default)
@@ -628,7 +576,7 @@ class CacheConfig(dict):
 
     def is_source_metadata_enabled(self, key):
         clean_key = key[1:] if key.startswith('_') else key
-        clean_key = DOC_FILENAME_TO_METADATA_KEY.get(clean_key, clean_key)
+        clean_key = get_resource_registry().companion_to_primary_metadata_key(clean_key)
         return bool(self['source_repo_metadata'].get(clean_key, {}).get('enabled', False))
 
     def get_source_metadata_max_lines(self, key, default=DEFAULT_DOC_MAX_LINES):
@@ -648,10 +596,15 @@ class CacheConfig(dict):
 
     @classmethod
     def extended(cls):
+        registry = get_resource_registry()
         return cls({
             'release_package_resources': {k: True for k in cls.DEFAULT_PACKAGE_RESOURCES},
-            'source_package_resources': {k: True for k in cls.DEFAULT_SOURCE_PACKAGE_RESOURCES},
-            'source_repo_metadata': {k: True for k in cls.DEFAULT_REPO_METADATA},
+            'source_package_resources': {
+                k: True for k in registry.extended_source_package_resources()
+            },
+            'source_repo_metadata': {
+                k: True for k in registry.extended_repo_metadata()
+            },
             'rosdep': True,
         })
 
@@ -1198,6 +1151,7 @@ class DistributionCache(object):
         """
         new_cfg = CacheConfig.from_input(new_config)
         old_cfg = self.config
+        registry = get_resource_registry()
 
         # Reconcile release_resources
         enabled_rel = set(new_cfg.enabled_release_resources())
@@ -1211,7 +1165,7 @@ class DistributionCache(object):
                     del pkg_data[key]
                     set_truncation_entry(pkg_data, key, None)
                     continue
-                if key in NO_MAX_LINES_RESOURCES:
+                if not registry.resource_supports_max_lines(key):
                     continue
                 if not old_cfg.is_release_resource_enabled(key):
                     del pkg_data[key]
@@ -1258,7 +1212,7 @@ class DistributionCache(object):
                 decreased_res = {}
                 increased_res = set()
                 for r in enabled_src_res:
-                    if r in NO_MAX_LINES_RESOURCES:
+                    if not registry.resource_supports_max_lines(r):
                         continue
                     old_max = old_cfg.get_source_resource_max_lines(r)
                     new_max = new_cfg.get_source_resource_max_lines(r)
@@ -1270,7 +1224,7 @@ class DistributionCache(object):
                 decreased_meta = {}
                 increased_meta = set()
                 for m in enabled_src_meta:
-                    if m not in DOC_METADATA_KEYS:
+                    if not registry.metadata_supports_max_lines(m):
                         continue
                     old_max = old_cfg.get_source_metadata_max_lines(m)
                     new_max = new_cfg.get_source_metadata_max_lines(m)
@@ -1291,7 +1245,7 @@ class DistributionCache(object):
                     for key in list(repo_cache._data.keys()):
                         if key.startswith('_'):
                             meta_name = key[1:]
-                            effective_meta = DOC_FILENAME_TO_METADATA_KEY.get(meta_name, meta_name)
+                            effective_meta = registry.companion_to_primary_metadata_key(meta_name)
                             if key not in ('_ref', '_last_update_time', TRUNCATION_KEY) and effective_meta not in enabled_src_meta:
                                 del repo_cache._data[key]
                                 set_truncation_entry(repo_cache._data, key, None)

@@ -54,30 +54,14 @@ from rosdistro.manifest_provider.engine import (
     execute_query,
     provider_for,
 )
-from rosdistro.manifest_provider.sanitize import (  # noqa: F401
-    DOC_METADATA_FILENAME_MAP,
-    DOC_METADATA_KEYS,
+from rosdistro.manifest_provider.sanitize import (
     TRUNCATION_KEY,
     get_truncation_entry,
-    sanitize_interface_definition,
     sanitize_xml,
     set_truncation_entry,
-    truncate_doc_with_metadata,
-)
-from rosdistro.manifest_provider.tree import (  # noqa: F401
-    DEFAULT_SOURCE_FILEPATHS,
-    IGNORE_MARKERS,
-    PACKAGE_ASSET_LIST_RESOURCES,
-    PACKAGE_DICT_RESOURCES,
-    PACKAGE_INTERFACE_DEFINITION_RESOURCES,
-    PACKAGE_LAUNCH_SUMMARIES_RESOURCE,
-    PACKAGE_PLUGIN_DEFINITIONS_RESOURCE,
-    ROOT_DOC_CANDIDATES,
-    is_launch_file,
-    list_local_repo_files,
-    partition_repo_tree,
 )
 from rosdistro.rate_limiter import HostRateLimitError
+from rosdistro.resource_scanners import FALLBACK_PACKAGE_FILE_SCANNER, get_resource_registry
 
 
 class _CachedProviderBase(object):
@@ -110,53 +94,18 @@ class _CachedProviderBase(object):
     def _sanitize_resource_with_metadata(self, filepath, content, existing_truncation=None):
         if content is None:
             return None, None
-        if isinstance(content, list):
-            return list(content), None
-        if isinstance(content, dict):
-            if filepath == PACKAGE_PLUGIN_DEFINITIONS_RESOURCE:
-                with trace_operation('sanitize:xml', target=filepath):
-                    normalized_items = []
-                    for k, v in content.items():
-                        norm_k = (k if isinstance(k, str) else str(k)).replace('\\', '/')
-                        if isinstance(v, str):
-                            try:
-                                norm_v = sanitize_xml(v)
-                            except Exception as e:
-                                logger.warning(
-                                    'Unable to sanitize malformed plugin XML "%s": %s' % (norm_k, e)
-                                )
-                                norm_v = None
-                        else:
-                            norm_v = v
-                        normalized_items.append((norm_k, norm_v))
-                    normalized_items.sort(key=lambda kv: kv[0])
-                    return dict(normalized_items), None
-            if filepath == PACKAGE_LAUNCH_SUMMARIES_RESOURCE:
-                normalized_items = [
-                    ((k if isinstance(k, str) else str(k)).replace('\\', '/'), v)
-                    for k, v in content.items()
-                ]
-                normalized_items.sort(key=lambda kv: kv[0])
-                return dict(normalized_items), None
-            with trace_operation('sanitize:interface', target=filepath):
-                normalized_items = [
-                    (
-                        (k if isinstance(k, str) else str(k)).replace('\\', '/'),
-                        sanitize_interface_definition(v) if isinstance(v, str) else v,
-                    )
-                    for k, v in content.items()
-                ]
-                normalized_items.sort(key=lambda kv: kv[0])
-                return dict(normalized_items), None
         if filepath == 'package.xml':
             with trace_operation('sanitize:xml', target=filepath):
                 return sanitize_xml(content), None
-        with trace_operation('sanitize:docs', target=filepath):
-            return truncate_doc_with_metadata(
-                content,
-                max_length=self._get_max_lines(filepath),
-                existing_truncation=existing_truncation,
-            )
+        registry = get_resource_registry()
+        handler = registry.get_package_resource(filepath)
+        scanner = handler[0] if handler is not None else FALLBACK_PACKAGE_FILE_SCANNER
+        return scanner.sanitize(
+            filepath,
+            content,
+            max_lines=self._get_max_lines(filepath),
+            existing_truncation=existing_truncation,
+        )
 
     def _sanitize_resource(self, filepath, content):
         return self._sanitize_resource_with_metadata(filepath, content)[0]
@@ -759,7 +708,7 @@ class CachedSourceManifestProvider(_CachedProviderBase):
             filepaths = [fp for fp in config.enabled_source_resources() if fp != 'package.xml']
             metadata = config.enabled_source_metadata()
             return filepaths, metadata
-        return list(DEFAULT_SOURCE_FILEPATHS), None
+        return list(get_resource_registry().default_source_filepaths()), None
 
     def _get_max_lines(self, filepath):
         config = getattr(self._distribution_cache, 'config', None)
@@ -859,24 +808,34 @@ class CachedSourceManifestProvider(_CachedProviderBase):
         # Sanitize/truncate and de-duplicate with the release resources so the YAML writer uses aliases
         if repo_cache is not None:
             with trace_operation('source:sanitize', fetch_type=fetched_provider, target=repo.name):
-                for meta_doc in DOC_METADATA_KEYS:
-                    meta_key = '_' + meta_doc
-                    meta_val = repo_cache.get_metadata(meta_doc)
-                    if isinstance(meta_val, str):
+                registry = get_resource_registry()
+                for spec in registry.repository_specs():
+                    handler = registry.get_repository_resource(spec.name)
+                    if handler is None:
+                        continue
+                    scanner, _ = handler
+                    meta_key = '_' + spec.name
+                    meta_val = repo_cache.get_metadata(spec.name)
+                    if meta_val is not None:
                         existing_trunc = get_truncation_entry(repo_cache._data, meta_key)
-                        with trace_operation('sanitize:docs', target='metadata:%s' % meta_doc):
-                            sanitized_meta, trunc_meta = truncate_doc_with_metadata(
-                                meta_val,
-                                max_length=self._get_metadata_max_lines(meta_doc),
-                                existing_truncation=existing_trunc,
-                            )
-                        repo_cache.set_metadata(meta_doc, sanitized_meta)
+                        sanitized_meta, trunc_meta = scanner.sanitize(
+                            spec.name,
+                            meta_val,
+                            max_lines=(
+                                self._get_metadata_max_lines(spec.name)
+                                if spec.supports_max_lines else None
+                            ),
+                            existing_truncation=existing_trunc,
+                        )
+                        repo_cache.set_metadata(spec.name, sanitized_meta)
                         set_truncation_entry(repo_cache._data, meta_key, trunc_meta)
+                        if sanitized_meta is None:
+                            for comp_key in spec.companion_keys:
+                                repo_cache._data.pop('_' + comp_key, None)
                     else:
                         set_truncation_entry(repo_cache._data, meta_key, None)
-                        filename_key = DOC_METADATA_FILENAME_MAP.get(meta_doc)
-                        if filename_key:
-                            repo_cache._data.pop('_' + filename_key, None)
+                        for comp_key in spec.companion_keys:
+                            repo_cache._data.pop('_' + comp_key, None)
                 for package_name, pkg_entries in repo_cache._data.items():
                     if package_name.startswith('_') or not isinstance(pkg_entries, dict):
                         continue

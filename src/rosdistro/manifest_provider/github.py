@@ -57,7 +57,6 @@ from rosdistro.manifest_provider.engine import (
     fetch_release_file,
     fetch_source_cache,
 )
-from rosdistro.manifest_provider.tree import DEFAULT_SOURCE_FILEPATHS
 from rosdistro.rate_limiter import (
     HostRateLimitError,
     _run_parallel,
@@ -527,7 +526,7 @@ def github_manifest_provider(_dist_name, repo, pkg_name, filepath='package.xml')
 github_manifest_provider._unified_provider = GITHUB
 
 
-def github_source_manifest_provider(repo, filepaths=DEFAULT_SOURCE_FILEPATHS, metadata=None):
+def github_source_manifest_provider(repo, filepaths=None, metadata=None):
     return fetch_source_cache(GITHUB, repo, filepaths=filepaths, metadata=metadata)
 
 

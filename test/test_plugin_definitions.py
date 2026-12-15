@@ -26,30 +26,33 @@ from rosdistro import (
     load_cache_data,
     load_cache_yaml,
 )
-from rosdistro.distribution_cache import CacheConfig, NO_MAX_LINES_RESOURCES
+from rosdistro.distribution_cache import CacheConfig
 from rosdistro.distribution_cache_generator import (
     generate_distribution_cache,
     generate_distribution_caches,
 )
 from rosdistro.fetch_reporter import FetchReporter, use_reporter
-from rosdistro.manifest_provider.cmake_plugin_parser import (
-    discover_cmake_plugin_xml_paths,
-    extract_cmake_plugin_exports,
-)
 from rosdistro.manifest_provider.engine import (
     ManifestProvider,
     ManifestQuery,
     ManifestSession,
-    discover_plugin_xml_paths,
     fetch_source_cache,
 )
 from rosdistro.manifest_provider.git import git_source_manifest_provider
 from rosdistro.manifest_provider.github import github_source_manifest_provider
 from rosdistro.manifest_provider.gitlab import gitlab_source_manifest_provider
 from rosdistro.manifest_provider.tar import tar_source_manifest_provider
-from rosdistro.manifest_provider.tree import find_package_cmake_plugin_candidates
 from rosdistro.rate_limiter import HostRateLimitError
 from rosdistro.release_repository_specification import ReleaseRepositorySpecification
+from rosdistro.resource_scanners import (
+    discover_plugin_xml_paths,
+    find_package_cmake_plugin_candidates,
+    get_resource_registry,
+)
+from rosdistro.resource_scanners.cmake_plugin_parser import (
+    discover_cmake_plugin_xml_paths,
+    extract_cmake_plugin_exports,
+)
 from rosdistro.source_repository_cache import SourceRepositoryCache
 from rosdistro.source_repository_specification import SourceRepositorySpecification
 
@@ -173,8 +176,9 @@ def _sample_dist_file_data():
 
 
 def test_plugin_definitions_config_and_no_max_lines():
-    assert 'plugin_definitions' in NO_MAX_LINES_RESOURCES
-    assert 'plugin_definitions' in CacheConfig.DEFAULT_SOURCE_PACKAGE_RESOURCES
+    registry = get_resource_registry()
+    assert not registry.resource_supports_max_lines('plugin_definitions')
+    assert 'plugin_definitions' in registry.default_source_package_resources()
 
     minimal = CacheConfig.minimal()
     extended = CacheConfig.extended()
