@@ -57,6 +57,51 @@ def is_launch_file(rel_path):
     return False
 
 
+_NULLABLE_STR = {'type': ['string', 'null']}
+
+LAUNCH_SUMMARIES_JSON_SCHEMA = {
+    'type': ['object', 'null'],
+    'description': 'Mapping of relative launch file paths within the package to statically parsed launch summaries',
+    'additionalProperties': {
+        'type': 'object',
+        'properties': {
+            'format': {'type': 'string', 'enum': ['python', 'xml', 'yaml']},
+            'description': _NULLABLE_STR,
+            'args': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'name': {'type': 'string'},
+                        'default': _NULLABLE_STR,
+                        'description': _NULLABLE_STR,
+                        'choices': {'type': ['array', 'null'], 'items': {'type': 'string'}},
+                    },
+                    'required': ['name'],
+                    'additionalProperties': False,
+                },
+            },
+            'nodes': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'package': _NULLABLE_STR,
+                        'executable': _NULLABLE_STR,
+                        'plugin': _NULLABLE_STR,
+                        'name': _NULLABLE_STR,
+                    },
+                    'additionalProperties': False,
+                },
+            },
+            'includes': {'type': 'array', 'items': {'type': 'string'}},
+        },
+        'required': ['format', 'args', 'nodes', 'includes'],
+        'additionalProperties': False,
+    },
+}
+
+
 class LaunchResourceScanner(PatternPackageResourceScanner):
     """Scans package trees for ROS launch file paths and static launch summaries."""
 
@@ -81,6 +126,7 @@ class LaunchResourceScanner(PatternPackageResourceScanner):
             in_default_source=False,
             in_extended=True,
             description='Mapping of relative launch file paths within the package to statically parsed launch summaries',
+            json_schema=LAUNCH_SUMMARIES_JSON_SCHEMA,
         ),
     )
     pattern_groups = (
