@@ -362,6 +362,16 @@ def _pick_release_resource(res_key, labeled_pkgs, allow_none=True):
     return fallback
 
 
+def _is_release_entry_complete(rel_entry, target_config):
+    if not isinstance(rel_entry, dict):
+        return False
+    for res_key in target_config.enabled_release_resources():
+        if res_key == 'package.xml':
+            if not (isinstance(rel_entry.get('package.xml'), str) and rel_entry['package.xml']):
+                return False
+        elif res_key not in rel_entry:
+            return False
+    return True
 class _SourceCandidate(object):
     __slots__ = ('source', 'priority', 'repo_cache', 'branch_matches', 'complete')
 
@@ -1259,6 +1269,10 @@ class DistributionCache(object):
             _prune_truncation_map(pkg_data)
         if 'package.xml' not in enabled_rel:
             self.failed_release_packages = {}
+        else:
+            for pkg_name in list(self.failed_release_packages.keys()):
+                if _is_release_entry_complete(self.release_resources.get(pkg_name), new_cfg):
+                    del self.failed_release_packages[pkg_name]
 
         # Reconcile source_repo_resources
         if not new_cfg.has_any_source_enabled():
@@ -1919,7 +1933,10 @@ class DistributionCache(object):
             max_age_fn = lambda e: self.config.get_failure_retry_delta(permanent=bool(e.get('permanent')))
             for pkg_name in sorted(all_pkg_names):
                 rel_entry = self.release_resources.get(pkg_name)
-                if (isinstance(rel_entry, dict) and rel_entry.get('package.xml')) or pkg_name in self.failed_release_packages:
+                if (
+                    _is_release_entry_complete(rel_entry, self.config)
+                    or pkg_name in self.failed_release_packages
+                ):
                     continue
                 target_identity = self._get_release_identity(dist_file, pkg_name)
                 if target_identity is None or target_identity[2] is None:
@@ -2335,7 +2352,7 @@ class DistributionCache(object):
         rel_fmaps = ((0, base.failed_release_packages), (1, other.failed_release_packages))
         for pkg_name in sorted(set(base.failed_release_packages) | set(other.failed_release_packages)):
             rel_entry = merged.release_resources.get(pkg_name)
-            if isinstance(rel_entry, dict) and rel_entry.get('package.xml'):
+            if _is_release_entry_complete(rel_entry, merged.config):
                 continue
             target_identity = cls._get_release_identity(target_dist_file, pkg_name)
             if target_identity is None or target_identity[2] is None:
