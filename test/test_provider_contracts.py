@@ -18,6 +18,7 @@ from rosdistro.manifest_provider.cache import CachedSourceManifestProvider
 from rosdistro.manifest_provider.git import git_manifest_provider, git_source_manifest_provider
 import rosdistro.manifest_provider.github as github_mp
 from rosdistro.manifest_provider.github import github_manifest_provider, github_source_manifest_provider
+import rosdistro.manifest_provider.gitlab as gitlab_mp
 from rosdistro.manifest_provider.gitlab import gitlab_manifest_provider, gitlab_source_manifest_provider
 from rosdistro.manifest_provider.sanitize import sanitize_interface_definition
 from rosdistro.manifest_provider.tar import tar_manifest_provider, tar_source_manifest_provider
@@ -230,7 +231,9 @@ def test_release_http_error_classification(provider, patch_target, https_url, ss
         def fake_open(req, timeout=None):
             raise err_factory(req.get_full_url() if hasattr(req, 'get_full_url') else str(req))
 
-        with patch(patch_target, side_effect=fake_open), patch.object(github_mp, 'ROSDISTRO_RETRY_MAX', 0):
+        with patch(patch_target, side_effect=fake_open), \
+                patch.object(github_mp, 'ROSDISTRO_RETRY_MAX', 0), \
+                patch.object(gitlab_mp, 'ROSDISTRO_RETRY_MAX', 0):
             if needs_tag:
                 with patch.object(repo, 'has_remote_tag', return_value=True):
                     return provider('rolling', repo, 'pkg_a')
