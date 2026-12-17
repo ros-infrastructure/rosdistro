@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import subprocess
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
 
@@ -58,13 +59,20 @@ def test_gitlab():
     assert '</package>' in gitlab_manifest_provider('foxy', _tracetools_analysis_release_repo(), 'tracetools_analysis')
 
 
-@pytest.mark.network
 def test_cached():
     class FakeDistributionCache:
         release_package_xmls = {}
         release_resources = {}
-    cache = CachedManifestProvider(FakeDistributionCache(), [rosdistro.manifest_provider.github.github_manifest_provider])
+    calls = []
+
+    def fake_provider(_dist, _repo, pkg, filepath='package.xml'):
+        calls.append((pkg, filepath))
+        return pkg_xml(pkg, '0.5.11', fmt=2)
+
+    cache = CachedManifestProvider(FakeDistributionCache(), [fake_provider])
     assert '</package>' in cache('melodic', _genmsg_release_repo(), 'genmsg')
+    assert '</package>' in cache('melodic', _genmsg_release_repo(), 'genmsg')
+    assert calls == [('genmsg', 'package.xml')]
 
 
 @pytest.mark.network
@@ -72,11 +80,19 @@ def test_git():
     assert '</package>' in git_manifest_provider('melodic', _genmsg_release_repo(), 'genmsg')
 
 
-@pytest.mark.network
-def test_git_legacy():
+def test_git_legacy(tmp_path):
+    repo_dir = init_git_repo(tmp_path / 'genmsg_rel', {'package.xml': pkg_xml('genmsg', '0.5.11', fmt=2)})
+    subprocess.run(['git', 'tag', 'release/melodic/genmsg/0.5.11-0'], cwd=repo_dir, check=True)
+    rel_repo = ReleaseRepositorySpecification('genmsg', {
+        'url': path_to_url(str(repo_dir)),
+        'tags': {'release': 'release/melodic/{package}/{version}'},
+        'version': '0.5.11-0',
+    })
     Git._client_version = '1.7.0'
-    assert '</package>' in git_manifest_provider('melodic', _genmsg_release_repo(), 'genmsg')
-    Git._client_version = None
+    try:
+        assert '</package>' in git_manifest_provider('melodic', rel_repo, 'genmsg')
+    finally:
+        Git._client_version = None
 
 
 @pytest.mark.network
@@ -122,17 +138,26 @@ def test_github_source():
 
 @pytest.mark.network
 def test_gitlab_source():
-    repo_cache = gitlab_source_manifest_provider(_tracetools_analysis_source_repo())
+    repo_cache = gitlab_source_manifest_provider(
+        _tracetools_analysis_source_repo(),
+        filepaths=('package.xml',),
+        metadata=('stars',),
+    )
     assert repo_cache.ref() == 'cd30853005ef3a591cb8594b4aa49f9ef400d30f'
     assert repo_cache['ros2trace_analysis']['package_path'] == 'ros2trace_analysis'
     assert '<version>1.0.3</version>' in repo_cache['ros2trace_analysis']['package.xml']
     assert type(repo_cache.get_metadata('stars')) is int
 
 
-@pytest.mark.network
-def test_git_source_multi():
-    repo_cache = git_source_manifest_provider(_ros_source_repo())
+def test_git_source_multi(tmp_path):
+    repo_dir = init_git_repo(tmp_path / 'ros_multi', {
+        'core/roslib/package.xml': pkg_xml('roslib', '1.14.0', fmt=2),
+        'tools/rosclean/package.xml': pkg_xml('rosclean', '1.14.0', fmt=2),
+    })
+    repo = SourceRepositorySpecification('ros', {'url': path_to_url(str(repo_dir)), 'version': 'main'})
+    repo_cache = git_source_manifest_provider(repo)
     assert repo_cache.ref() and repo_cache['roslib']['package_path'] == 'core/roslib'
+    assert repo_cache['rosclean']['package_path'] == 'tools/rosclean'
 
 
 @pytest.mark.network
@@ -430,10 +455,6 @@ def _genmsg_source_repo():
 
 def _genmsg_source_tarball():
     return SourceRepositorySpecification('genmsg', {'url': 'https://github.com/ros/genmsg/archive/0.5.16.tar.gz', 'type': 'tar'})
-
-
-def _ros_source_repo():
-    return SourceRepositorySpecification('ros', {'url': 'https://github.com/ros/ros.git', 'version': 'kinetic-devel'})
 
 
 def _rospeex_release_repo():

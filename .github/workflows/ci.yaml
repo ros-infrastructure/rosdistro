@@ -9,6 +9,18 @@ on:  # yamllint disable-line rule:truthy
 jobs:
   pytest:
     uses: ros-infrastructure/ci/.github/workflows/pytest.yaml@main
+  pytest-network:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[test]'
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITLAB_PRIVATE_TOKEN: ${{ secrets.GITLAB_PRIVATE_TOKEN }}
+        run: python -m pytest -m network
   yamllint:
     runs-on: ubuntu-latest
     steps:
