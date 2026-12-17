@@ -24,11 +24,16 @@ from .helpers import init_git_repo, pkg_xml, validate_cache_data, write_index_an
 @pytest.mark.network
 def test_build_cache_e2e_rolling_schema(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    cfg = CacheConfig.extended()
+    cfg['rosdep']['limit'] = 10
+    cfg['rosdep']['platforms'] = 'release_platforms'
     caches = generate_distribution_caches(
         'https://raw.githubusercontent.com/ros/rosdistro/master/index-v4.yaml',
-        dist_names=['rolling'], preclean=True, ignore_local=True, include_source=True, debug=False, limit=10,
+        dist_names=['rolling'], preclean=True, ignore_local=True, include_source=True,
+        debug=False, limit=10, config=cfg,
     )
     assert 'rolling' in caches and len(caches['rolling'].release_resources) > 0
+    assert len(caches['rolling'].rosdep_resources.get('keys', {})) <= 10
     validate_cache_data(caches['rolling'].get_data())
 
 
