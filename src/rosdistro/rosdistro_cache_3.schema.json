@@ -80,6 +80,7 @@
         "fallback_src_to_doc": { "type": "boolean" },
         "min_update_delta": { "type": "integer" },
         "failure_retry_delta": { "$ref": "#/$defs/nullable_int" },
+        "permanent_failure_retry_delta": { "$ref": "#/$defs/nullable_int" },
         "limit": { "$ref": "#/$defs/nullable_int" },
         "rosdep": {
           "type": ["boolean", "object"],

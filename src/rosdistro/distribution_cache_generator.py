@@ -1022,6 +1022,7 @@ def generate_distribution_caches(
     ignore_local=False, include_source=False, debug=False, limit=None, config=None,
     output_dir=None, profiler=None, strict=False, min_update_delta=None,
     max_workers=None, rate_limiter=None, ignore_remote=False, cache_only=False,
+    failure_retry_delta=None, permanent_failure_retry_delta=None,
 ):
     _validate_cache_mode_flags(preclean, ignore_local, ignore_remote, cache_only)
     effective_workers, active_profiler, active_limiter = _resolve_runtime_context(
@@ -1066,6 +1067,8 @@ def generate_distribution_caches(
                             profiler=active_profiler, strict=strict,
                             min_update_delta=min_update_delta, max_workers=effective_workers,
                             rate_limiter=active_limiter, session_cache=session_cache,
+                            failure_retry_delta=failure_retry_delta,
+                            permanent_failure_retry_delta=permanent_failure_retry_delta,
                             **gen_kwargs)
                     except RuntimeError as e:
                         errors.append(str(e))
@@ -1100,6 +1103,7 @@ def generate_distribution_cache(
     neighbor_caches=None, cache_dir=None, profiler=None, strict=False,
     min_update_delta=None, max_workers=None, rate_limiter=None,
     session_cache=None, ignore_remote=False, cache_only=False,
+    failure_retry_delta=None, permanent_failure_retry_delta=None,
 ):
     _validate_cache_mode_flags(preclean, ignore_local, ignore_remote, cache_only)
     effective_workers, active_profiler, active_limiter = _resolve_runtime_context(
@@ -1119,6 +1123,8 @@ def generate_distribution_cache(
                 neighbor_caches=neighbor_caches, cache_dir=cache_dir, active_profiler=active_profiler,
                 strict=strict, min_update_delta=min_update_delta, max_workers=effective_workers,
                 session_cache=session_cache, ignore_remote=ignore_remote, cache_only=cache_only,
+                failure_retry_delta=failure_retry_delta,
+                permanent_failure_retry_delta=permanent_failure_retry_delta,
             )
 
 
@@ -1365,12 +1371,18 @@ def _generate_distribution_cache_impl(
     include_source=False, debug=False, limit=None, config=None,
     neighbor_caches=None, cache_dir=None, active_profiler=None, strict=False,
     min_update_delta=None, max_workers=None, session_cache=None,
-    ignore_remote=False, cache_only=False,
+    ignore_remote=False, cache_only=False, failure_retry_delta=None,
+    permanent_failure_retry_delta=None,
 ):
     _validate_cache_mode_flags(preclean, ignore_local, ignore_remote, cache_only)
     effective_workers = _resolve_max_workers(max_workers)
     cache_config = CacheConfig.from_input(
-        config, include_source=include_source, limit=limit, min_update_delta=min_update_delta
+        config,
+        include_source=include_source,
+        limit=limit,
+        min_update_delta=min_update_delta,
+        failure_retry_delta=failure_retry_delta,
+        permanent_failure_retry_delta=permanent_failure_retry_delta,
     )
     if preclean or cache_only:
         neighbor_pool = None
