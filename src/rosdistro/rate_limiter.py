@@ -38,9 +38,10 @@ import email.utils
 import os
 import random
 import re
+import socket
 import threading
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 
 from . import logger
@@ -50,6 +51,9 @@ from .manifest_provider import get_http_header
 
 DEFAULT_RETRY_MAX = 30.0
 DEFAULT_MAX_ADAPTIVE_INTERVAL = 10.0
+DEFAULT_TIMEOUT_RETRIES = 1
+DEFAULT_TIMEOUT_RETRY_DELAY = 1.0
+DEFAULT_HOST_TIMEOUT_RETRY_LIMIT = 3
 
 DEFAULT_HTTP_HOST_INTERVALS = {
     'api.github.com': 0.25,
@@ -171,6 +175,13 @@ def _default_jitter(delay):
     return delay * random.uniform(0.85, 1.15) if delay > 0 else 0.0
 
 
+def _is_timeout_error(err):
+    """Return True if *err* represents a socket/HTTP read or connect timeout."""
+    if isinstance(err, (TimeoutError, socket.timeout)):
+        return True
+    return isinstance(err, URLError) and isinstance(getattr(err, 'reason', None), (TimeoutError, socket.timeout))
+
+
 class _HostBucket(object):
     def __init__(self, base_interval, max_concurrent=None, max_interval=DEFAULT_MAX_ADAPTIVE_INTERVAL):
         self.lock = threading.Lock()
@@ -182,6 +193,7 @@ class _HostBucket(object):
         self.block_reason = None
         self.block_status_code = 429
         self.consecutive_limits = 0
+        self.consecutive_timeouts = 0
         self.warned_long_block = False
         self.semaphore = (
             threading.BoundedSemaphore(max_concurrent)
@@ -327,10 +339,20 @@ class RateLimiter(object):
         bucket = self._get_bucket(protocol, host)
         with bucket.lock:
             bucket.consecutive_limits = 0
+            bucket.consecutive_timeouts = 0
             if bucket.current_interval > bucket.base_interval:
                 bucket.current_interval = max(bucket.base_interval, bucket.current_interval * 0.85)
             if bucket.blocked_until <= self._monotonic():
                 bucket.warned_long_block = False
+
+    def record_timeout(self, protocol, host, max_consecutive=DEFAULT_HOST_TIMEOUT_RETRY_LIMIT):
+        """Record a request timeout for *host* and return True if a brief retry is allowed."""
+        if not host:
+            return True
+        bucket = self._get_bucket(protocol, host)
+        with bucket.lock:
+            bucket.consecutive_timeouts += 1
+            return bucket.consecutive_timeouts <= max_consecutive
 
     def record_response_headers(self, protocol, host, headers):
         if not host:
@@ -484,8 +506,14 @@ def open_url_with_backoff(
     protocol='http',
     operation='http:get',
     detail=None,
+    timeout_retries=DEFAULT_TIMEOUT_RETRIES,
+    timeout_retry_delay=DEFAULT_TIMEOUT_RETRY_DELAY,
 ):
     """Execute *urlopen_fn(req, timeout=timeout)* with host-aware pacing and rate-limit backoff.
+
+    Transient socket/HTTP timeouts receive at most *timeout_retries* brief retries
+    (guarded by *retry_max*, *deadline*, and per-host consecutive-timeout limits so
+    a stalled host cannot bog down the build).
 
     Returns ``(response, slot_cm)``; the caller must close *response* and exit *slot_cm* (if not None).
     """
@@ -497,10 +525,17 @@ def open_url_with_backoff(
     remaining_budget = max(0.0, float(retry_max))
     backoff = 1.0
     min_monotonic = 0.0
+    timeout_attempts = 0
 
     while True:
+        attempt_timeout = timeout
         if deadline is not None:
-            remaining_budget = min(remaining_budget, max(0.0, deadline - time.monotonic()))
+            time_left = max(0.0, deadline - time.monotonic())
+            remaining_budget = min(remaining_budget, time_left)
+            if timeout_attempts > 0:
+                if time_left <= 0:
+                    raise TimeoutError('HTTP request deadline exceeded for %s' % url_str)
+                attempt_timeout = time_left if timeout is None else min(timeout, time_left)
         slot_cm = (
             limiter.request_slot(
                 protocol, host, remaining_budget=remaining_budget, sleep_fn=sleep_fn,
@@ -512,7 +547,7 @@ def open_url_with_backoff(
         try:
             remaining_budget = max(0.0, remaining_budget - backoff_waited)
             with trace_operation(operation, fetch_type=fetch_type, target=url_str, detail=detail):
-                resp = urlopen_fn(req, timeout=timeout)
+                resp = urlopen_fn(req, timeout=attempt_timeout)
             if limiter is not None and host is not None:
                 limiter.record_response_headers(protocol, host, getattr(resp, 'headers', None))
             return resp, slot_cm
@@ -583,7 +618,28 @@ def open_url_with_backoff(
         except BaseException as e:
             if slot_cm is not None:
                 slot_cm.__exit__(type(e), e, e.__traceback__)
-            raise
+            if not _is_timeout_error(e):
+                raise
+            host_allows_retry = (
+                limiter.record_timeout(protocol, host)
+                if limiter is not None and host is not None else True
+            )
+            if timeout_attempts >= timeout_retries or not host_allows_retry or remaining_budget <= 0:
+                raise
+            delay = min(float(timeout_retry_delay), remaining_budget)
+            if timeout is not None and timeout > 0:
+                delay = min(delay, float(timeout))
+            if deadline is not None and (deadline - time.monotonic()) <= delay:
+                raise
+            timeout_attempts += 1
+            logger.debug(
+                'Fetch of %s timed out (%s), retrying after %.1f seconds (%d/%d).'
+                % (url_str, e, delay, timeout_attempts, timeout_retries)
+            )
+            if delay > 0:
+                with trace_operation('http:timeout_retry_sleep', fetch_type=fetch_type, target=url_str):
+                    sleep_fn(delay)
+                remaining_budget = max(0.0, remaining_budget - delay)
 
 
 def run_git_with_backoff(run_fn, url, retry_max=None, sleep_fn=time.sleep, on_retry=None):
