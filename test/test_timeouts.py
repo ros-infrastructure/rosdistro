@@ -18,7 +18,7 @@ import pytest
 import yaml
 
 from rosdistro.distribution import Distribution
-from rosdistro.distribution_cache import DistributionCache
+from rosdistro.distribution_cache import CacheConfig, DistributionCache
 from rosdistro.distribution_cache_generator import generate_distribution_caches
 from rosdistro.freeze_source import _worker
 from rosdistro.loader import load_url
@@ -1071,3 +1071,200 @@ def test_invalid_package_xml_and_unsupported_vcs_are_permanent():
         assert cached_src_full(cache.distribution_file.repositories['svn_legacy_repo'].source_repository) is None
     assert 'svn_legacy_repo' in cache.failed_source_repos
     assert cache.failed_source_repos['svn_legacy_repo']['permanent'] is True
+
+
+def test_release_optional_resource_and_repo_level_failure_caching(tmp_path, monkeypatch):
+    from rosdistro.distribution_cache_generator import write_distribution_cache
+
+    dist_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'dead_multi_rel': {
+                'release': {
+                    'packages': ['pkg_a', 'pkg_b', 'pkg_c'],
+                    'tags': {'release': 'release/foxy/{package}/{version}'},
+                    'url': 'https://github.com/org/dead_multi-release.git',
+                    'version': '1.0.0-1',
+                },
+            },
+            'partial_tag_rel': {
+                'release': {
+                    'packages': ['missing_tag_pkg', 'good_sibling_pkg'],
+                    'tags': {'release': 'release/foxy/{package}/{version}'},
+                    'url': 'https://github.com/org/partial_tag-release.git',
+                    'version': '1.0.0-1',
+                },
+            },
+        },
+    }
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('GITHUB_TOKEN', 'test-token')
+    dist_dir = tmp_path / 'foxy'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump(dist_data), encoding='utf-8')
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': 4,
+        'distributions': {'foxy': {'distribution': ['foxy/distribution.yaml']}},
+    }), encoding='utf-8')
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+
+    # Seed a warm cache that ALREADY has package.xml for all packages (like legacy caches)
+    # but is missing README.md and CHANGELOG.rst.
+    cfg = CacheConfig({
+        'release_package_resources': {
+            'package.xml': True,
+            'README.md': True,
+            'CHANGELOG.rst': True,
+        },
+        'source_package_resources': {},
+        'source_repo_metadata': {},
+        'min_update_delta': 21600,  # 6h
+    })
+    seed_cache = DistributionCache('foxy', distribution_file_data=dist_data, config=cfg)
+    for pkg in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg', 'good_sibling_pkg'):
+        seed_cache.release_resources[pkg] = {
+            'version': '1.0.0-1',
+            'package.xml': pkg_xml(pkg, '1.0.0'),
+        }
+    write_distribution_cache(
+        'foxy', seed_cache, write_extended=True, output_dir=str(out_dir)
+    )
+
+    ls_remote_calls = []
+
+    def fake_git_cmd(self, *args):
+        if args == ('--version',):
+            return {'returncode': 0, 'output': 'git version 2.40.0'}
+        ls_remote_calls.append(args)
+        url = args[1] if len(args) > 1 else ''
+        if 'dead_multi-release.git' in url:
+            return {
+                'returncode': 128,
+                'output': '',
+                'error': "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            }
+        # partial_tag-release.git has good_sibling_pkg tag, NOT missing_tag_pkg tag
+        return {
+            'returncode': 0,
+            'output': 'b' * 40 + '\trefs/tags/release/foxy/good_sibling_pkg/1.0.0-1',
+            'error': '',
+        }
+
+    def fake_raw_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if 'good_sibling_pkg' in url and url.endswith('README.md'):
+            resp = MagicMock()
+            resp.read.return_value = b'# Good sibling README\n'
+            resp.headers = {}
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+        raise HTTPError(url, 404, 'Not Found', {}, None)
+
+    # Run 1: dead_multi-release.git fails once with repo-level auth denial;
+    # git_manifest_provider is NEVER called; partial_tag-release.git fails only missing_tag_pkg.
+    with patch('rosdistro.vcs.Git.command', fake_git_cmd), \
+            patch('rosdistro.manifest_provider.git._temp_git_clone', side_effect=AssertionError('Must not git clone')), \
+            patch('rosdistro.manifest_provider.github.prefetch_github_release_resources', return_value=({}, {})), \
+            patch('rosdistro.manifest_provider.github.urlopen', side_effect=fake_raw_urlopen), \
+            capture_logs(level=logging.ERROR):
+        caches_r1 = generate_distribution_caches(
+            str(index_path), dist_names=['foxy'], preclean=False, config=cfg,
+            include_source=False, output_dir=str(out_dir), max_workers=1,
+        )
+
+    c1 = caches_r1['foxy']
+    validate_cache_data(c1.get_data(version=3))
+    # dead_multi-release.git ran git ls-remote AT MOST ONCE across all 3 packages!
+    dead_ls_calls = [a for a in ls_remote_calls if 'dead_multi-release.git' in str(a)]
+    assert len(dead_ls_calls) == 1
+    # Cached package.xml stayed intact for all packages, and optional-doc failures were persisted!
+    for pkg in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg'):
+        assert 'package.xml' in c1.release_resources[pkg]
+        assert pkg in c1.failed_release_packages
+        assert c1.failed_release_packages[pkg]['permanent'] is True
+    # Sibling package in partial_tag-release.git succeeded cleanly (not poisoned by tag-level error)!
+    assert 'good_sibling_pkg' not in c1.failed_release_packages
+    assert c1.release_resources['good_sibling_pkg']['README.md'] == '# Good sibling README'
+    assert c1.release_resources['good_sibling_pkg']['CHANGELOG.rst'] is None
+
+    # Age failures by 2 days (> 6h min_update_delta, < 7d permanent_failure_retry_delta) on disk.
+    ext_json_path = out_dir / 'foxy-extended-cache.json'
+    ext_gz_path = out_dir / 'foxy-extended-cache.json.gz'
+    two_days_ago = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)
+    ).strftime('%Y-%m-%dT%H:%M:%SZ')
+    disk_data = json.loads(ext_json_path.read_text(encoding='utf-8'))
+    for rname in ('dead_multi_rel', 'partial_tag_rel'):
+        for fail_entry in disk_data['repositories'][rname].get('release_failures', {}).values():
+            fail_entry['failed_at'] = two_days_ago
+    ext_json_path.write_text(json.dumps(disk_data), encoding='utf-8')
+    ext_gz_path.unlink()
+
+    # Run 2 (2 days later): skips BOTH GraphQL prefetch AND git/HTTP provider calls for all 4 failed pkgs!
+    with patch('rosdistro.vcs.Git.command', side_effect=AssertionError('Must skip cached failure')), \
+            patch('rosdistro.manifest_provider.git._temp_git_clone', side_effect=AssertionError('Must not git clone')), \
+            patch('rosdistro.manifest_provider.github.prefetch_github_release_resources', side_effect=AssertionError('Must skip GraphQL prefetch')), \
+            patch('rosdistro.manifest_provider.github.urlopen', side_effect=AssertionError('Must skip raw HTTP')):
+        caches_r2 = generate_distribution_caches(
+            str(index_path), dist_names=['foxy'], preclean=False, config=cfg,
+            include_source=False, output_dir=str(out_dir), max_workers=1,
+        )
+    c2 = caches_r2['foxy']
+    for pkg in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg'):
+        assert 'package.xml' in c2.release_resources[pkg]
+        assert pkg in c2.failed_release_packages
+
+    # Switching config back to minimal (package.xml only) clears optional-resource failures!
+    c2_minimal = DistributionCache('foxy', data=c2.get_data(version=3))
+    c2_minimal.apply_config(CacheConfig.minimal())
+    assert c2_minimal.failed_release_packages == {}
+
+    # Run 3 (8 days later, > 7d permanent_failure_retry_delta): entries expire and recover cleanly!
+    eight_days_ago = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=8)
+    ).strftime('%Y-%m-%dT%H:%M:%SZ')
+    disk_data = json.loads(ext_json_path.read_text(encoding='utf-8'))
+    for rname in ('dead_multi_rel', 'partial_tag_rel'):
+        for fail_entry in disk_data['repositories'][rname].get('release_failures', {}).values():
+            fail_entry['failed_at'] = eight_days_ago
+    ext_json_path.write_text(json.dumps(disk_data), encoding='utf-8')
+    if ext_gz_path.exists():
+        ext_gz_path.unlink()
+
+    def recovered_tags(self, *args):
+        if args == ('--version',):
+            return {'returncode': 0, 'output': 'git version 2.40.0'}
+        lines = [
+            'c' * 40 + '\trefs/tags/release/foxy/%s/1.0.0-1' % p
+            for p in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg', 'good_sibling_pkg')
+        ]
+        return {'returncode': 0, 'output': '\n'.join(lines), 'error': ''}
+
+    def recovered_raw(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if url.endswith('README.md'):
+            resp = MagicMock()
+            resp.read.return_value = b'# Recovered README\n'
+            resp.headers = {}
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+        raise HTTPError(url, 404, 'Not Found', {}, None)
+
+    with patch('rosdistro.repository_specification.Git.command', recovered_tags), \
+            patch('rosdistro.manifest_provider.github.prefetch_github_release_resources', return_value=({}, {})), \
+            patch('rosdistro.manifest_provider.github.urlopen', side_effect=recovered_raw):
+        caches_r3 = generate_distribution_caches(
+            str(index_path), dist_names=['foxy'], preclean=False, config=cfg,
+            include_source=False, output_dir=str(out_dir), max_workers=1,
+        )
+    c3 = caches_r3['foxy']
+    assert c3.failed_release_packages == {}
+    for pkg in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg'):
+        assert c3.release_resources[pkg]['README.md'] == '# Recovered README'
+        assert c3.release_resources[pkg]['CHANGELOG.rst'] is None

@@ -37,7 +37,9 @@ import time
 
 from rosdistro import logger
 from rosdistro.cache_profiler import trace_operation
+from rosdistro.common import format_utc_timestamp
 from rosdistro.fetch_reporter import get_active_reporter, report_fetch
+from rosdistro.manifest_provider import PermanentManifestError
 from rosdistro.manifest_provider.chain import (
     REJECT,
     call_release_provider,
@@ -56,6 +58,29 @@ from rosdistro.manifest_provider.sanitize import (
 )
 from rosdistro.rate_limiter import HostRateLimitError
 from rosdistro.resource_scanners import FALLBACK_PACKAGE_FILE_SCANNER, get_resource_registry
+
+
+def _is_repo_level_attempts(attempts):
+    return any(
+        not a.skipped
+        and isinstance(a.error, PermanentManifestError)
+        and getattr(a.error, 'repo_level', False)
+        for a in attempts
+    )
+
+
+def _is_release_entry_complete(rel_entry, config):
+    if not isinstance(rel_entry, dict):
+        return False
+    if config is None or not hasattr(config, 'enabled_release_resources'):
+        return bool(rel_entry.get('package.xml'))
+    for res_key in config.enabled_release_resources():
+        if res_key == 'package.xml':
+            if not (isinstance(rel_entry.get('package.xml'), str) and rel_entry['package.xml']):
+                return False
+        elif res_key not in rel_entry:
+            return False
+    return True
 
 
 class _CachedProviderBase(object):
@@ -147,6 +172,7 @@ class CachedManifestProvider(_CachedProviderBase):
         self._manifest_providers = manifest_providers
         self._failed_requests = set()
         self._failed_tags = set()
+        self._failed_repos = {}
         self._lock = threading.RLock()
         self._inflight_locks = {}
         self.last_fetch_infos = {}
@@ -159,6 +185,7 @@ class CachedManifestProvider(_CachedProviderBase):
 
     def __setstate__(self, state):
         super(CachedManifestProvider, self).__setstate__(state)
+        self.__dict__.setdefault('_failed_repos', {})
         self._lock = threading.RLock()
         self._inflight_locks = {}
 
@@ -242,6 +269,49 @@ class CachedManifestProvider(_CachedProviderBase):
                 pkg_name, url=repo.url, version=repo.version, tag=tag,
             )
 
+    def _maybe_clear_cached_release_failure(self, repo, pkg_name, fetched_package_xml=False):
+        if fetched_package_xml:
+            self._clear_cached_release_failure(repo, pkg_name)
+            return
+        if not hasattr(self._distribution_cache, 'release_resources'):
+            return
+        with self._get_cache_lock():
+            pkg_entry = self._distribution_cache.release_resources.get(pkg_name)
+        config = getattr(self._distribution_cache, 'config', None)
+        if _is_release_entry_complete(pkg_entry, config):
+            self._clear_cached_release_failure(repo, pkg_name)
+
+    def _get_failed_repo_info(self, url):
+        if not url:
+            return None
+        with self._lock:
+            info = self._failed_repos.get(url)
+        if info is not None:
+            return dict(info)
+        return None
+
+    def _record_failed_repo(self, url, attempts):
+        if not url:
+            return
+        summary = format_attempts(attempts, multiline=False) or None
+        ts = format_utc_timestamp()
+        entry = {'error': summary, 'failed_at': ts}
+        with self._lock:
+            self._failed_repos[url] = entry
+
+    def _record_inherited_repo_failure(self, repo, pkg_name, repo_failure):
+        if hasattr(self._distribution_cache, 'record_release_package_failure'):
+            tag = self._get_release_tag_safe(repo, pkg_name)
+            self._distribution_cache.record_release_package_failure(
+                pkg_name,
+                repo.url,
+                repo.version,
+                tag=tag,
+                error=repo_failure.get('error'),
+                permanent=True,
+                failed_at=repo_failure.get('failed_at'),
+            )
+
     def _get_max_lines(self, filepath):
         config = getattr(self._distribution_cache, 'config', None)
         if config is not None and hasattr(config, 'get_release_resource_max_lines'):
@@ -298,6 +368,13 @@ class CachedManifestProvider(_CachedProviderBase):
                 is_failed = tag_key in self._failed_tags or req_key in self._failed_requests
             if not is_failed:
                 is_failed = self._is_cached_release_failure(repo, pkg_name)
+            if not is_failed:
+                repo_failure = self._get_failed_repo_info(repo.url)
+                if repo_failure is not None:
+                    with self._lock:
+                        self._failed_tags.add(tag_key)
+                    self._record_inherited_repo_failure(repo, pkg_name, repo_failure)
+                    is_failed = True
             if is_failed:
                 self.last_fetch_infos[filepath] = self._record_and_report(
                     resource_type, pkg_name, 'cached_failure', 'skipped', start_s,
@@ -319,6 +396,8 @@ class CachedManifestProvider(_CachedProviderBase):
                         self._failed_requests.add(req_key)
                         self._failed_tags.add(tag_key)
                     self._record_cached_release_failure(repo, pkg_name, outcome.attempts, outcome.permanent)
+                    if _is_repo_level_attempts(outcome.attempts):
+                        self._record_failed_repo(repo.url, outcome.attempts)
                 self._log_release_failure('package.xml', pkg_name, repo.url, outcome.attempts)
                 self.last_fetch_infos[filepath] = self._record_and_report(
                     resource_type, pkg_name, 'failed', 'failed', start_s, dist_name=dist_name,
@@ -366,6 +445,8 @@ class CachedManifestProvider(_CachedProviderBase):
                 self._record_cached_release_failure(
                     repo, pkg_name, attempts_by_fp['package.xml'], pkg_xml_permanent
                 )
+                if _is_repo_level_attempts(attempts_by_fp['package.xml']):
+                    self._record_failed_repo(repo.url, attempts_by_fp['package.xml'])
             self._log_release_failure('package.xml', pkg_name, repo.url, attempts_by_fp['package.xml'])
             self.last_fetch_infos['package.xml'] = self._record_and_report(
                 'release:package.xml', pkg_name, 'failed', 'failed', start_s, dist_name=dist_name,
@@ -379,15 +460,19 @@ class CachedManifestProvider(_CachedProviderBase):
             self.last_fetch_info = self.last_fetch_infos['package.xml']
             return results
 
+        failed_fps = []
+        any_failed = False
         for fp in ordered:
             resource_type = 'release:%s' % fp
             req_key = (tag_key[0], tag_key[1], fp)
             if fp not in resolved:
+                any_failed = True
                 if not self._is_rate_limited_attempts(attempts_by_fp[fp], permanent_by_fp[fp]):
                     with self._lock:
                         self._failed_requests.add(req_key)
                         if permanent_by_fp[fp]:
                             self._failed_tags.add(tag_key)
+                    failed_fps.append(fp)
                 self._log_release_failure(fp, pkg_name, repo.url, attempts_by_fp[fp])
                 self.last_fetch_infos[fp] = self._record_and_report(
                     resource_type, pkg_name, 'failed', 'failed', start_s, dist_name=dist_name,
@@ -400,14 +485,33 @@ class CachedManifestProvider(_CachedProviderBase):
                 pkg_entry = self._distribution_cache.release_resources.setdefault(pkg_name, {})
                 pkg_entry[fp] = content
                 set_truncation_entry(pkg_entry, fp, trunc_meta)
-            if fp == 'package.xml' and content is not None:
-                self._clear_cached_release_failure(repo, pkg_name)
             status = 'ok' if content is not None else 'not_found'
             self.last_fetch_infos[fp] = self._record_and_report(
                 resource_type, pkg_name, fetched_provider, status, start_s,
                 provider=fetched_provider, dist_name=dist_name,
             )
             results[fp] = content
+
+        if failed_fps:
+            all_permanent = all(permanent_by_fp[fp] for fp in failed_fps)
+            rep_fp = next((fp for fp in failed_fps if permanent_by_fp[fp]), failed_fps[0])
+            self._record_cached_release_failure(
+                repo, pkg_name, attempts_by_fp[rep_fp], all_permanent
+            )
+            repo_level_fp = next(
+                (fp for fp in failed_fps if _is_repo_level_attempts(attempts_by_fp[fp])),
+                None,
+            )
+            if repo_level_fp is not None:
+                self._record_failed_repo(repo.url, attempts_by_fp[repo_level_fp])
+        elif not any_failed:
+            self._maybe_clear_cached_release_failure(
+                repo,
+                pkg_name,
+                fetched_package_xml=(
+                    'package.xml' in resolved and resolved['package.xml'][0][0] is not None
+                ),
+            )
 
         return results
 
@@ -470,6 +574,13 @@ class CachedManifestProvider(_CachedProviderBase):
                 is_failed = tag_key in self._failed_tags or req_key in self._failed_requests
             if not is_failed:
                 is_failed = self._is_cached_release_failure(repo, pkg_name)
+            if not is_failed:
+                repo_failure = self._get_failed_repo_info(repo.url)
+                if repo_failure is not None:
+                    with self._lock:
+                        self._failed_tags.add(tag_key)
+                    self._record_inherited_repo_failure(repo, pkg_name, repo_failure)
+                    is_failed = True
             if is_failed:
                 self.last_fetch_infos[filepath] = self._record_and_report(
                     resource_type, pkg_name, 'cached_failure', 'skipped', start_s,

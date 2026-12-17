@@ -72,6 +72,7 @@ from .distribution_cache import (
     _build_source_url_index,
     _effective_source_repo,
     _ensure_str_keys,
+    _is_release_entry_complete,
     _is_source_entry_complete,
     _run_parallel,
     _utc_now,
@@ -779,8 +780,7 @@ def _fetch_release_package_resources(
 
     # 1. Resolve cache hits and neighbor copies first so only truly missing files hit providers.
     pending = []
-    pkg_xml_cached = _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, 'package.xml')
-    is_known_failed = (not pkg_xml_cached) and _is_release_pkg_failed(cache, pkg_name, repo)
+    is_known_failed = _is_release_pkg_failed(cache, pkg_name, repo)
     for resource_name in all_release_resources:
         if _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name):
             if not _run_single(resource_name, use_neighbor=False):
@@ -882,7 +882,8 @@ def _fetch_release_resource(
                 pkg_entry = cache.release_resources.setdefault(pkg_name, {})
                 pkg_entry[resource_name] = copied_val
                 set_truncation_entry(pkg_entry, resource_name, copied_trunc)
-            if resource_name == 'package.xml' and copied_val:
+                entry_complete = _is_release_entry_complete(pkg_entry, cache_config)
+            if (resource_name == 'package.xml' and copied_val) or entry_complete:
                 _clear_release_pkg_failure(cache, pkg_name, repo)
             copied_from_neighbor = True
 
