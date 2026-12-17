@@ -438,8 +438,20 @@ class ResourceRegistry(object):
                     return False
         return True
 
+    @staticmethod
+    def _spec_json_schema(spec):
+        if spec.json_schema is not None:
+            return copy.deepcopy(spec.json_schema)
+        ref_by_kind = {
+            'path_list': '#/$defs/nullable_string_list',
+            'path_map': '#/$defs/file_content_map',
+            'text': '#/$defs/nullable_string',
+        }
+        ref = ref_by_kind.get(spec.value_kind)
+        return {'$ref': ref} if ref is not None else None
+
     def build_json_schema(self, base_schema=None):
-        """Return a Format 3 JSON Schema augmented with any extension ``ResourceSpec.json_schema``."""
+        """Return a Format 3 JSON Schema augmented with active scanner resource schemas."""
         if base_schema is None:
             raw = pkgutil.get_data('rosdistro', 'rosdistro_cache_3.schema.json')
             schema = json.loads(raw.decode('utf-8'))
@@ -451,11 +463,15 @@ class ResourceRegistry(object):
         repo_meta_props = defs.setdefault('repository_metadata', {}).setdefault('properties', {})
 
         for spec in self._package_specs:
-            if spec.json_schema is not None:
-                src_pkg_props[spec.name] = copy.deepcopy(spec.json_schema)
+            prop_schema = self._spec_json_schema(spec)
+            if prop_schema is not None:
+                src_pkg_props[spec.name] = prop_schema
         for spec in self._repository_specs:
-            if spec.json_schema is not None:
-                repo_meta_props[spec.name] = copy.deepcopy(spec.json_schema)
+            prop_schema = self._spec_json_schema(spec)
+            if prop_schema is not None:
+                repo_meta_props[spec.name] = prop_schema
+            for comp_key in spec.companion_keys:
+                repo_meta_props.setdefault(comp_key, {'$ref': '#/$defs/nullable_string'})
 
         return schema
 

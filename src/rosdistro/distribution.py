@@ -35,8 +35,13 @@ import threading
 from .distribution_cache import ResourceNotCrawledError, _build_package_condition_context
 from .manifest_provider.bitbucket import BITBUCKET, bitbucket_manifest_provider
 from .manifest_provider.cache import CachedManifestProvider
-from .manifest_provider.chain import call_release_provider, call_source_provider
-from .manifest_provider.engine import ManifestQuery, execute_query, provider_for
+from .manifest_provider.chain import (
+    REJECT,
+    call_release_provider,
+    call_source_provider,
+    run_batched_release_chain,
+)
+from .manifest_provider.engine import provider_for
 from .manifest_provider.git import GIT, git_manifest_provider, git_source_manifest_provider
 from .manifest_provider.github import GITHUB, github_manifest_provider, github_source_manifest_provider
 from .manifest_provider.gitlab import GITLAB, gitlab_manifest_provider, gitlab_source_manifest_provider
@@ -306,37 +311,16 @@ class Distribution(object):
                         if fp in fetched:
                             resolved[fp] = fetched[fp]
                     continue
-                unified = provider_for(mp)
-                if unified is not None:
-                    try:
-                        unified.accepts(repo)
-                        query = ManifestQuery.for_release(repo, pkg_name, filepaths=tuple(remaining))
-                        res = execute_query(unified, query)
-                    except Exception as e:
-                        logger.debug('Skipped "%s()": %s' % (getattr(mp, '__name__', str(mp)), e))
-                        final_exception = e
-                        continue
-                    pkg_manifest = res.packages.get(pkg_name)
-                    pkg_files = pkg_manifest.files if pkg_manifest is not None else {}
-                    for fp in remaining:
-                        if fp in res.errors:
-                            final_exception = res.errors[fp]
-                            continue
-                        resolved[fp] = pkg_files.get(fp)
-                else:
-                    for fp in remaining:
-                        try:
-                            content = call_release_provider(
-                                mp, self._distribution_file.name, repo, pkg_name, fp
-                            )
-                        except Exception as e:
-                            logger.debug(
-                                'Skipped "%s()": %s' % (getattr(mp, '__name__', str(mp)), e)
-                            )
-                            final_exception = e
-                            continue
-                        if content is not None:
-                            resolved[fp] = content
+                is_unified = provider_for(mp) is not None
+                mp_resolved, attempts_by_fp, _ = run_batched_release_chain(
+                    (mp,), self._distribution_file.name, repo, pkg_name, remaining,
+                    accept_file=(None if is_unified else lambda _fp, raw: REJECT if raw is None else raw),
+                )
+                for fp, (val, _) in mp_resolved.items():
+                    resolved[fp] = val
+                for fp in remaining:
+                    if fp not in mp_resolved and attempts_by_fp.get(fp):
+                        final_exception = attempts_by_fp[fp][-1].error
 
             if final_exception is not None and any(fp not in resolved for fp in missing):
                 raise final_exception
@@ -354,16 +338,6 @@ class Distribution(object):
 
     def get_release_package_xml(self, pkg_name):
         return self.get_release_resource(pkg_name, 'package.xml')
-
-    def get_release_readme(self, pkg_name, require_crawled=False, include_truncation=False):
-        return self.get_release_resource(
-            pkg_name, 'README.md', require_crawled=require_crawled, include_truncation=include_truncation
-        )
-
-    def get_release_changelog(self, pkg_name, require_crawled=False, include_truncation=False):
-        return self.get_release_resource(
-            pkg_name, 'CHANGELOG.rst', require_crawled=require_crawled, include_truncation=include_truncation
-        )
 
     def get_source_resource(self, pkg_name, filepath='package.xml', require_crawled=False, include_truncation=False):
         if require_crawled and not self._has_lazy_source_providers():
@@ -398,58 +372,8 @@ class Distribution(object):
     def get_source_package_xml(self, pkg_name, require_crawled=False):
         return self.get_source_resource(pkg_name, 'package.xml', require_crawled=require_crawled)
 
-    def get_source_readme(self, pkg_name, require_crawled=False, include_truncation=False):
-        return self.get_source_resource(
-            pkg_name, 'README.md', require_crawled=require_crawled, include_truncation=include_truncation
-        )
-
-    def get_source_changelog(self, pkg_name, require_crawled=False, include_truncation=False):
-        return self.get_source_resource(
-            pkg_name, 'CHANGELOG.rst', require_crawled=require_crawled, include_truncation=include_truncation
-        )
-
-    def get_source_launch_files(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'launch_files', require_crawled=require_crawled)
-
-    def get_source_msg_files(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'msg_files', require_crawled=require_crawled)
-
-    def get_source_srv_files(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'srv_files', require_crawled=require_crawled)
-
-    def get_source_action_files(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'action_files', require_crawled=require_crawled)
-
-    def get_source_msg_definitions(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'msg_definitions', require_crawled=require_crawled)
-
-    def get_source_srv_definitions(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'srv_definitions', require_crawled=require_crawled)
-
-    def get_source_action_definitions(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'action_definitions', require_crawled=require_crawled)
-
-    def get_source_plugin_definitions(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'plugin_definitions', require_crawled=require_crawled)
-
-    def get_source_launch_summaries(self, pkg_name, require_crawled=False):
-        return self.get_source_resource(pkg_name, 'launch_summaries', require_crawled=require_crawled)
-
     def get_source_repo_package_xmls(self, repo_name):
         return self.get_source_repo_resources(repo_name)
-
-    def get_source_repo_last_commit_time(self, repo_name, require_crawled=False):
-        return self.get_source_repo_metadata(repo_name, 'last_commit_time', require_crawled=require_crawled)
-
-    def get_source_repo_contributing(self, repo_name, require_crawled=False, include_truncation=False):
-        return self.get_source_repo_metadata(
-            repo_name, 'contributing', require_crawled=require_crawled, include_truncation=include_truncation
-        )
-
-    def get_source_repo_readme(self, repo_name, require_crawled=False, include_truncation=False):
-        return self.get_source_repo_metadata(
-            repo_name, 'readme', require_crawled=require_crawled, include_truncation=include_truncation
-        )
 
     def get_source_repo_metadata(self, repo_name, key=None, require_crawled=False, include_truncation=False):
         if repo_name not in self._distribution_file.repositories:
