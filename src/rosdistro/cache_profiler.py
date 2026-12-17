@@ -64,6 +64,7 @@ from .fetch_reporter import (
     FetchReporter,
     format_duration,
     format_phase_summary,
+    report_fetch,
     use_reporter,
 )
 
@@ -197,9 +198,15 @@ class FetchStats(object):
 class _SpanHandle(object):
     """Handle updating OpenTelemetry span attributes while tracking wall duration."""
 
-    __slots__ = ('_otel_span', 'fetch_type', 'status', 'detail', 'target', 'dist_name', 'duration_s')
+    __slots__ = (
+        '_otel_span', 'fetch_type', 'status', 'detail', 'target', 'dist_name',
+        'duration_s', 'emit_report',
+    )
 
-    def __init__(self, otel_span=None, fetch_type=None, status='ok', detail=None, target=None, dist_name=None):
+    def __init__(
+        self, otel_span=None, fetch_type=None, status='ok', detail=None,
+        target=None, dist_name=None, emit_report=False,
+    ):
         object.__setattr__(self, '_otel_span', otel_span)
         object.__setattr__(self, 'fetch_type', fetch_type)
         object.__setattr__(self, 'status', status)
@@ -207,6 +214,7 @@ class _SpanHandle(object):
         object.__setattr__(self, 'target', target)
         object.__setattr__(self, 'dist_name', dist_name)
         object.__setattr__(self, 'duration_s', 0.0)
+        object.__setattr__(self, 'emit_report', bool(emit_report))
 
     def __setattr__(self, name, value):
         object.__setattr__(self, name, value)
@@ -513,13 +521,16 @@ def _noop_ctx():
 
 
 @contextmanager
-def _run_span(tracer, name, attrs, fetch_type=None, status='ok', detail=None, target=None, dist_name=None):
+def _run_span(
+    tracer, name, attrs, fetch_type=None, status='ok', detail=None,
+    target=None, dist_name=None, emit_report=False,
+):
     start_s = time.perf_counter()
     otel_ctx = tracer.start_as_current_span(name, attributes=attrs) if tracer is not None else _noop_ctx()
     with otel_ctx as otel_span:
         handle = _SpanHandle(
-            otel_span, fetch_type=fetch_type, status=status,
-            detail=detail, target=target, dist_name=dist_name,
+            otel_span, fetch_type=fetch_type, status=status, detail=detail,
+            target=target, dist_name=dist_name, emit_report=emit_report,
         )
         try:
             yield handle
@@ -621,19 +632,29 @@ class CacheProfiler(FetchReporter):
     def span(
         self, name, kind='operation', resource_type=None, fetch_type=None,
         target=None, dist_name=None, status='ok', detail=None, deferred_label=False,
+        report=False, report_level='top',
     ):
         """Time a hierarchical OpenTelemetry span while maintaining FetchReporter scopes."""
         effective_dist = dist_name or self.current_dist_name()
+        res_type = resource_type or name
         attrs = _build_attributes(
-            kind, resource_type or name, fetch_type, target, effective_dist, status, detail, deferred_label,
+            kind, res_type, fetch_type, target, effective_dist, status, detail, deferred_label,
         )
         dist_ctx = self.distro_scope(dist_name) if dist_name else _noop_ctx()
         fetch_ctx = self.fetch_scope() if kind == 'fetch' else _noop_ctx()
         with dist_ctx, fetch_ctx, _run_span(
             self._tracer if self.enabled else None, name, attrs,
-            fetch_type=fetch_type, status=status, detail=detail, target=target, dist_name=effective_dist,
+            fetch_type=fetch_type, status=status, detail=detail,
+            target=target, dist_name=effective_dist, emit_report=report,
         ) as handle:
             yield handle
+        if handle.emit_report:
+            self.report_fetch(
+                resource_type=res_type, target=handle.target,
+                fetch_type=handle.fetch_type or 'unknown', status=handle.status,
+                duration_s=handle.duration_s, dist_name=handle.dist_name,
+                detail=handle.detail, level=report_level,
+            )
 
     def record_instant_fetch(
         self, resource_type, target, fetch_type, status='ok',
@@ -739,23 +760,49 @@ def use_profiler(profiler):
 def trace_span(
     name, kind='operation', resource_type=None, fetch_type=None,
     target=None, dist_name=None, status='ok', detail=None, deferred_label=False,
+    report=False, report_level='top',
 ):
     """Open a span on the active profiler (or global OpenTelemetry tracer if installed)."""
     profiler = get_active_profiler()
     if profiler is not None:
         with profiler.span(
             name, kind=kind, resource_type=resource_type, fetch_type=fetch_type,
-            target=target, dist_name=dist_name, status=status, detail=detail, deferred_label=deferred_label,
+            target=target, dist_name=dist_name, status=status, detail=detail,
+            deferred_label=deferred_label, report=report, report_level=report_level,
         ) as sp:
             yield sp
         return
     tracer = otel_trace.get_tracer('rosdistro') if HAS_OTEL_API else None
+    res_type = resource_type or name
     attrs = _build_attributes(
-        kind, resource_type or name, fetch_type, target, dist_name, status, detail, deferred_label,
+        kind, res_type, fetch_type, target, dist_name, status, detail, deferred_label,
     )
     with _run_span(
         tracer, name, attrs, fetch_type=fetch_type, status=status,
-        detail=detail, target=target, dist_name=dist_name,
+        detail=detail, target=target, dist_name=dist_name, emit_report=report,
+    ) as sp:
+        yield sp
+    if sp.emit_report:
+        report_fetch(
+            resource_type=res_type, target=sp.target,
+            fetch_type=sp.fetch_type or 'unknown', status=sp.status,
+            duration_s=sp.duration_s, dist_name=sp.dist_name,
+            detail=sp.detail, level=report_level,
+        )
+
+
+@contextmanager
+def trace_fetch(
+    resource_type, target, fetch_type=None, dist_name=None,
+    status='ok', detail=None, deferred_label=None, level='top', report=True,
+):
+    """Open a ``kind='fetch'`` span that emits a matching ``report_fetch`` on exit."""
+    with trace_span(
+        resource_type, kind='fetch', resource_type=resource_type,
+        fetch_type=fetch_type, target=target, dist_name=dist_name,
+        status=status, detail=detail,
+        deferred_label=(fetch_type is None) if deferred_label is None else deferred_label,
+        report=report, report_level=level,
     ) as sp:
         yield sp
 

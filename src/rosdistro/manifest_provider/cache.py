@@ -36,24 +36,18 @@ import threading
 import time
 
 from rosdistro import logger
-from rosdistro.cache_profiler import trace_operation, trace_span
-from rosdistro.fetch_reporter import get_active_reporter, get_provider_name, report_fetch
-from rosdistro.manifest_provider import PermanentManifestError, SkipManifestProvider
+from rosdistro.cache_profiler import trace_operation
+from rosdistro.fetch_reporter import get_active_reporter, report_fetch
 from rosdistro.manifest_provider.chain import (
-    ProviderAttempt,
     REJECT,
     call_release_provider,
     call_source_provider,
     format_attempts,
-    provider_display_name,
+    run_batched_release_chain,
     run_provider_chain,
     select_relevant_attempts,
 )
-from rosdistro.manifest_provider.engine import (
-    ManifestQuery,
-    execute_query,
-    provider_for,
-)
+from rosdistro.manifest_provider.engine import provider_for
 from rosdistro.manifest_provider.sanitize import (
     TRUNCATION_KEY,
     get_truncation_entry,
@@ -341,191 +335,27 @@ class CachedManifestProvider(_CachedProviderBase):
             results[filepath] = outcome.result
         return results
 
-    def _fetch_pending_single(self, dist_name, repo, pkg_name, filepath, tag_key, start_s):
-        resource_type = 'release:%s' % filepath
-        req_key = (tag_key[0], tag_key[1], filepath)
-        cache_lock = self._get_cache_lock()
-        outcome = run_provider_chain(
-            self._manifest_providers,
-            lambda mp: call_release_provider(mp, dist_name, repo, pkg_name, filepath),
-            target=pkg_name,
-            dist_name=dist_name,
-            accept=lambda raw: self._sanitize_resource_with_metadata(filepath, raw),
-        )
-        content, trunc_meta = outcome.result if outcome.succeeded else (None, None)
-        if not outcome.succeeded or (filepath == 'package.xml' and content is None):
-            if not self._is_rate_limited_attempts(outcome.attempts, outcome.permanent):
-                with self._lock:
-                    self._failed_requests.add(req_key)
-                    if outcome.permanent or filepath == 'package.xml':
-                        self._failed_tags.add(tag_key)
-                if filepath == 'package.xml':
-                    self._record_cached_release_failure(
-                        repo, pkg_name, outcome.attempts, outcome.permanent
-                    )
-            self._log_release_failure(filepath, pkg_name, repo.url, outcome.attempts)
-            self.last_fetch_infos[filepath] = self._record_and_report(
-                resource_type, pkg_name, 'failed', 'failed', start_s, dist_name=dist_name,
-            )
-            return None
-
-        with cache_lock:
-            pkg_entry = self._distribution_cache.release_resources.setdefault(pkg_name, {})
-            pkg_entry[filepath] = content
-            set_truncation_entry(pkg_entry, filepath, trunc_meta)
-        if filepath == 'package.xml' and content is not None:
-            self._clear_cached_release_failure(repo, pkg_name)
-        status = 'ok' if content is not None else 'not_found'
-        self.last_fetch_infos[filepath] = self._record_and_report(
-            resource_type, pkg_name, outcome.provider_name, status, start_s,
-            provider=outcome.provider_name, dist_name=dist_name,
-        )
-        return content
-
-    def _fetch_pending_batched(self, dist_name, repo, pkg_name, pending, tag_key, start_s):
+    def _fetch_pending(self, dist_name, repo, pkg_name, pending, tag_key, start_s):
         ordered = (
             ['package.xml'] + [fp for fp in pending if fp != 'package.xml']
             if 'package.xml' in pending else list(pending)
         )
-        attempts_by_fp = {fp: [] for fp in ordered}
-        permanent_by_fp = {fp: False for fp in ordered}
-        resolved = {}
 
-        for mp in self._manifest_providers:
-            remaining = [
-                fp for fp in ordered
-                if fp not in resolved and not permanent_by_fp[fp]
-            ]
-            if not remaining:
-                break
+        def _accept_file(fp, raw_content):
+            sanitized, trunc_meta = self._sanitize_resource_with_metadata(fp, raw_content)
+            if fp == 'package.xml' and sanitized is None and len(ordered) > 1:
+                return REJECT
+            return sanitized, trunc_meta
 
-            provider_name = get_provider_name(mp)
-            mp_name = provider_display_name(mp)
-            unified = provider_for(mp)
-
-            if unified is not None:
-                with trace_span(
-                    'provider:%s' % provider_name,
-                    kind='provider',
-                    fetch_type=provider_name,
-                    target=pkg_name,
-                    dist_name=dist_name,
-                ) as pspan:
-                    try:
-                        unified.accepts(repo)
-                        query = ManifestQuery.for_release(repo, pkg_name, filepaths=tuple(remaining))
-                        query_result = execute_query(unified, query)
-                    except PermanentManifestError as e:
-                        pspan.status = 'failed'
-                        logger.debug(
-                            'Permanent failure in "%s()": %s; skipping fallback providers' % (mp_name, e)
-                        )
-                        for fp in remaining:
-                            attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
-                            permanent_by_fp[fp] = True
-                        break
-                    except SkipManifestProvider as e:
-                        pspan.status = 'skip'
-                        logger.debug('Skipped "%s()": %s' % (mp_name, e))
-                        for fp in remaining:
-                            attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, True))
-                        continue
-                    except Exception as e:
-                        pspan.status = 'failed'
-                        logger.debug('Skipped "%s()": %s' % (mp_name, e))
-                        for fp in remaining:
-                            attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
-                        continue
-
-                    pkg_manifest = query_result.packages.get(pkg_name)
-                    pkg_files = pkg_manifest.files if pkg_manifest is not None else {}
-                    if not query_result.errors and all(pkg_files.get(fp) is None for fp in remaining):
-                        pspan.status = 'not_found'
-
-                for fp in remaining:
-                    if fp in query_result.errors:
-                        err = query_result.errors[fp]
-                        if isinstance(err, PermanentManifestError):
-                            logger.debug(
-                                'Permanent failure in "%s()": %s; skipping fallback providers'
-                                % (mp_name, err)
-                            )
-                            attempts_by_fp[fp].append(ProviderAttempt(mp_name, err, False))
-                            permanent_by_fp[fp] = True
-                        else:
-                            logger.debug('Skipped "%s()": %s' % (mp_name, err))
-                            attempts_by_fp[fp].append(ProviderAttempt(mp_name, err, False))
-                        continue
-                    raw_content = pkg_files.get(fp)
-                    try:
-                        sanitized, trunc_meta = self._sanitize_resource_with_metadata(fp, raw_content)
-                    except Exception as e:
-                        logger.debug('Skipped "%s()": %s' % (mp_name, e))
-                        attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
-                        if fp == 'package.xml':
-                            break
-                        continue
-                    if fp == 'package.xml' and sanitized is None:
-                        attempts_by_fp[fp].append(
-                            ProviderAttempt(mp_name, RuntimeError('Missing package.xml'), False)
-                        )
-                        break
-                    resolved[fp] = (sanitized, trunc_meta, provider_name)
-            else:
-                # Legacy callable: invoke per remaining filepath preserving exact legacy semantics.
-                for fp in remaining:
-                    with trace_span(
-                        'provider:%s' % provider_name,
-                        kind='provider',
-                        fetch_type=provider_name,
-                        target=pkg_name,
-                        dist_name=dist_name,
-                    ) as pspan:
-                        try:
-                            raw_content = call_release_provider(mp, dist_name, repo, pkg_name, fp)
-                            if raw_content is None:
-                                pspan.status = 'not_found'
-                        except PermanentManifestError as e:
-                            pspan.status = 'failed'
-                            logger.debug(
-                                'Permanent failure in "%s()": %s; skipping fallback providers'
-                                % (mp_name, e)
-                            )
-                            attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
-                            permanent_by_fp[fp] = True
-                            if fp == 'package.xml':
-                                for other_fp in remaining:
-                                    if other_fp != fp and other_fp not in resolved:
-                                        attempts_by_fp[other_fp].append(ProviderAttempt(mp_name, e, False))
-                                        permanent_by_fp[other_fp] = True
-                                break
-                            continue
-                        except SkipManifestProvider as e:
-                            pspan.status = 'skip'
-                            logger.debug('Skipped "%s()": %s' % (mp_name, e))
-                            for other_fp in remaining:
-                                if other_fp not in resolved:
-                                    attempts_by_fp[other_fp].append(ProviderAttempt(mp_name, e, True))
-                            break
-                        except Exception as e:
-                            pspan.status = 'failed'
-                            logger.debug('Skipped "%s()": %s' % (mp_name, e))
-                            attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
-                            continue
-
-                    try:
-                        sanitized, trunc_meta = self._sanitize_resource_with_metadata(fp, raw_content)
-                    except Exception as e:
-                        logger.debug('Skipped "%s()": %s' % (mp_name, e))
-                        attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
-                        continue
-                    resolved[fp] = (sanitized, trunc_meta, provider_name)
+        resolved, attempts_by_fp, permanent_by_fp = run_batched_release_chain(
+            self._manifest_providers, dist_name, repo, pkg_name, ordered, accept_file=_accept_file
+        )
 
         results = {}
         cache_lock = self._get_cache_lock()
         pkg_xml_failed = (
             'package.xml' in ordered
-            and ('package.xml' not in resolved or resolved['package.xml'][0] is None)
+            and ('package.xml' not in resolved or resolved['package.xml'][0][0] is None)
         )
         if pkg_xml_failed:
             pkg_xml_permanent = permanent_by_fp['package.xml']
@@ -544,9 +374,7 @@ class CachedManifestProvider(_CachedProviderBase):
                 results[fp] = None
                 if fp != 'package.xml':
                     self.last_fetch_infos[fp] = {
-                        'fetch_type': 'cached_failure',
-                        'status': 'skipped',
-                        'provider': None,
+                        'fetch_type': 'cached_failure', 'status': 'skipped', 'provider': None,
                     }
             self.last_fetch_info = self.last_fetch_infos['package.xml']
             return results
@@ -567,7 +395,7 @@ class CachedManifestProvider(_CachedProviderBase):
                 results[fp] = None
                 continue
 
-            content, trunc_meta, fetched_provider = resolved[fp]
+            (content, trunc_meta), fetched_provider = resolved[fp]
             with cache_lock:
                 pkg_entry = self._distribution_cache.release_resources.setdefault(pkg_name, {})
                 pkg_entry[fp] = content
@@ -651,12 +479,9 @@ class CachedManifestProvider(_CachedProviderBase):
                 continue
             pending.append(filepath)
 
-        if len(pending) == 1:
-            fp = pending[0]
-            results[fp] = self._fetch_pending_single(dist_name, repo, pkg_name, fp, tag_key, start_s)
-        elif len(pending) > 1:
+        if pending:
             results.update(
-                self._fetch_pending_batched(dist_name, repo, pkg_name, pending, tag_key, start_s)
+                self._fetch_pending(dist_name, repo, pkg_name, pending, tag_key, start_s)
             )
 
         self.last_fetch_info = self.last_fetch_infos.get(ordered_fps[-1])
