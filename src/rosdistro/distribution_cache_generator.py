@@ -82,6 +82,11 @@ from .distribution_cache import (
     resolve_git_remote_ref,
 )
 from .fetch_reporter import format_phase_summary, report_fetch
+from .manifest_provider.cache import (
+    CachedManifestProvider,
+    CachedSourceManifestProvider,
+    RunFailureRegistry,
+)
 from .manifest_provider.sanitize import (
     TRUNCATION_KEY,
     get_truncation_entry,
@@ -91,7 +96,7 @@ from .manifest_provider.sanitize import (
 from .rate_limiter import RateLimiter, get_active_rate_limiter, use_rate_limiter
 from .resource_scanners import get_resource_registry
 from .source_repository_cache import SourceRepositoryCache
-from .vcs import ref_is_hash
+from .vcs import is_permanent_git_error, ref_is_hash
 
 DEFAULT_SOURCE_WORKERS = 4
 
@@ -747,7 +752,7 @@ def _validate_release_package_xml(
 def _fetch_release_package_resources(
     dist, dist_name, cache, pkg_name, repo, all_release_resources,
     cache_config, neighbor_pool, has_release_cache_dict, active_profiler,
-    rel_counts, rel_durations, errors,
+    rel_counts, rel_durations, errors, run_failures=None,
 ):
     """Fetch all enabled release resources for *pkg_name*, batching provider fetches when possible."""
     def _record_rel(fetch_type, dur_s):
@@ -758,7 +763,8 @@ def _fetch_release_package_resources(
         content, fetch_type, _, dur_s = _fetch_release_resource(
             dist, dist_name, cache, pkg_name, repo, resource_name,
             cache_config, neighbor_pool if use_neighbor else None,
-            has_release_cache_dict, active_profiler, pre_neighbor=pre_neighbor,
+            has_release_cache_dict, active_profiler,
+            pre_neighbor=pre_neighbor, run_failures=run_failures,
         )
         _record_rel(fetch_type, dur_s)
         if resource_name == 'package.xml':
@@ -781,6 +787,25 @@ def _fetch_release_package_resources(
     # 1. Resolve cache hits and neighbor copies first so only truly missing files hit providers.
     pending = []
     is_known_failed = _is_release_pkg_failed(cache, pkg_name, repo)
+    if not is_known_failed and run_failures is not None:
+        shared_rel_failure = run_failures.get_release_repo_failure(getattr(repo, 'url', None))
+        if shared_rel_failure is not None:
+            has_missing_resource = any(
+                not _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, res_name)
+                for res_name in all_release_resources
+            )
+            if has_missing_resource:
+                if hasattr(cache, 'record_release_package_failure'):
+                    cache.record_release_package_failure(
+                        pkg_name,
+                        getattr(repo, 'url', ''),
+                        getattr(repo, 'version', None),
+                        tag=_get_release_tag_safe(repo, pkg_name),
+                        error=shared_rel_failure.get('error'),
+                        permanent=True,
+                        failed_at=shared_rel_failure.get('failed_at'),
+                    )
+                is_known_failed = True
     for resource_name in all_release_resources:
         if _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name):
             if not _run_single(resource_name, use_neighbor=False):
@@ -847,13 +872,27 @@ def _fetch_release_package_resources(
 def _fetch_release_resource(
     dist, dist_name, cache, pkg_name, repo, resource_name,
     cache_config, neighbor_pool, has_release_cache_dict, active_profiler,
-    pre_neighbor=None,
+    pre_neighbor=None, run_failures=None,
 ):
     """Fetch a single release resource via cache, local neighbor, or manifest providers,
     recording timing and emitting standardized framework output."""
     cache_lock = _get_cache_lock(cache)
     was_cached = _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name)
     is_known_failed = (not was_cached) and _is_release_pkg_failed(cache, pkg_name, repo)
+    if not was_cached and not is_known_failed and run_failures is not None:
+        shared_rel_failure = run_failures.get_release_repo_failure(getattr(repo, 'url', None))
+        if shared_rel_failure is not None:
+            if hasattr(cache, 'record_release_package_failure'):
+                cache.record_release_package_failure(
+                    pkg_name,
+                    getattr(repo, 'url', ''),
+                    getattr(repo, 'version', None),
+                    tag=_get_release_tag_safe(repo, pkg_name),
+                    error=shared_rel_failure.get('error'),
+                    permanent=True,
+                    failed_at=shared_rel_failure.get('failed_at'),
+                )
+            is_known_failed = True
 
     copied_from_neighbor = False
     neighbor_dist = None
@@ -925,6 +964,7 @@ def _noop_context():
 def _fetch_source_repo(
     dist, dist_name, cache, repo_name, source_repo,
     cache_config, neighbor_pool, has_source_cache_dict, active_profiler,
+    run_failures=None,
 ):
     """Fetch a single source repository via cache, local neighbor, or manifest providers."""
     cache_lock = _get_cache_lock(cache)
@@ -937,6 +977,19 @@ def _fetch_source_repo(
             and hasattr(cache, 'is_source_repo_failed')
             and cache.is_source_repo_failed(repo_name, source_repo.url, source_repo.version)
         )
+        if not was_cached and not is_known_failed and run_failures is not None:
+            shared_failure = run_failures.get_source_failure(source_repo.url, source_repo.version)
+            if shared_failure is not None:
+                if hasattr(cache, 'record_source_repo_failure'):
+                    cache.record_source_repo_failure(
+                        repo_name,
+                        source_repo.url,
+                        source_repo.version,
+                        error=shared_failure.get('error'),
+                        permanent=shared_failure.get('permanent', False),
+                        failed_at=shared_failure.get('failed_at'),
+                    )
+                is_known_failed = True
     copied_from_neighbor = False
     neighbor_dist = None
 
@@ -1149,7 +1202,7 @@ def _sync_distribution_metadata(cache, index, dist_name):
 
 def _prefetch_github_release_batch(
     dist, dist_name, cache, release_work_items, all_release_resources,
-    has_release_cache_dict, effective_workers,
+    has_release_cache_dict, effective_workers, run_failures=None,
 ):
     prefetched_repos = []
     if not release_work_items or not _has_github_release_provider(dist):
@@ -1159,6 +1212,8 @@ def _prefetch_github_release_batch(
     repos_by_url_tag = {}
     for _, pkg_name, repo in release_work_items:
         if getattr(repo, 'type', 'git') != 'git' or _is_release_pkg_failed(cache, pkg_name, repo):
+            continue
+        if run_failures is not None and run_failures.get_release_repo_failure(repo.url) is not None:
             continue
         missing_fps = [
             fp for fp in all_release_resources
@@ -1211,6 +1266,7 @@ def _prefetch_github_release_batch(
 def _run_release_fetch_phase(
     dist, dist_name, cache, cache_config, neighbor_pool,
     has_release_cache_dict, active_profiler, effective_workers,
+    run_failures=None,
 ):
     effective_limit = cache_config.limit
     all_release_pkgs = sorted(dist.release_packages.keys())
@@ -1259,7 +1315,7 @@ def _run_release_fetch_phase(
 
         prefetched_repos = _prefetch_github_release_batch(
             dist, dist_name, cache, release_work_items, all_release_resources,
-            has_release_cache_dict, effective_workers,
+            has_release_cache_dict, effective_workers, run_failures=run_failures,
         )
 
         def _fetch_rel_item(item):
@@ -1268,7 +1324,7 @@ def _run_release_fetch_phase(
             _fetch_release_package_resources(
                 dist, dist_name, cache, pkg_name, repo, all_release_resources,
                 cache_config, neighbor_pool, has_release_cache_dict, active_profiler,
-                local_counts, local_durations, local_errors,
+                local_counts, local_durations, local_errors, run_failures=run_failures,
             )
             return idx, local_counts, local_durations, local_errors
 
@@ -1305,6 +1361,7 @@ def _run_release_fetch_phase(
 def _run_source_fetch_phase(
     dist, dist_name, cache, cache_config, neighbor_pool,
     has_source_cache_dict, active_profiler, effective_workers,
+    run_failures=None,
 ):
     effective_limit = cache_config.limit
     all_repos = sorted(dist.repositories.keys())
@@ -1350,6 +1407,7 @@ def _run_source_fetch_phase(
             return _fetch_source_repo(
                 dist, dist_name, cache, repo_name, source_repo,
                 cache_config, neighbor_pool, has_source_cache_dict, active_profiler,
+                run_failures=run_failures,
             )
 
         for fetch_type, _, dur_s in _run_parallel(
@@ -1420,18 +1478,50 @@ def _generate_distribution_cache_impl(
         cache.config = cache_config
         _sync_distribution_metadata(cache, index, dist_name)
 
+    run_failures = (
+        session_cache.setdefault('_run_failures', RunFailureRegistry())
+        if isinstance(session_cache, dict)
+        else None
+    )
+    if run_failures is not None:
+        for mp in getattr(dist, '_manifest_providers', None) or ():
+            if isinstance(mp, CachedManifestProvider):
+                mp._run_failures = run_failures
+        for mp in getattr(dist, '_source_manifest_providers', None) or ():
+            if isinstance(mp, CachedSourceManifestProvider):
+                mp._run_failures = run_failures
+        if cache is not None:
+            session_failed_src = getattr(cache, '_session_failed_source_repos', None) or ()
+            for fail_entry in (getattr(cache, 'failed_source_repos', None) or {}).values():
+                if not isinstance(fail_entry, dict):
+                    continue
+                key = (fail_entry.get('url'), fail_entry.get('version'))
+                if key in session_failed_src:
+                    err_text = fail_entry.get('error')
+                    is_perm = bool(fail_entry.get('permanent'))
+                    run_failures.record_source_failure(
+                        fail_entry.get('url'),
+                        fail_entry.get('version'),
+                        error=err_text,
+                        permanent=is_perm,
+                        repo_level=is_perm and is_permanent_git_error(err_text),
+                        failed_at=fail_entry.get('failed_at'),
+                    )
+
     has_release_cache_dict = isinstance(getattr(cache, 'release_resources', None), dict)
     has_source_cache_dict = isinstance(getattr(cache, 'source_repo_resources', None), dict)
 
     errors = _run_release_fetch_phase(
         dist, dist_name, cache, cache_config, neighbor_pool,
         has_release_cache_dict, active_profiler, effective_workers,
+        run_failures=run_failures,
     )
 
     if include_source or cache_config.has_any_source_enabled():
         _run_source_fetch_phase(
             dist, dist_name, cache, cache_config, neighbor_pool,
             has_source_cache_dict, active_profiler, effective_workers,
+            run_failures=run_failures,
         )
 
     if cache is not None and cache_config['rosdep'].get('enabled'):

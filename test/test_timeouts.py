@@ -1268,3 +1268,173 @@ def test_release_optional_resource_and_repo_level_failure_caching(tmp_path, monk
     for pkg in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg'):
         assert c3.release_resources[pkg]['README.md'] == '# Recovered README'
         assert c3.release_resources[pkg]['CHANGELOG.rst'] is None
+
+
+def test_cross_distro_within_run_failure_sharing_and_cli_overrides(tmp_path, monkeypatch):
+    from rosdistro.cli.rosdistro_build_cache import main as build_cache_main
+
+    distro_a_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'timeout_repo': {
+                'source': {'type': 'git', 'url': 'https://dead.example/timeout.git', 'version': 'master'},
+            },
+            'dead_host_repo': {
+                'source': {'type': 'git', 'url': 'https://bitbucket.org/org/private.git', 'version': 'branch_a'},
+            },
+            'missing_branch_repo': {
+                'source': {'type': 'git', 'url': 'https://github.com/org/partial.git', 'version': 'missing_branch'},
+            },
+            'dead_release_repo': {
+                'release': {
+                    'packages': ['dead_rel_a'],
+                    'tags': {'release': 'release/distro_a/{package}/{version}'},
+                    'url': 'https://github.com/org/dead-rel.git',
+                    'version': '1.0.0-1',
+                },
+            },
+        },
+    }
+    distro_b_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            # Exact same (url, version) as distro_a -> skipped in distro_b
+            'timeout_repo': {
+                'source': {'type': 'git', 'url': 'https://dead.example/timeout.git', 'version': 'master'},
+            },
+            # Different branch on same repo-level permanently failed URL -> skipped in distro_b
+            'dead_host_repo': {
+                'source': {'type': 'git', 'url': 'https://bitbucket.org/org/private.git', 'version': 'branch_b'},
+            },
+            # Same missing branch -> skipped in distro_b; valid branch on same URL -> still fetched!
+            'missing_branch_repo': {
+                'source': {'type': 'git', 'url': 'https://github.com/org/partial.git', 'version': 'missing_branch'},
+            },
+            'good_branch_repo': {
+                'source': {'type': 'git', 'url': 'https://github.com/org/partial.git', 'version': 'main'},
+            },
+            # Same dead release repo URL -> skipped in distro_b (including GraphQL prefetch)
+            'dead_release_repo': {
+                'release': {
+                    'packages': ['dead_rel_b'],
+                    'tags': {'release': 'release/distro_b/{package}/{version}'},
+                    'url': 'https://github.com/org/dead-rel.git',
+                    'version': '1.0.0-1',
+                },
+            },
+        },
+    }
+    monkeypatch.chdir(tmp_path)
+    for dname, ddata in (('distro_a', distro_a_data), ('distro_b', distro_b_data)):
+        ddir = tmp_path / dname
+        ddir.mkdir()
+        (ddir / 'distribution.yaml').write_text(yaml.safe_dump(ddata), encoding='utf-8')
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': 4,
+        'distributions': {
+            'distro_a': {'distribution': ['distro_a/distribution.yaml']},
+            'distro_b': {'distribution': ['distro_b/distribution.yaml']},
+        },
+    }), encoding='utf-8')
+
+    src_calls = []
+    rel_calls = []
+
+    def fake_src_mp(repo, filepaths=None, metadata=None):
+        src_calls.append((repo.url, repo.version))
+        if 'timeout.git' in repo.url:
+            raise RuntimeError('Command timed out after 120 seconds')
+        if 'private.git' in repo.url:
+            raise PermanentManifestError('terminal prompts disabled', repo_level=True)
+        if 'partial.git' in repo.url and repo.version == 'missing_branch':
+            raise PermanentManifestError('HTTP Error 422: Unprocessable Entity', repo_level=False)
+        rc = SourceRepositoryCache.from_ref('f' * 40)
+        rc.add('good_pkg', '', pkg_xml('good_pkg'), 'package.xml')
+        return rc
+
+    def fake_rel_mp(dist_name, repo, pkg_name, filepath='package.xml'):
+        rel_calls.append((dist_name, repo.url, pkg_name, filepath))
+        raise PermanentManifestError('terminal prompts disabled', repo_level=True)
+
+    cfg = CacheConfig({
+        'release_package_resources': {'package.xml': True},
+        'source_package_resources': {'package.xml': True},
+        'source_repo_metadata': {},
+    })
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+
+    with patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src_mp]), \
+            patch('rosdistro.Distribution.default_manifest_providers', [fake_rel_mp]), \
+            capture_logs(level=logging.ERROR):
+        caches = generate_distribution_caches(
+            str(index_path),
+            dist_names=['distro_a', 'distro_b'],
+            preclean=True,
+            config=cfg,
+            output_dir=str(out_dir),
+            max_workers=1,
+        )
+
+    # Each broken repo/ref was attempted ONLY ONCE across both distros, while good_branch_repo succeeded!
+    assert src_calls == [
+        ('https://bitbucket.org/org/private.git', 'branch_a'),
+        ('https://github.com/org/partial.git', 'missing_branch'),
+        ('https://dead.example/timeout.git', 'master'),
+        ('https://github.com/org/partial.git', 'main'),
+    ]
+    assert rel_calls == [
+        ('distro_a', 'https://github.com/org/dead-rel.git', 'dead_rel_a', 'package.xml'),
+    ]
+
+    # Failures were persisted in BOTH distros' caches with accurate permanent flags
+    for dname, rel_pkg in (('distro_a', 'dead_rel_a'), ('distro_b', 'dead_rel_b')):
+        c = caches[dname]
+        assert c.failed_source_repos['timeout_repo']['permanent'] is False
+        assert c.failed_source_repos['dead_host_repo']['permanent'] is True
+        assert c.failed_source_repos['missing_branch_repo']['permanent'] is True
+        assert c.failed_release_packages[rel_pkg]['permanent'] is True
+    assert 'good_branch_repo' in caches['distro_b'].source_repo_resources
+
+    # CLI --failure-retry-delta 0 forces retrying transient timeout_repo while keeping permanent failures cached!
+    src_calls.clear()
+    rel_calls.clear()
+    monkeypatch.chdir(out_dir)
+    with patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src_mp]), \
+            patch('rosdistro.Distribution.default_manifest_providers', [fake_rel_mp]), \
+            capture_logs(level=logging.ERROR):
+        rc = build_cache_main([
+            str(index_path), 'distro_a', '--config', 'minimal',
+            '--include-source',
+            '--failure-retry-delta', '0',
+        ])
+    assert not rc
+    # Only the transient timeout_repo was retried; permanent dead_host_repo, missing_branch_repo,
+    # and dead_rel_a stayed skipped!
+    assert src_calls == [('https://dead.example/timeout.git', 'master')]
+    assert rel_calls == []
+    disk_a = json.loads((out_dir / 'distro_a-extended-cache.json').read_text(encoding='utf-8'))
+    assert disk_a['config']['failure_retry_delta'] == 0
+    assert disk_a['config']['permanent_failure_retry_delta'] == 604800
+
+    # CLI --permanent-failure-retry-delta 0 forces retrying permanent failures too!
+    src_calls.clear()
+    rel_calls.clear()
+    with patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src_mp]), \
+            patch('rosdistro.Distribution.default_manifest_providers', [fake_rel_mp]), \
+            capture_logs(level=logging.ERROR):
+        rc = build_cache_main([
+            str(index_path), 'distro_a', '--config', 'minimal',
+            '--include-source',
+            '--permanent-failure-retry-delta', '0',
+        ])
+    assert not rc
+    assert ('https://bitbucket.org/org/private.git', 'branch_a') in src_calls
+    assert ('https://github.com/org/partial.git', 'missing_branch') in src_calls
+    assert ('distro_a', 'https://github.com/org/dead-rel.git', 'dead_rel_a', 'package.xml') in rel_calls
+    disk_a2 = json.loads((out_dir / 'distro_a-extended-cache.json').read_text(encoding='utf-8'))
+    assert disk_a2['config']['permanent_failure_retry_delta'] == 0

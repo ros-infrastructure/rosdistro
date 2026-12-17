@@ -60,6 +60,75 @@ from rosdistro.rate_limiter import HostRateLimitError
 from rosdistro.resource_scanners import FALLBACK_PACKAGE_FILE_SCANNER, get_resource_registry
 
 
+class RunFailureRegistry(object):
+    """Thread-safe within-run failure cache shared across distros in a single cache build.
+
+    - ``_source_ref_failures`` deduplicates identical ``(url, version)`` source failures
+      (both permanent and transient, excluding rate limits) across distros in the same run.
+    - ``_source_repo_failures`` deduplicates repo-level permanent source failures by ``url``.
+    - ``_release_repo_failures`` deduplicates repo-level permanent release failures by ``url``.
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._source_ref_failures = {}
+        self._source_repo_failures = {}
+        self._release_repo_failures = {}
+
+    def record_source_failure(
+        self, url, version, error=None, permanent=False, repo_level=False, failed_at=None
+    ):
+        if not url:
+            return
+        ts = format_utc_timestamp(failed_at)
+        entry = {
+            'error': error,
+            'permanent': bool(permanent),
+            'failed_at': ts,
+        }
+        with self._lock:
+            self._source_ref_failures[(url, version)] = entry
+            if permanent and repo_level:
+                self._source_repo_failures[url] = {
+                    'error': error,
+                    'permanent': True,
+                    'failed_at': ts,
+                }
+
+    def get_source_failure(self, url, version):
+        if not url:
+            return None
+        with self._lock:
+            entry = self._source_ref_failures.get((url, version))
+            if entry is not None:
+                return dict(entry)
+            entry = self._source_repo_failures.get(url)
+            if entry is not None:
+                return dict(entry)
+        return None
+
+    def record_release_repo_failure(self, url, error=None, failed_at=None):
+        if not url:
+            return
+        ts = format_utc_timestamp(failed_at)
+        entry = {
+            'error': error,
+            'permanent': True,
+            'failed_at': ts,
+        }
+        with self._lock:
+            self._release_repo_failures[url] = entry
+
+    def get_release_repo_failure(self, url):
+        if not url:
+            return None
+        with self._lock:
+            entry = self._release_repo_failures.get(url)
+            if entry is not None:
+                return dict(entry)
+        return None
+
+
 def _is_repo_level_attempts(attempts):
     return any(
         not a.skipped
@@ -167,12 +236,13 @@ class _CachedProviderBase(object):
 
 class CachedManifestProvider(_CachedProviderBase):
 
-    def __init__(self, distribution_cache, manifest_providers=None):
+    def __init__(self, distribution_cache, manifest_providers=None, run_failures=None):
         super(CachedManifestProvider, self).__init__(distribution_cache)
         self._manifest_providers = manifest_providers
         self._failed_requests = set()
         self._failed_tags = set()
         self._failed_repos = {}
+        self._run_failures = run_failures
         self._lock = threading.RLock()
         self._inflight_locks = {}
         self.last_fetch_infos = {}
@@ -181,11 +251,13 @@ class CachedManifestProvider(_CachedProviderBase):
         state = super(CachedManifestProvider, self).__getstate__()
         state.pop('_lock', None)
         state.pop('_inflight_locks', None)
+        state.pop('_run_failures', None)
         return state
 
     def __setstate__(self, state):
         super(CachedManifestProvider, self).__setstate__(state)
         self.__dict__.setdefault('_failed_repos', {})
+        self._run_failures = None
         self._lock = threading.RLock()
         self._inflight_locks = {}
 
@@ -288,6 +360,8 @@ class CachedManifestProvider(_CachedProviderBase):
             info = self._failed_repos.get(url)
         if info is not None:
             return dict(info)
+        if self._run_failures is not None:
+            return self._run_failures.get_release_repo_failure(url)
         return None
 
     def _record_failed_repo(self, url, attempts):
@@ -298,6 +372,8 @@ class CachedManifestProvider(_CachedProviderBase):
         entry = {'error': summary, 'failed_at': ts}
         with self._lock:
             self._failed_repos[url] = entry
+        if self._run_failures is not None:
+            self._run_failures.record_release_repo_failure(url, error=summary, failed_at=ts)
 
     def _record_inherited_repo_failure(self, repo, pkg_name, repo_failure):
         if hasattr(self._distribution_cache, 'record_release_package_failure'):
@@ -606,10 +682,12 @@ class CachedManifestProvider(_CachedProviderBase):
 
 class CachedSourceManifestProvider(_CachedProviderBase):
 
-    def __init__(self, distribution_cache, source_manifest_providers=None):
+    def __init__(self, distribution_cache, source_manifest_providers=None, run_failures=None):
         super(CachedSourceManifestProvider, self).__init__(distribution_cache)
         self._source_manifest_providers = source_manifest_providers
         self._failed_source_keys = set()
+        self._failed_source_repos = {}
+        self._run_failures = run_failures
         self._lock = threading.RLock()
         self._inflight_locks = {}
 
@@ -617,12 +695,26 @@ class CachedSourceManifestProvider(_CachedProviderBase):
         state = super(CachedSourceManifestProvider, self).__getstate__()
         state.pop('_lock', None)
         state.pop('_inflight_locks', None)
+        state.pop('_run_failures', None)
         return state
 
     def __setstate__(self, state):
         super(CachedSourceManifestProvider, self).__setstate__(state)
+        self.__dict__.setdefault('_failed_source_repos', {})
+        self._run_failures = None
         self._lock = threading.RLock()
         self._inflight_locks = {}
+
+    def _get_shared_source_failure(self, url, version):
+        if not url:
+            return None
+        with self._lock:
+            entry = self._failed_source_repos.get(url)
+        if entry is not None:
+            return dict(entry)
+        if self._run_failures is not None:
+            return self._run_failures.get_source_failure(url, version)
+        return None
 
     def _get_cache_lock(self):
         lock = getattr(self._distribution_cache, '_lock', None)
@@ -686,6 +778,21 @@ class CachedSourceManifestProvider(_CachedProviderBase):
                     self._distribution_cache.is_source_repo_failed(repo.name, repo.url, repo.version)
                 )
             )
+            if not is_cached_failure:
+                shared_failure = self._get_shared_source_failure(repo.url, repo.version)
+                if shared_failure is not None:
+                    with self._lock:
+                        self._failed_source_keys.add(source_key)
+                    if hasattr(self._distribution_cache, 'record_source_repo_failure'):
+                        self._distribution_cache.record_source_repo_failure(
+                            repo.name,
+                            repo.url,
+                            repo.version,
+                            error=shared_failure.get('error'),
+                            permanent=shared_failure.get('permanent', False),
+                            failed_at=shared_failure.get('failed_at'),
+                        )
+                    is_cached_failure = True
             if is_cached_failure:
                 self._record_and_report(
                     'source:repo', repo.name, 'cached_failure', 'skipped', start_s,
@@ -727,16 +834,34 @@ class CachedSourceManifestProvider(_CachedProviderBase):
                     and isinstance(relevant[-1][1], HostRateLimitError)
                 )
                 if not rate_limited:
+                    summary = format_attempts(outcome.attempts, multiline=False) or None
+                    ts = format_utc_timestamp()
+                    repo_level = outcome.permanent and _is_repo_level_attempts(outcome.attempts)
                     with self._lock:
                         self._failed_source_keys.add(source_key)
+                        if repo_level:
+                            self._failed_source_repos[repo.url] = {
+                                'error': summary,
+                                'permanent': True,
+                                'failed_at': ts,
+                            }
                     if hasattr(self._distribution_cache, 'record_source_repo_failure'):
-                        summary = format_attempts(outcome.attempts, multiline=False) or None
                         self._distribution_cache.record_source_repo_failure(
                             repo.name,
                             repo.url,
                             repo.version,
                             error=summary,
                             permanent=outcome.permanent,
+                            failed_at=ts,
+                        )
+                    if self._run_failures is not None:
+                        self._run_failures.record_source_failure(
+                            repo.url,
+                            repo.version,
+                            error=summary,
+                            permanent=outcome.permanent,
+                            repo_level=repo_level,
+                            failed_at=ts,
                         )
                 self._record_and_report('source:repo', repo.name, 'failed', 'failed', start_s)
                 return None
