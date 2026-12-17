@@ -201,7 +201,7 @@ jobs:
 - **Common optional inputs & secrets**:
   - `distros`: Space-separated subset of distributions to build (defaults to all in `index`).
   - `config`: Custom `CacheConfig` YAML path or preset (`extended` / `minimal`; defaults to `--extended`).
-  - `min-update-delta` (default `'21600'`), `jobs`, `limit`, `strict`, `debug`: Forwarded directly to `rosdistro_build_cache`.
+  - `min-update-delta` (default `'21600'`), `failure-retry-delta` (defaults to `min-update-delta`), `permanent-failure-retry-delta` (defaults to `604800` / 7 days), `jobs`, `limit`, `strict`, `debug`: Forwarded directly to `rosdistro_build_cache`.
   - `profile`: Set `true` to install `rosdistro[profile]` and upload profiling outputs (`<artifact-name>-profile`).
   - `include-legacy-cache` (default `true`), `include-uncompressed` (default `false`), `include-index` (default `true`): Control which files are staged into the uploaded artifact.
   - `rosdistro-repository` / `rosdistro-ref`: Override the installed `rosdistro` source (defaults to the reusable workflow's own repository and commit SHA).

@@ -334,7 +334,8 @@ def _select_newest_failure(failure_maps, name, url, version, tag=None, max_age=N
             continue
         failed_at = parse_iso_timestamp(entry.get('failed_at'))
         if max_age is not None:
-            if failed_at is None or _age_seconds(failed_at, now=now) >= max_age:
+            entry_max_age = max_age(entry) if callable(max_age) else max_age
+            if entry_max_age <= 0 or failed_at is None or _age_seconds(failed_at, now=now) >= entry_max_age:
                 continue
             key = (_to_utc_datetime(failed_at).timestamp(), -priority)
         else:
@@ -491,6 +492,7 @@ class CacheConfig(dict):
     DEFAULT_DOC_MAX_LINES = 100
     DEFAULT_FALLBACK_SRC_TO_DOC = True
     DEFAULT_MIN_UPDATE_DELTA = 3600
+    DEFAULT_PERMANENT_FAILURE_RETRY_DELTA = 7 * 24 * 3600
     DEFAULT_PACKAGE_RESOURCES = ('package.xml', 'README.md', 'CHANGELOG.rst')
     VALID_CONFIG_KEYS = {
         'release_package_resources',
@@ -499,6 +501,7 @@ class CacheConfig(dict):
         'fallback_src_to_doc',
         'min_update_delta',
         'failure_retry_delta',
+        'permanent_failure_retry_delta',
         'limit',
         'rosdep',
     }
@@ -557,9 +560,24 @@ class CacheConfig(dict):
             raise ValueError('min_update_delta must be >= 0, got %r' % (min_update_delta_val,))
         self['min_update_delta'] = min_update_delta_val
         failure_delta_val = raw.get('failure_retry_delta', None)
-        self['failure_retry_delta'] = (
-            int(failure_delta_val) if failure_delta_val is not None else None
+        if failure_delta_val is not None:
+            failure_delta_val = int(failure_delta_val)
+            if strict and failure_delta_val < 0:
+                raise ValueError('failure_retry_delta must be >= 0, got %r' % (failure_delta_val,))
+        self['failure_retry_delta'] = failure_delta_val
+        perm_failure_delta_val = raw.get(
+            'permanent_failure_retry_delta', self.DEFAULT_PERMANENT_FAILURE_RETRY_DELTA
         )
+        if perm_failure_delta_val is None:
+            perm_failure_delta_val = self.DEFAULT_PERMANENT_FAILURE_RETRY_DELTA
+        else:
+            perm_failure_delta_val = int(perm_failure_delta_val)
+            if strict and perm_failure_delta_val < 0:
+                raise ValueError(
+                    'permanent_failure_retry_delta must be >= 0, got %r'
+                    % (perm_failure_delta_val,)
+                )
+        self['permanent_failure_retry_delta'] = perm_failure_delta_val
         limit_val = raw.get('limit', None)
         self['limit'] = int(limit_val) if limit_val is not None else None
         self['rosdep'] = _normalize_rosdep_config(raw.get('rosdep'), strict=strict)
@@ -589,6 +607,18 @@ class CacheConfig(dict):
         if self['failure_retry_delta'] is not None:
             return self['failure_retry_delta']
         return self['min_update_delta']
+
+    @property
+    def permanent_failure_retry_delta(self):
+        if self['permanent_failure_retry_delta'] is not None:
+            return self['permanent_failure_retry_delta']
+        return self.DEFAULT_PERMANENT_FAILURE_RETRY_DELTA
+
+    def get_failure_retry_delta(self, permanent=False):
+        """Return the retry TTL in seconds for a cached failure entry."""
+        if permanent:
+            return self.permanent_failure_retry_delta
+        return self.failure_retry_delta
 
     @property
     def limit(self):
@@ -673,7 +703,15 @@ class CacheConfig(dict):
         return cls(data)
 
     @classmethod
-    def from_input(cls, config=None, include_source=False, limit=None, min_update_delta=None):
+    def from_input(
+        cls,
+        config=None,
+        include_source=False,
+        limit=None,
+        min_update_delta=None,
+        failure_retry_delta=None,
+        permanent_failure_retry_delta=None,
+    ):
         if config is None:
             cfg = cls.extended() if include_source else cls.minimal()
         elif isinstance(config, cls):
@@ -699,6 +737,21 @@ class CacheConfig(dict):
             if min_update_delta_val < 0:
                 raise ValueError('min_update_delta must be >= 0, got %r' % (min_update_delta,))
             cfg['min_update_delta'] = min_update_delta_val
+        if failure_retry_delta is not None:
+            failure_retry_delta_val = int(failure_retry_delta)
+            if failure_retry_delta_val < 0:
+                raise ValueError(
+                    'failure_retry_delta must be >= 0, got %r' % (failure_retry_delta,)
+                )
+            cfg['failure_retry_delta'] = failure_retry_delta_val
+        if permanent_failure_retry_delta is not None:
+            perm_delta_val = int(permanent_failure_retry_delta)
+            if perm_delta_val < 0:
+                raise ValueError(
+                    'permanent_failure_retry_delta must be >= 0, got %r'
+                    % (permanent_failure_retry_delta,)
+                )
+            cfg['permanent_failure_retry_delta'] = perm_delta_val
         return cfg
 
     @classmethod
@@ -1090,7 +1143,7 @@ class DistributionCache(object):
             entry = failure_map.get(name)
         if not _entry_matches_failure(entry, url, version, tag=tag):
             return False
-        retry_delta = self.config.failure_retry_delta
+        retry_delta = self.config.get_failure_retry_delta(permanent=bool(entry.get('permanent')))
         if retry_delta <= 0:
             return False
         failed_at = self._parse_timestamp(entry.get('failed_at'))
@@ -1856,10 +1909,13 @@ class DistributionCache(object):
         if not all_pkg_names:
             return
         with trace_operation('cache:prune_failed_release', target=self.distribution_file.name):
-            retry_delta = self.config.failure_retry_delta
-            if retry_delta <= 0:
+            if (
+                self.config.failure_retry_delta <= 0
+                and self.config.permanent_failure_retry_delta <= 0
+            ):
                 return
             now = _utc_now()
+            max_age_fn = lambda e: self.config.get_failure_retry_delta(permanent=bool(e.get('permanent')))
             for pkg_name in sorted(all_pkg_names):
                 rel_entry = self.release_resources.get(pkg_name)
                 if (isinstance(rel_entry, dict) and rel_entry.get('package.xml')) or pkg_name in self.failed_release_packages:
@@ -1870,7 +1926,7 @@ class DistributionCache(object):
                 _, target_url, target_version, target_tag = target_identity
                 best = _select_newest_failure(
                     all_failure_maps, pkg_name, target_url, target_version,
-                    tag=target_tag, max_age=retry_delta, now=now,
+                    tag=target_tag, max_age=max_age_fn, now=now,
                 )
                 if best is not None:
                     self.failed_release_packages[pkg_name] = best
@@ -1887,10 +1943,13 @@ class DistributionCache(object):
         if not all_repo_names:
             return
         with trace_operation('cache:prune_failed_source', target=self.distribution_file.name):
-            retry_delta = self.config.failure_retry_delta
-            if retry_delta <= 0:
+            if (
+                self.config.failure_retry_delta <= 0
+                and self.config.permanent_failure_retry_delta <= 0
+            ):
                 return
             now = _utc_now()
+            max_age_fn = lambda e: self.config.get_failure_retry_delta(permanent=bool(e.get('permanent')))
             for repo in sorted(all_repo_names):
                 if repo in self.source_repo_resources or repo in self.failed_source_repos:
                     continue
@@ -1903,7 +1962,7 @@ class DistributionCache(object):
                     continue
                 best = _select_newest_failure(
                     all_failure_maps, repo, source_repository.url, source_repository.version,
-                    max_age=retry_delta, now=now,
+                    max_age=max_age_fn, now=now,
                 )
                 if best is not None:
                     self.failed_source_repos[repo] = best

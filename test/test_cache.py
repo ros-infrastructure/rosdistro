@@ -110,6 +110,7 @@ def test_cache_config_normalization_and_presets(tmp_path):
         'fallback_src_to_doc': False,
         'min_update_delta': 1800,
         'failure_retry_delta': 7200,
+        'permanent_failure_retry_delta': 1209600,
         'limit': 5,
     }))
     cfg = CacheConfig.from_input(str(cfg_path))
@@ -123,8 +124,19 @@ def test_cache_config_normalization_and_presets(tmp_path):
     assert cfg.is_source_metadata_enabled('custom_metric') is True
     assert cfg.is_source_metadata_enabled('description') is False
     assert cfg.fallback_src_to_doc is False
-    assert cfg.min_update_delta == 1800 and cfg.failure_retry_delta == 7200 and cfg.limit == 5
-    assert CacheConfig({'min_update_delta': 900}).failure_retry_delta == 900
+    assert cfg.min_update_delta == 1800
+    assert cfg.failure_retry_delta == 7200
+    assert cfg.permanent_failure_retry_delta == 1209600
+    assert cfg.get_failure_retry_delta(permanent=False) == 7200
+    assert cfg.get_failure_retry_delta(permanent=True) == 1209600
+    assert cfg.limit == 5
+    # When failure_retry_delta is omitted, it defaults to min_update_delta;
+    # permanent_failure_retry_delta defaults to 1 week (604800s).
+    default_fail_cfg = CacheConfig({'min_update_delta': 900})
+    assert default_fail_cfg.failure_retry_delta == 900
+    assert default_fail_cfg.permanent_failure_retry_delta == 604800
+    assert default_fail_cfg.get_failure_retry_delta(permanent=False) == 900
+    assert default_fail_cfg.get_failure_retry_delta(permanent=True) == 604800
 
     with pytest.raises(ValueError, match='Unknown cache configuration keys'):
         CacheConfig({'unknown_top_level_key': True})
@@ -133,8 +145,22 @@ def test_cache_config_normalization_and_presets(tmp_path):
     assert CacheConfig.from_input('extended', min_update_delta=86400).min_update_delta == 86400
     zero_cfg = CacheConfig.from_input({'min_update_delta': 1800}, min_update_delta=0)
     assert zero_cfg.min_update_delta == 0 and zero_cfg.failure_retry_delta == 0
+    ttl_cfg = CacheConfig.from_input(
+        {'min_update_delta': 1800}, failure_retry_delta=120, permanent_failure_retry_delta=86400
+    )
+    assert ttl_cfg.get_failure_retry_delta(permanent=False) == 120
+    assert ttl_cfg.get_failure_retry_delta(permanent=True) == 86400
     for bad in (lambda: CacheConfig({'min_update_delta': -1}), lambda: CacheConfig.from_input('extended', min_update_delta=-5)):
         with pytest.raises(ValueError, match='min_update_delta must be >= 0'):
+            bad()
+    for bad in (lambda: CacheConfig({'failure_retry_delta': -1}), lambda: CacheConfig.from_input('extended', failure_retry_delta=-5)):
+        with pytest.raises(ValueError, match='failure_retry_delta must be >= 0'):
+            bad()
+    for bad in (
+        lambda: CacheConfig({'permanent_failure_retry_delta': -1}),
+        lambda: CacheConfig.from_input('extended', permanent_failure_retry_delta=-5),
+    ):
+        with pytest.raises(ValueError, match='permanent_failure_retry_delta must be >= 0'):
             bad()
 
 

@@ -658,12 +658,41 @@ def test_cross_run_source_negative_cache_and_zero_package_hit():
     assert CachedSourceManifestProvider(c3, [ok_mp])(c3.distribution_file.repositories['andino'].source_repository) is ok_rc
     assert ok_mp.call_count == 1 and 'andino' in c3.source_repo_resources and 'andino' not in c3.failed_source_repos
 
-    # Run 4 (TTL expired) & apply_config({}) clearing failed_source_repos
+    # Run 4: Permanent failure (default 7-day TTL) stays cached after 2 hours,
+    # expires after > 7 days; transient failure expires after failure_retry_delta (1h).
     c4 = DistributionCache('humble', data=loaded)
-    c4.failed_source_repos['andino']['failed_at'] = (datetime.datetime.now() - datetime.timedelta(hours=2)).isoformat()
+    c4.failed_source_repos['andino']['failed_at'] = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
+    ).isoformat()
     c4.update_distribution([dist_data])
-    assert 'andino' not in c4.failed_source_repos
+    assert 'andino' in c4.failed_source_repos
 
+    c4_expired = DistributionCache('humble', data=loaded)
+    c4_expired.failed_source_repos['andino']['failed_at'] = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=8)
+    ).isoformat()
+    c4_expired.update_distribution([dist_data])
+    assert 'andino' not in c4_expired.failed_source_repos
+
+    # Transient failure (permanent=False) expires after failure_retry_delta (1h)
+    c4_transient = DistributionCache('humble', data=loaded)
+    c4_transient.failed_source_repos['andino']['permanent'] = False
+    c4_transient.failed_source_repos['andino']['failed_at'] = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
+    ).isoformat()
+    c4_transient.update_distribution([dist_data])
+    assert 'andino' not in c4_transient.failed_source_repos
+
+    # permanent_failure_retry_delta=0 forces pruning permanent failures
+    c4_force = DistributionCache('humble', data=loaded)
+    c4_force.apply_config({
+        'source_package_resources': {'package.xml': True},
+        'permanent_failure_retry_delta': 0,
+    })
+    c4_force.update_distribution([dist_data])
+    assert 'andino' not in c4_force.failed_source_repos
+
+    # apply_config({}) disabling source clears failed_source_repos
     c5 = DistributionCache('humble', data=loaded)
     assert 'andino' in c5.failed_source_repos
     c5.apply_config({})
@@ -770,17 +799,40 @@ def test_cross_run_release_negative_cache_ttl_invalidation_and_rate_limit(tmp_pa
     c_retag.update_distribution([_rel_dist(tag='v2/humble/{package}/{version}')])
     assert 'andino_pkg' not in c_retag.failed_release_packages
 
+    # Permanent failure stays cached after 2h (within 7d permanent_failure_retry_delta),
+    # expires after > 7 days; transient failure expires after failure_retry_delta (1h).
+    c_kept = DistributionCache('humble', data=loaded)
+    c_kept.failed_release_packages['andino_pkg']['failed_at'] = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
+    ).isoformat()
+    c_kept.update_distribution([dist_data])
+    assert 'andino_pkg' in c_kept.failed_release_packages
+
     c_exp = DistributionCache('humble', data=loaded)
     c_exp.failed_release_packages['andino_pkg']['failed_at'] = (
-        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=8)
     ).isoformat()
     c_exp.update_distribution([dist_data])
     assert 'andino_pkg' not in c_exp.failed_release_packages
 
+    c_trans = DistributionCache('humble', data=loaded)
+    c_trans.failed_release_packages['andino_pkg']['permanent'] = False
+    c_trans.failed_release_packages['andino_pkg']['failed_at'] = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
+    ).isoformat()
+    c_trans.update_distribution([dist_data])
+    assert 'andino_pkg' not in c_trans.failed_release_packages
+
     c_zero = DistributionCache('humble', data=loaded)
-    c_zero.apply_config({'failure_retry_delta': 0})
+    c_zero.apply_config({'permanent_failure_retry_delta': 0})
     c_zero.update_distribution([dist_data])
     assert c_zero.failed_release_packages == {}
+
+    # failure_retry_delta=0 alone keeps permanent failures cached (only forces transient retries)
+    c_zero_transient = DistributionCache('humble', data=loaded)
+    c_zero_transient.apply_config({'failure_retry_delta': 0})
+    c_zero_transient.update_distribution([dist_data])
+    assert 'andino_pkg' in c_zero_transient.failed_release_packages
 
     c_rem = DistributionCache('humble', data=loaded)
     c_rem.update_distribution([{'type': 'distribution', 'version': 2, 'repositories': {}}])

@@ -568,6 +568,15 @@ def test_distribution_cache_refreshes_missing_known_ref_tz_aware_and_zero_delta(
 def test_cli_build_cache_min_update_delta_override(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         parse_args(['index.yaml', '--min-update-delta', '-1'])
+    with pytest.raises(SystemExit):
+        parse_args(['index.yaml', '--failure-retry-delta', '-1'])
+    with pytest.raises(SystemExit):
+        parse_args(['index.yaml', '--permanent-failure-retry-delta', '-1'])
+    parsed_ttls = parse_args([
+        'index.yaml', '--failure-retry-delta', '1800', '--permanent-failure-retry-delta', '604800'
+    ])
+    assert parsed_ttls.failure_retry_delta == 1800
+    assert parsed_ttls.permanent_failure_retry_delta == 604800
 
     monkeypatch.chdir(tmp_path)
     index_path = _write_multi_distro_index(tmp_path, {'distro_a': 'pkg_a'})
@@ -1258,6 +1267,11 @@ def test_write_distribution_cache_and_warm_crawl_generated_at_skip_unchanged(tmp
 
 def test_build_cache_workflow_defaults():
     workflow_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.github', 'workflows', 'build_cache.yaml')
-    parsed = yaml.safe_load(open(workflow_path, 'r', encoding='utf-8').read())
+    raw = open(workflow_path, 'r', encoding='utf-8').read()
+    parsed = yaml.safe_load(raw)
     inputs = (parsed.get('on') or parsed.get(True))['workflow_call']['inputs']
     assert inputs['min-update-delta']['default'] == '21600'
+    assert inputs['failure-retry-delta']['default'] == ''
+    assert inputs['permanent-failure-retry-delta']['default'] == ''
+    assert '--failure-retry-delta' in raw
+    assert '--permanent-failure-retry-delta' in raw

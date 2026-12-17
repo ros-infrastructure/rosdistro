@@ -114,6 +114,16 @@ def parse_args(args=None):
              '(0 forces revalidation; overrides config value, default: %d)'
              % CacheConfig.DEFAULT_MIN_UPDATE_DELTA)
     add(
+        '--failure-retry-delta', type=_non_negative_int, default=None, metavar='SECONDS',
+        help='Minimum age in seconds before cached transient fetch failures are retried '
+             '(0 forces retrying transient failures; overrides config value, defaults to '
+             'min_update_delta)')
+    add(
+        '--permanent-failure-retry-delta', type=_non_negative_int, default=None, metavar='SECONDS',
+        help='Minimum age in seconds before cached permanent fetch failures are retried '
+             '(0 forces retrying permanent failures; overrides config value, default: %d)'
+             % CacheConfig.DEFAULT_PERMANENT_FAILURE_RETRY_DELTA)
+    add(
         '--strict', action='store_true', default=False,
         help='Fail and skip writing a distribution cache if any release package.xml is missing, invalid, or has a version mismatch')
     add(
@@ -175,7 +185,9 @@ def main(args=None):
                         cache_only=args.cache_only, include_source=args.include_source,
                         debug=args.debug, limit=args.limit, config=config,
                         output_dir='.', strict=args.strict,
-                        min_update_delta=args.min_update_delta, max_workers=args.jobs)
+                        min_update_delta=args.min_update_delta, max_workers=args.jobs,
+                        failure_retry_delta=args.failure_retry_delta,
+                        permanent_failure_retry_delta=args.permanent_failure_retry_delta)
                 except (RuntimeError, ValueError) as e:
                     print(str(e), file=sys.stderr)
                     rc = 1
