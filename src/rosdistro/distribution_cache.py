@@ -60,7 +60,7 @@ from .rate_limiter import (
 )
 from .resource_scanners import get_resource_registry
 from .source_repository_cache import SourceRepositoryCache
-from .vcs import Git, normalize_git_url, ref_is_hash
+from .vcs import Git, is_permanent_git_error, normalize_git_url, ref_is_hash
 
 
 # Backwards compatibility for legacy ROS 1 distribution caches (notably
@@ -1875,6 +1875,7 @@ class DistributionCache(object):
                 is_missing_ref = (
                     result.get('returncode') == 0 and not (result.get('output') or '').strip()
                 )
+                is_permanent = is_missing_ref or is_permanent_git_error(error_msg)
                 failure_err = error_msg or (
                     'Remote reference "%s" not found in %s' % (
                         source_repository.version, source_repository.url
@@ -1882,7 +1883,7 @@ class DistributionCache(object):
                 )
                 self.record_source_repo_failure(
                     repo, source_repository.url, source_repository.version,
-                    error=failure_err, permanent=is_missing_ref,
+                    error=failure_err, permanent=is_permanent,
                 )
             return fetch_type, 'failed', None
 

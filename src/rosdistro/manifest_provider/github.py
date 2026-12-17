@@ -35,6 +35,7 @@ import base64
 import json
 import os
 import socket
+import ssl
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -48,6 +49,7 @@ from rosdistro.manifest_provider import (
     SkipManifestProvider,
     get_http_header,
     get_http_timeout,
+    is_permanent_network_error,
     is_unauthenticated_http_url,
     normalize_prefetch_paths,
     read_http_error_body,
@@ -66,7 +68,7 @@ from rosdistro.rate_limiter import (
     parse_retry_after,
 )
 from rosdistro.repository_specification import RepositorySpecification
-from rosdistro.vcs import ref_is_hash
+from rosdistro.vcs import is_permanent_git_error, ref_is_hash
 
 GITHUB_USER = os.getenv('GITHUB_USER', None)
 GITHUB_PASSWORD = os.getenv('GITHUB_PASSWORD', None)
@@ -303,8 +305,15 @@ class _GitHubSession(ManifestSession):
         self._server, self._path = query.repo.get_url_parts()
         self.ref = None
         self._prefetched_files = {}
-        if query.ref_is_tag and not query.repo.has_remote_tag(query.ref):
-            raise PermanentManifestError('specified tag "%s" is not a git tag' % query.ref)
+        if query.ref_is_tag:
+            try:
+                has_tag = query.repo.has_remote_tag(query.ref)
+            except RuntimeError as e:
+                if is_permanent_git_error(str(e)):
+                    raise PermanentManifestError(str(e), repo_level=True) from e
+                raise
+            if not has_tag:
+                raise PermanentManifestError('specified tag "%s" is not a git tag' % query.ref)
 
     def _resolve_commit_sha(self):
         ref_str = str(self._query.ref)
@@ -319,10 +328,16 @@ class _GitHubSession(ManifestSession):
         except HTTPError as e:
             if _is_definitive_github_failure(e, self._query.repo.url):
                 raise PermanentManifestError(
-                    'Unable to resolve commit SHA from %s: %s' % (commit_url, e)
+                    'Unable to resolve commit SHA from %s: %s' % (commit_url, e),
+                    repo_level=(getattr(e, 'code', None) != 422),
                 ) from e
             raise RuntimeError('Unable to resolve commit SHA from %s: %s' % (commit_url, e)) from e
-        except (URLError, TimeoutError, socket.timeout) as e:
+        except (URLError, TimeoutError, socket.timeout, ssl.SSLError, socket.gaierror) as e:
+            if is_permanent_network_error(e):
+                raise PermanentManifestError(
+                    'Unable to resolve commit SHA from %s: %s' % (commit_url, e),
+                    repo_level=True,
+                ) from e
             raise RuntimeError('Unable to resolve commit SHA from %s: %s' % (commit_url, e)) from e
 
         if body.startswith('{'):
@@ -344,10 +359,16 @@ class _GitHubSession(ManifestSession):
         except HTTPError as e:
             if _is_definitive_github_failure(e, self._query.repo.url):
                 raise PermanentManifestError(
-                    'Unable to fetch JSON tree from %s: %s' % (tree_url, e)
+                    'Unable to fetch JSON tree from %s: %s' % (tree_url, e),
+                    repo_level=(getattr(e, 'code', None) != 422),
                 ) from e
             raise RuntimeError('Unable to fetch JSON tree from %s: %s' % (tree_url, e)) from e
-        except (URLError, TimeoutError, socket.timeout) as e:
+        except (URLError, TimeoutError, socket.timeout, ssl.SSLError, socket.gaierror) as e:
+            if is_permanent_network_error(e):
+                raise PermanentManifestError(
+                    'Unable to fetch JSON tree from %s: %s' % (tree_url, e),
+                    repo_level=True,
+                ) from e
             raise RuntimeError('Unable to fetch JSON tree from %s: %s' % (tree_url, e)) from e
 
         if tree_json['truncated']:
@@ -456,7 +477,12 @@ class _GitHubSession(ManifestSession):
             if e.code == 404:
                 return None
             raise
-        except (URLError, TimeoutError, socket.timeout) as e:
+        except (URLError, TimeoutError, socket.timeout, ssl.SSLError, socket.gaierror) as e:
+            if is_permanent_network_error(e):
+                raise PermanentManifestError(
+                    'Failed to fetch "%s": %s' % (url, e),
+                    repo_level=True,
+                ) from e
             raise RuntimeError('Failed to fetch "%s": %s' % (url, e)) from e
 
     def fetch_metadata(self, keys):
@@ -494,7 +520,7 @@ class GitHubProvider(ManifestProvider):
         return _GitHubSession(query)
 
     def is_permanent_error(self, err, repo):
-        return _is_definitive_github_failure(err, repo.url)
+        return _is_definitive_github_failure(err, repo.url) or is_permanent_network_error(err)
 
     def missing_is_permanent(self, repo):
         return is_unauthenticated_http_url(repo.url)

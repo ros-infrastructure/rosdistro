@@ -879,3 +879,195 @@ def test_cross_run_release_negative_cache_ttl_invalidation_and_rate_limit(tmp_pa
          capture_logs(level=logging.ERROR):
         r2 = generate_distribution_caches(index_path, dist_names=['humble'], preclean=False, config=cfg_e2e, include_source=False, output_dir=str(out_dir))
     assert fetch_calls == [] and 'bad_xml_pkg' in r2['humble'].failed_release_packages
+
+
+def test_temp_git_clone_permanent_errors_skip_full_clone_and_checkout_ref_not_found():
+    repo = SourceRepositorySpecification('perm_git_repo', {
+        'type': 'git',
+        'url': 'https://bitbucket.org/org/private_repo.git',
+        'version': 'master',
+    })
+
+    # 1. Permanent repo/host errors (auth denied, DNS, TLS) fail fast on shallow clone
+    # without attempting a second full clone and raise repo_level PermanentManifestError.
+    for err_text in (
+        "Cloning into '.'...\nfatal: could not read Username for 'https://bitbucket.org': terminal prompts disabled",
+        "fatal: unable to access 'https://git.gitorious.org/x.git/': Could not resolve host: git.gitorious.org",
+        "fatal: unable to access 'https://git.fawkesrobotics.org/x.git/': SSL: certificate subject name (other) does not match target hostname 'git.fawkesrobotics.org'",
+    ):
+        calls = []
+
+        def fake_perm_cmd(self, *args, _err=err_text):
+            if args == ('--version',):
+                return {'returncode': 0, 'output': 'git version 2.40.0'}
+            calls.append(args)
+            return {'returncode': 128, 'timed_out': False, 'output': '', 'error': _err}
+
+        with patch('rosdistro.manifest_provider.git.Git.command', fake_perm_cmd):
+            try:
+                git_source_manifest_provider(repo)
+                assert False, 'Expected PermanentManifestError'
+            except PermanentManifestError as e:
+                assert e.repo_level is True
+        assert len(calls) == 1
+        assert '--depth' in calls[0]
+
+    # 2. Missing checkout ref after full clone succeeds raises PermanentManifestError(repo_level=False)
+    checkout_calls = []
+
+    def fake_checkout_missing(self, *args):
+        if args == ('--version',):
+            return {'returncode': 0, 'output': 'git version 2.40.0'}
+        checkout_calls.append(args)
+        if args[0] == 'clone' and '--depth' in args:
+            return {
+                'returncode': 128, 'timed_out': False, 'output': '',
+                'error': 'fatal: Remote branch master not found in upstream origin',
+            }
+        if args[0] == 'clone':
+            return {'returncode': 0, 'timed_out': False, 'output': '', 'error': ''}
+        if args[0] == 'checkout':
+            return {
+                'returncode': 1, 'timed_out': False, 'output': '',
+                'error': "error: pathspec 'master' did not match any file(s) known to git",
+            }
+        return {'returncode': 0, 'output': '', 'error': ''}
+
+    with patch('rosdistro.manifest_provider.git.Git.command', fake_checkout_missing):
+        try:
+            git_source_manifest_provider(repo)
+            assert False, 'Expected PermanentManifestError on missing checkout ref'
+        except PermanentManifestError as e:
+            assert e.repo_level is False
+    assert [c[0] for c in checkout_calls] == ['clone', 'clone', 'checkout']
+
+
+def test_permanent_dns_and_tls_errors_across_http_providers():
+    import ssl
+    from urllib.error import URLError
+    from rosdistro.manifest_provider import is_permanent_network_error
+    from rosdistro.manifest_provider.bitbucket import bitbucket_manifest_provider
+    from rosdistro.manifest_provider.tar import tar_manifest_provider
+
+    dns_err = URLError(socket.gaierror(getattr(socket, 'EAI_NONAME', -2), 'Name or service not known'))
+    tls_err = URLError(ssl.SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] hostname mismatch'))
+    transient_dns = URLError(socket.gaierror(getattr(socket, 'EAI_AGAIN', -3), 'Temporary failure in name resolution'))
+    transient_timeout = URLError(TimeoutError('timed out'))
+
+    assert is_permanent_network_error(dns_err) is True
+    assert is_permanent_network_error(tls_err) is True
+    assert is_permanent_network_error(transient_dns) is False
+    assert is_permanent_network_error(transient_timeout) is False
+    if hasattr(ssl, 'SSLEOFError'):
+        assert is_permanent_network_error(URLError(ssl.SSLEOFError('eof'))) is False
+
+    gh_src = SourceRepositorySpecification('gh_dead', {
+        'type': 'git', 'url': 'https://github.com/org/repo.git', 'version': 'main',
+    })
+    gl_src = SourceRepositorySpecification('gl_dead', {
+        'type': 'git', 'url': 'https://gitlab.com/org/repo.git', 'version': 'main',
+    })
+    bb_rel = ReleaseRepositorySpecification('bb_dead', {
+        'type': 'git', 'url': 'https://bitbucket.org/org/repo-release.git',
+        'version': '1.0.0-1', 'tags': {'release': 'release/humble/{package}/{version}'},
+    })
+    tar_rel = ReleaseRepositorySpecification('tar_dead', {
+        'type': 'tar', 'url': 'https://dead.example.invalid/repo.tar.gz',
+        'version': '1.0.0-1', 'tags': {'release': 'repo-1.0.0'},
+    })
+
+    for net_err in (dns_err, tls_err):
+        with patch('rosdistro.manifest_provider.github.urlopen', side_effect=net_err):
+            try:
+                github_mp.github_source_manifest_provider(gh_src)
+                assert False, 'Expected PermanentManifestError for GitHub'
+            except PermanentManifestError as e:
+                assert e.repo_level is True
+
+        with patch('rosdistro.manifest_provider.gitlab.urlopen', side_effect=net_err):
+            try:
+                gitlab_mp.gitlab_source_manifest_provider(gl_src)
+                assert False, 'Expected PermanentManifestError for GitLab'
+            except PermanentManifestError as e:
+                assert e.repo_level is True
+
+        with patch.object(bb_rel, 'has_remote_tag', return_value=True), \
+                patch('rosdistro.manifest_provider.bitbucket.urlopen', side_effect=net_err):
+            try:
+                bitbucket_manifest_provider('humble', bb_rel, 'bb_dead', 'package.xml')
+                assert False, 'Expected PermanentManifestError for Bitbucket'
+            except PermanentManifestError as e:
+                assert e.repo_level is True
+
+        with patch('rosdistro.manifest_provider.tar.urlopen', side_effect=net_err):
+            try:
+                tar_manifest_provider('humble', tar_rel, 'tar_dead', 'package.xml')
+                assert False, 'Expected PermanentManifestError for Tar'
+            except PermanentManifestError as e:
+                assert e.repo_level is True
+
+
+def test_invalid_package_xml_and_unsupported_vcs_are_permanent():
+    # 1. InvalidPackage during source tree scan skips git clone fallback and records permanent=True
+    dist_file_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'bad_pkg_repo': {
+                'source': {
+                    'type': 'git',
+                    'url': 'https://github.com/org/bad_pkg_repo.git',
+                    'version': 'main',
+                }
+            },
+            'svn_legacy_repo': {
+                'source': {
+                    'type': 'svn',
+                    'url': 'https://swri-ros-pkg.googlecode.com/svn/branches/groovy/abb',
+                    'version': 'trunk',
+                }
+            },
+        },
+    }
+    cache = DistributionCache(
+        'humble',
+        distribution_file_data=dist_file_data,
+        config={'source_package_resources': {'package.xml': True}},
+    )
+
+    sha = 'a' * 40
+    tree_payload = json.dumps({
+        'truncated': False,
+        'tree': [{'path': 'package.xml', 'type': 'blob'}],
+    })
+    broken_xml = '<package format="2"><name>bad_pkg</name></package>'  # missing required tags
+
+    def fake_gh_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        resp = MagicMock()
+        if '/commits/' in url:
+            resp.read.return_value = sha.encode('utf-8')
+        elif '/git/trees/' in url:
+            resp.read.return_value = tree_payload.encode('utf-8')
+        else:
+            resp.read.return_value = broken_xml.encode('utf-8')
+        resp.headers = {}
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    git_fallback = MagicMock(side_effect=AssertionError('Must not clone on InvalidPackage'))
+    cached_src = CachedSourceManifestProvider(cache, [github_mp.github_source_manifest_provider, git_fallback])
+    with patch('rosdistro.manifest_provider.github.urlopen', side_effect=fake_gh_urlopen), \
+            capture_logs(level=logging.ERROR):
+        assert cached_src(cache.distribution_file.repositories['bad_pkg_repo'].source_repository) is None
+    git_fallback.assert_not_called()
+    assert 'bad_pkg_repo' in cache.failed_source_repos
+    assert cache.failed_source_repos['bad_pkg_repo']['permanent'] is True
+
+    # 2. Non-git/non-tar VCS (all providers raise SkipManifestProvider) is recorded as permanent=True
+    cached_src_full = CachedSourceManifestProvider(cache, Distribution.default_source_manifest_providers)
+    with capture_logs(level=logging.ERROR):
+        assert cached_src_full(cache.distribution_file.repositories['svn_legacy_repo'].source_repository) is None
+    assert 'svn_legacy_repo' in cache.failed_source_repos
+    assert cache.failed_source_repos['svn_legacy_repo']['permanent'] is True

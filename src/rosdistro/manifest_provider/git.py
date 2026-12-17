@@ -49,7 +49,13 @@ from rosdistro.manifest_provider.engine import (
 )
 from rosdistro.manifest_provider.tree import list_local_repo_files
 from rosdistro.rate_limiter import HostRateLimitError, extract_host, run_git_with_backoff
-from rosdistro.vcs import Git, normalize_git_url, ref_is_hash
+from rosdistro.vcs import (
+    Git,
+    is_permanent_git_checkout_error,
+    is_permanent_git_error,
+    normalize_git_url,
+    ref_is_hash,
+)
 
 
 class _GitSession(ManifestSession):
@@ -60,12 +66,19 @@ class _GitSession(ManifestSession):
         self._entered = False
         self._repo_path = None
         self._git_client = None
+        self._clone_error = None
         self.ref = None
 
     def _ensure_cloned(self, resolve_head=False):
+        if self._clone_error is not None:
+            raise self._clone_error
         if not self._entered:
-            self._clone_ctx = _temp_git_clone(self._query.repo.url, self._query.ref)
-            self._repo_path = self._clone_ctx.__enter__()
+            try:
+                self._clone_ctx = _temp_git_clone(self._query.repo.url, self._query.ref)
+                self._repo_path = self._clone_ctx.__enter__()
+            except Exception as e:
+                self._clone_error = e
+                raise
             self._entered = True
         if resolve_head and self._git_client is None:
             self._git_client = Git(self._repo_path)
@@ -191,6 +204,11 @@ def _temp_git_clone(url, ref):
                     if result.get('error'):
                         error_msg += ': %s' % result['error']
                     raise RuntimeError(error_msg)
+                if is_permanent_git_error(result.get('error')):
+                    error_msg = 'Could not clone repository "%s"' % url
+                    if result.get('error'):
+                        error_msg += ': %s' % result['error']
+                    raise PermanentManifestError(error_msg, repo_level=True)
                 logger.debug(
                     'Shallow clone of "%s" at reference "%s" failed, '
                     'falling back to full clone.' % (url, ref))
@@ -208,6 +226,8 @@ def _temp_git_clone(url, ref):
                     error_msg += ': %s' % result['error']
                 if result.get('rate_limited'):
                     raise HostRateLimitError(extract_host(url) or url, 0.0, reason=error_msg)
+                if is_permanent_git_error(result.get('error')):
+                    raise PermanentManifestError(error_msg, repo_level=True)
                 raise RuntimeError(error_msg)
 
             if ref:
@@ -216,6 +236,8 @@ def _temp_git_clone(url, ref):
                     error_msg = 'Could not checkout ref "%s" of repository "%s"' % (ref, url)
                     if result.get('error'):
                         error_msg += ': %s' % result['error']
+                    if is_permanent_git_checkout_error(result.get('error')):
+                        raise PermanentManifestError(error_msg, repo_level=False)
                     raise RuntimeError(error_msg)
 
         yield base

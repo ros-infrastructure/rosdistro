@@ -186,6 +186,8 @@ def run_provider_chain(providers, invoke, *, target, dist_name=None, accept=None
 
         return ChainOutcome(True, value, provider_name, tuple(attempts), False)
 
+    if not permanent and attempts and all(a.skipped for a in attempts):
+        permanent = True
     return ChainOutcome(False, None, None, tuple(attempts), permanent)
 
 
@@ -285,11 +287,12 @@ def run_batched_release_chain(providers, dist_name, repo, pkg_name, filepaths, a
                     except PermanentManifestError as e:
                         pspan.status = 'failed'
                         logger.debug('Permanent failure in "%s()": %s; skipping fallback providers' % (mp_name, e))
-                        targets = [other_fp for other_fp in remaining if other_fp not in resolved] if fp == 'package.xml' else [fp]
+                        is_broad = fp == 'package.xml' or getattr(e, 'repo_level', False)
+                        targets = [other_fp for other_fp in remaining if other_fp not in resolved] if is_broad else [fp]
                         for target_fp in targets:
                             attempts_by_fp[target_fp].append(ProviderAttempt(mp_name, e, False))
                             permanent_by_fp[target_fp] = True
-                        if fp == 'package.xml':
+                        if is_broad:
                             break
                         continue
                     except SkipManifestProvider as e:
@@ -313,5 +316,11 @@ def run_batched_release_chain(providers, dist_name, repo, pkg_name, filepaths, a
                     continue
                 if val is not REJECT:
                     resolved[fp] = (val, provider_name)
+
+    for fp in ordered:
+        if fp not in resolved and not permanent_by_fp[fp]:
+            fp_attempts = attempts_by_fp[fp]
+            if fp_attempts and all(a.skipped for a in fp_attempts):
+                permanent_by_fp[fp] = True
 
     return resolved, attempts_by_fp, permanent_by_fp

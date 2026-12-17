@@ -34,7 +34,7 @@
 import re
 import threading
 
-from .vcs import Git, normalize_git_url
+from .vcs import Git, is_permanent_git_error, normalize_git_url
 
 
 class RepositorySpecification(object):
@@ -48,6 +48,7 @@ class RepositorySpecification(object):
         self.url = data['url']
         self.version = data.get('version', None)
         self._remote_refs = None
+        self._remote_refs_error = None
         self._verified_remote_tags = set()
         self._lock = threading.RLock()
 
@@ -59,11 +60,13 @@ class RepositorySpecification(object):
         state = self.__dict__.copy()
         state.pop('_lock', None)
         state.pop('_prefetched_tag_files', None)
+        state.pop('_remote_refs_error', None)
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.__dict__.setdefault('_verified_remote_tags', set())
+        self.__dict__.setdefault('_remote_refs_error', None)
         self._lock = threading.RLock()
 
     def get_data(self):
@@ -92,11 +95,15 @@ class RepositorySpecification(object):
     def remote_refs(self):
         with self._lock:
             if not self._remote_refs:
+                if self._remote_refs_error is not None:
+                    raise RuntimeError(self._remote_refs_error)
                 result = Git().command('ls-remote', normalize_git_url(self.url))
                 if result['returncode'] != 0:
                     error_msg = 'Could not git ls-remote repository "%s"' % self.url
                     if result.get('error'):
                         error_msg += ': %s' % result['error']
+                    if is_permanent_git_error(result.get('error')):
+                        self._remote_refs_error = error_msg
                     raise RuntimeError(error_msg)
                 refs = {}
                 for row in result['output'].strip().splitlines():

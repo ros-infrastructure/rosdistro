@@ -34,6 +34,7 @@
 import base64
 import os
 import socket
+import ssl
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote as urlquote
 from urllib.request import Request, urlopen
@@ -43,6 +44,7 @@ from rosdistro.manifest_provider import (
     PermanentManifestError,
     SkipManifestProvider,
     get_http_timeout,
+    is_permanent_network_error,
     is_unauthenticated_http_url,
 )
 from rosdistro.manifest_provider.engine import (
@@ -50,6 +52,7 @@ from rosdistro.manifest_provider.engine import (
     ManifestSession,
     fetch_release_file,
 )
+from rosdistro.vcs import is_permanent_git_error
 
 # This Bitbucket provider can optionally send basic auth to fetch from
 # private repositories if you supply the environment variables
@@ -76,8 +79,15 @@ class _BitbucketSession(ManifestSession):
     def __init__(self, query):
         self._query = query
         self._server, self._path = query.repo.get_url_parts()
-        if query.ref_is_tag and not query.repo.has_remote_tag(query.ref):
-            raise PermanentManifestError('specified tag "%s" is not a git tag' % query.ref)
+        if query.ref_is_tag:
+            try:
+                has_tag = query.repo.has_remote_tag(query.ref)
+            except RuntimeError as e:
+                if is_permanent_git_error(str(e)):
+                    raise PermanentManifestError(str(e), repo_level=True) from e
+                raise
+            if not has_tag:
+                raise PermanentManifestError('specified tag "%s" is not a git tag' % query.ref)
 
     def read_file(self, path):
         quoted_ref = urlquote(str(self._query.ref), safe='/')
@@ -93,7 +103,12 @@ class _BitbucketSession(ManifestSession):
             if e.code in (410, 451):
                 raise
             raise RuntimeError('Failed to fetch "%s": %s' % (url, e)) from e
-        except (URLError, TimeoutError, socket.timeout) as e:
+        except (URLError, TimeoutError, socket.timeout, ssl.SSLError, socket.gaierror) as e:
+            if is_permanent_network_error(e):
+                raise PermanentManifestError(
+                    'Failed to fetch "%s": %s' % (url, e),
+                    repo_level=True,
+                ) from e
             raise RuntimeError('Failed to fetch "%s": %s' % (url, e)) from e
 
 
@@ -112,7 +127,10 @@ class BitbucketProvider(ManifestProvider):
         return _BitbucketSession(query)
 
     def is_permanent_error(self, err, repo):
-        return getattr(err, 'code', None) in (404, 410, 451) and is_unauthenticated_http_url(repo.url)
+        return (
+            (getattr(err, 'code', None) in (404, 410, 451) and is_unauthenticated_http_url(repo.url))
+            or is_permanent_network_error(err)
+        )
 
     def missing_is_permanent(self, repo):
         return is_unauthenticated_http_url(repo.url)
