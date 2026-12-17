@@ -90,6 +90,34 @@ def read_http_error_body(err):
     return body
 
 
+def resolve_env_int(env_var, default, minimum=1):
+    """Return an integer environment variable clamped to >= *minimum*, or *default*."""
+    raw = os.getenv(env_var)
+    if raw is not None and raw.strip() != '':
+        try:
+            return max(minimum, int(raw))
+        except ValueError:
+            pass
+    return default
+
+
+def normalize_prefetch_paths(paths, already_prefetched, reject_control_chars=False):
+    """Normalize and deduplicate relative blob paths eligible for GraphQL prefetch."""
+    eligible = []
+    seen = set()
+    for raw_path in paths:
+        if not isinstance(raw_path, str):
+            continue
+        norm = raw_path.replace('\\', '/').strip('/')
+        if not norm or norm in seen or norm in already_prefetched:
+            continue
+        if reject_control_chars and any(ord(ch) < 32 or ord(ch) == 127 for ch in norm):
+            continue
+        seen.add(norm)
+        eligible.append(norm)
+    return eligible
+
+
 class SkipManifestProvider(RuntimeError):
     """Raised when a manifest provider cannot handle a given repository."""
 

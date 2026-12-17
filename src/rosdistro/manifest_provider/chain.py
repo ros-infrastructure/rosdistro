@@ -40,8 +40,11 @@ from rosdistro.fetch_reporter import get_provider_name
 from rosdistro.manifest_provider import PermanentManifestError, SkipManifestProvider
 from rosdistro.manifest_provider.engine import (
     ManifestProvider,
+    ManifestQuery,
+    execute_query,
     fetch_release_file,
     fetch_source_cache,
+    provider_for,
 )
 
 REJECT = object()
@@ -184,3 +187,131 @@ def run_provider_chain(providers, invoke, *, target, dist_name=None, accept=None
         return ChainOutcome(True, value, provider_name, tuple(attempts), False)
 
     return ChainOutcome(False, None, None, tuple(attempts), permanent)
+
+
+def run_batched_release_chain(providers, dist_name, repo, pkg_name, filepaths, accept_file=None):
+    """Fetch *filepaths* for a release package across *providers*, batching per unified provider.
+
+    Returns ``(resolved, attempts_by_fp, permanent_by_fp)`` where ``resolved[fp]`` is
+    ``(value, provider_name)``.
+    """
+    ordered = (
+        ['package.xml'] + [fp for fp in filepaths if fp != 'package.xml']
+        if 'package.xml' in filepaths else list(filepaths)
+    )
+    attempts_by_fp = {fp: [] for fp in ordered}
+    permanent_by_fp = {fp: False for fp in ordered}
+    resolved = {}
+
+    for mp in providers or ():
+        remaining = [fp for fp in ordered if fp not in resolved and not permanent_by_fp[fp]]
+        if not remaining:
+            break
+        provider_name = get_provider_name(mp)
+        mp_name = provider_display_name(mp)
+        unified = provider_for(mp)
+
+        if unified is not None:
+            with trace_span(
+                'provider:%s' % provider_name, kind='provider',
+                fetch_type=provider_name, target=pkg_name, dist_name=dist_name,
+            ) as pspan:
+                try:
+                    unified.accepts(repo)
+                    query_result = execute_query(
+                        unified, ManifestQuery.for_release(repo, pkg_name, filepaths=tuple(remaining))
+                    )
+                except PermanentManifestError as e:
+                    pspan.status = 'failed'
+                    logger.debug('Permanent failure in "%s()": %s; skipping fallback providers' % (mp_name, e))
+                    for fp in remaining:
+                        attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
+                        permanent_by_fp[fp] = True
+                    break
+                except SkipManifestProvider as e:
+                    pspan.status = 'skip'
+                    logger.debug('Skipped "%s()": %s' % (mp_name, e))
+                    for fp in remaining:
+                        attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, True))
+                    continue
+                except Exception as e:
+                    pspan.status = 'failed'
+                    logger.debug('Skipped "%s()": %s' % (mp_name, e))
+                    for fp in remaining:
+                        attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
+                    continue
+
+                pkg_manifest = query_result.packages.get(pkg_name)
+                pkg_files = pkg_manifest.files if pkg_manifest is not None else {}
+                if not query_result.errors and all(pkg_files.get(fp) is None for fp in remaining):
+                    pspan.status = 'not_found'
+
+            for fp in remaining:
+                if fp in query_result.errors:
+                    err = query_result.errors[fp]
+                    is_perm = isinstance(err, PermanentManifestError)
+                    if is_perm:
+                        logger.debug('Permanent failure in "%s()": %s; skipping fallback providers' % (mp_name, err))
+                        permanent_by_fp[fp] = True
+                    else:
+                        logger.debug('Skipped "%s()": %s' % (mp_name, err))
+                    attempts_by_fp[fp].append(ProviderAttempt(mp_name, err, False))
+                    continue
+                raw_content = pkg_files.get(fp)
+                try:
+                    val = accept_file(fp, raw_content) if accept_file is not None else raw_content
+                except Exception as e:
+                    logger.debug('Skipped "%s()": %s' % (mp_name, e))
+                    attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
+                    if fp == 'package.xml':
+                        break
+                    continue
+                if val is REJECT:
+                    attempts_by_fp[fp].append(ProviderAttempt(mp_name, RuntimeError('Missing %s' % fp), False))
+                    if fp == 'package.xml':
+                        break
+                    continue
+                resolved[fp] = (val, provider_name)
+        else:
+            for fp in remaining:
+                with trace_span(
+                    'provider:%s' % provider_name, kind='provider',
+                    fetch_type=provider_name, target=pkg_name, dist_name=dist_name,
+                ) as pspan:
+                    try:
+                        raw_content = call_release_provider(mp, dist_name, repo, pkg_name, fp)
+                        if raw_content is None:
+                            pspan.status = 'not_found'
+                    except PermanentManifestError as e:
+                        pspan.status = 'failed'
+                        logger.debug('Permanent failure in "%s()": %s; skipping fallback providers' % (mp_name, e))
+                        targets = [other_fp for other_fp in remaining if other_fp not in resolved] if fp == 'package.xml' else [fp]
+                        for target_fp in targets:
+                            attempts_by_fp[target_fp].append(ProviderAttempt(mp_name, e, False))
+                            permanent_by_fp[target_fp] = True
+                        if fp == 'package.xml':
+                            break
+                        continue
+                    except SkipManifestProvider as e:
+                        pspan.status = 'skip'
+                        logger.debug('Skipped "%s()": %s' % (mp_name, e))
+                        for other_fp in remaining:
+                            if other_fp not in resolved:
+                                attempts_by_fp[other_fp].append(ProviderAttempt(mp_name, e, True))
+                        break
+                    except Exception as e:
+                        pspan.status = 'failed'
+                        logger.debug('Skipped "%s()": %s' % (mp_name, e))
+                        attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
+                        continue
+
+                try:
+                    val = accept_file(fp, raw_content) if accept_file is not None else raw_content
+                except Exception as e:
+                    logger.debug('Skipped "%s()": %s' % (mp_name, e))
+                    attempts_by_fp[fp].append(ProviderAttempt(mp_name, e, False))
+                    continue
+                if val is not REJECT:
+                    resolved[fp] = (val, provider_name)
+
+    return resolved, attempts_by_fp, permanent_by_fp

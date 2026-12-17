@@ -51,7 +51,9 @@ from rosdistro.manifest_provider import (
     get_http_header,
     get_http_timeout,
     is_unauthenticated_http_url,
+    normalize_prefetch_paths,
     read_http_error_body,
+    resolve_env_int,
 )
 from rosdistro.manifest_provider.engine import (
     ManifestProvider,
@@ -69,13 +71,7 @@ GITLAB_PRIVATE_TOKEN = os.getenv('GITLAB_PRIVATE_TOKEN', None)
 ROSDISTRO_GITLAB_SERVER = os.getenv('ROSDISTRO_GITLAB_SERVER', None)
 ROSDISTRO_RETRY_MAX = None
 DEFAULT_GITLAB_PAGINATION_TIMEOUT = 120.0
-# Minimum interface files in a repo before switching from per-file REST raw GETs to GitLab
-# GraphQL blob prefetching; avoids GraphQL overhead on small repos while protecting REST rate
-# limits on interface-heavy repos. Overridden by ROSDISTRO_GITLAB_BLOB_BATCH_THRESHOLD.
 DEFAULT_GITLAB_BLOB_BATCH_THRESHOLD = 10
-# Max file blobs per GitLab GraphQL repository.blobs() query; 50 stays comfortably within
-# GitLab's default 100-node page limit without pagination and keeps response payloads modest.
-# Overridden by ROSDISTRO_GITLAB_BLOB_BATCH_SIZE.
 DEFAULT_GITLAB_BLOB_BATCH_SIZE = 50
 _BINARY_BLOB = object()
 
@@ -97,14 +93,6 @@ GITLAB_REPO_METADATA_FIELDS = {
     'tags': 'tag_list',
     'last_commit_time': 'last_activity_at',
 }
-
-
-def _get_pagination_timeout():
-    raw = os.getenv('ROSDISTRO_GITLAB_PAGINATION_TIMEOUT')
-    if raw is None or raw == '':
-        return DEFAULT_GITLAB_PAGINATION_TIMEOUT
-    timeout = float(raw)
-    return timeout if timeout > 0 else None
 
 
 def _warn_rate_limit_once(msg):
@@ -181,8 +169,8 @@ def _gitlab_paged_api_query(server, path, resource, attrs):
     if _attrs:
         url += '?' + urlencode(_attrs)
 
-    pagination_timeout = _get_pagination_timeout()
-    deadline = (time.monotonic() + pagination_timeout) if pagination_timeout is not None else None
+    pagination_timeout = DEFAULT_GITLAB_PAGINATION_TIMEOUT
+    deadline = (time.monotonic() + pagination_timeout) if pagination_timeout else None
     seen_urls = set()
 
     while True:
@@ -239,16 +227,6 @@ def _get_gitlab_token():
     return GITLAB_PRIVATE_TOKEN or None
 
 
-def _resolve_env_int(env_var, default, minimum=1):
-    raw = os.getenv(env_var)
-    if raw is not None and raw.strip() != '':
-        try:
-            return max(minimum, int(raw))
-        except ValueError:
-            logger.debug('Invalid %s=%r; using default %d.' % (env_var, raw, default))
-    return default
-
-
 class _GitLabSession(ManifestSession):
 
     def __init__(self, query):
@@ -300,26 +278,11 @@ class _GitLabSession(ManifestSession):
         if not ref:
             return
 
-        eligible = []
-        seen = set()
-        for raw_path in paths:
-            if not isinstance(raw_path, str):
-                continue
-            norm = raw_path.replace('\\', '/').strip('/')
-            if not norm or norm in seen or norm in self._prefetched_files:
-                continue
-            seen.add(norm)
-            eligible.append(norm)
-
-        threshold = _resolve_env_int(
-            'ROSDISTRO_GITLAB_BLOB_BATCH_THRESHOLD', DEFAULT_GITLAB_BLOB_BATCH_THRESHOLD, minimum=1
-        )
-        if len(eligible) < threshold:
+        eligible = normalize_prefetch_paths(paths, self._prefetched_files)
+        if len(eligible) < DEFAULT_GITLAB_BLOB_BATCH_THRESHOLD:
             return
 
-        batch_size = _resolve_env_int(
-            'ROSDISTRO_GITLAB_BLOB_BATCH_SIZE', DEFAULT_GITLAB_BLOB_BATCH_SIZE, minimum=1
-        )
+        batch_size = resolve_env_int('ROSDISTRO_GITLAB_BLOB_BATCH_SIZE', DEFAULT_GITLAB_BLOB_BATCH_SIZE)
         batches = [
             eligible[start:start + batch_size]
             for start in range(0, len(eligible), batch_size)
