@@ -1,7 +1,5 @@
 from contextlib import contextmanager
-import io
-import tarfile
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import yaml
 
@@ -13,65 +11,16 @@ from rosdistro.distribution_cache_generator import (
 from rosdistro.manifest_provider.cache import CachedManifestProvider
 from rosdistro.manifest_provider.engine import fetch_release_file
 from rosdistro.manifest_provider.git import git_manifest_provider
-from rosdistro.manifest_provider.tar import tar_manifest_provider
 from rosdistro.release_repository_specification import ReleaseRepositorySpecification
 
 from . import path_to_url
+from .helpers import (
+    build_tar_bytes as _build_tar_bytes,
+    mock_http_response as _mock_http_response,
+    pkg_xml as _pkg_xml,
+    write_index_and_distros as _write_index,
+)
 from .test_manifest_engine import DictProvider
-
-
-def _pkg_xml(name, version='1.0.0'):
-    return (
-        '<?xml version="1.0"?>'
-        '<package format="2">'
-        f'<name>{name}</name>'
-        f'<version>{version}</version>'
-        f'<description>{name}</description>'
-        '<maintainer email="dev@example.com">Dev</maintainer>'
-        '<license>BSD</license>'
-        '</package>'
-    )
-
-
-def _mock_http_response(body):
-    resp = MagicMock()
-    resp.read.return_value = body.encode('utf-8') if isinstance(body, str) else body
-    resp.__enter__.return_value = resp
-    resp.__exit__.return_value = False
-    return resp
-
-
-def _build_tar_bytes(files_dict):
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
-        for name, content in files_dict.items():
-            data = content.encode('utf-8')
-            info = tarfile.TarInfo(name=name)
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    buf.seek(0)
-    return buf.getvalue()
-
-
-def _write_index(tmp_path, distros):
-    index_data = {'type': 'index', 'version': 4, 'distributions': {}}
-    for dist_name, repos in distros.items():
-        dist_dir = tmp_path / dist_name
-        dist_dir.mkdir(parents=True, exist_ok=True)
-        (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
-            'type': 'distribution',
-            'version': 2,
-            'repositories': repos,
-        }))
-        index_data['distributions'][dist_name] = {
-            'distribution': [f'{dist_name}/distribution.yaml'],
-            'distribution_status': 'active',
-            'distribution_type': 'ros2',
-            'python_version': 3,
-        }
-    index_path = tmp_path / 'index.yaml'
-    index_path.write_text(yaml.safe_dump(index_data))
-    return str(index_path)
 
 
 def test_git_and_tar_release_extended_build_clone_and_download_once_per_package(tmp_path, capsys):

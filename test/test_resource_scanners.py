@@ -41,70 +41,17 @@ from rosdistro.manifest_provider.engine import (
 from rosdistro.manifest_provider.tree import partition_package_tree
 from rosdistro.resource_scanners.registry import discover_resource_scanners
 from rosdistro.source_repository_cache import SourceRepositoryCache
-from rosdistro.source_repository_specification import SourceRepositorySpecification
 
 from . import path_to_url
-
-
-def _pkg_xml(name, version='1.0.0'):
-    return (
-        '<?xml version="1.0"?>\n'
-        '<package format="3">\n'
-        f'  <name>{name}</name>\n'
-        f'  <version>{version}</version>\n'
-        '  <description>Test package</description>\n'
-        '  <maintainer email="dev@example.com">Dev</maintainer>\n'
-        '  <license>BSD</license>\n'
-        '</package>\n'
-    )
-
-
-def _src_repo(url='https://example.com/my_repo.git', version='main', name='my_repo'):
-    return SourceRepositorySpecification(name, {
-        'type': 'git',
-        'url': url,
-        'version': version,
-    })
-
-
-class _MemorySession(ManifestSession):
-    def __init__(self, provider):
-        self._provider = provider
-        self.ref = provider.resolved_ref
-
-    def list_files(self):
-        return sorted(self._provider.files.keys())
-
-    def prefetch_files(self, paths):
-        self._provider.prefetched.append(list(paths))
-
-    def read_file(self, path):
-        self._provider.read_paths.append(path)
-        return self._provider.files.get(path)
-
-    def fetch_metadata(self, keys):
-        self._provider.metadata_queries.append(keys)
-        if keys is None:
-            return dict(self._provider.metadata)
-        return {k: v for k, v in self._provider.metadata.items() if k in keys}
-
-
-class _MemoryProvider(ManifestProvider):
-    name = 'memory'
-
-    def __init__(self, files, resolved_ref='a' * 40, metadata=None):
-        self.files = dict(files)
-        self.resolved_ref = resolved_ref
-        self.metadata = dict(metadata or {})
-        self.read_paths = []
-        self.prefetched = []
-        self.metadata_queries = []
-
-    def accepts(self, repo):
-        return True
-
-    def open(self, query):
-        return _MemorySession(self)
+from .helpers import (
+    MemoryProvider,
+    MemorySession,
+    pkg_xml,
+    sample_dist_file_data,
+    src_repo,
+    validate_cache_data,
+    write_index_and_distros,
+)
 
 
 class _FakeEntryPoint(object):
@@ -372,25 +319,25 @@ def test_custom_package_resource_scanner_end_to_end():
 
         # 2. ManifestQuery.needs_tree recognizes custom tree-scanned resources
         q_custom = ManifestQuery(
-            repo=_src_repo(), ref='v1', ref_is_tag=True, package_name='bot',
+            repo=src_repo(), ref='v1', ref_is_tag=True, package_name='bot',
             subpath='', filepaths=('urdf_files',), metadata=(), label='release',
         )
         assert q_custom.needs_tree is True
 
         # 3. Tree scan batches custom prefetch paths together with built-ins in Wave 1
         files = {
-            'bot/package.xml': _pkg_xml('bot'),
+            'bot/package.xml': pkg_xml('bot'),
             'bot/msg/State.msg': 'float64 x\n',
             'bot/urdf/arm.urdf': '  <robot name="arm"/>  \n',
             'bot/urdf/base.xacro': '<robot name="base"/>\n',
             'bot/LICENSE': 'Line 1\nLine 2\nLine 3\n',
         }
-        provider = _MemoryProvider(files)
+        provider = MemoryProvider(files)
         stream = io.StringIO()
         with use_reporter(FetchReporter(debug=True, console_stream=stream)):
             raw_cache = fetch_source_cache(
                 provider,
-                _src_repo(),
+                src_repo(),
                 filepaths=('msg_definitions', 'urdf_files', 'urdf_definitions', 'urdf_optin', 'LICENSE'),
                 metadata=(),
             )
@@ -419,26 +366,14 @@ def test_custom_package_resource_scanner_end_to_end():
 
         # 5. SourceRepositoryCache normalizes Windows paths on custom path_list & path_map
         norm_rc = SourceRepositoryCache.from_ref('deadbeef')
-        norm_rc.add('bot', 'bot', _pkg_xml('bot'), 'package.xml')
+        norm_rc.add('bot', 'bot', pkg_xml('bot'), 'package.xml')
         norm_rc.add('bot', 'bot', [r'urdf\z.urdf', r'urdf\a.urdf'], 'urdf_files')
         norm_rc.add('bot', 'bot', {r'urdf\z.urdf': '<z/>', r'urdf\a.urdf': '<a/>'}, 'urdf_definitions')
         assert norm_rc['bot']['urdf_files'] == ['urdf/z.urdf', 'urdf/a.urdf']
         assert list(norm_rc['bot']['urdf_definitions'].keys()) == ['urdf/a.urdf', 'urdf/z.urdf']
 
         # 6. CachedSourceManifestProvider delegates sanitize() + truncation for unregistered LICENSE
-        dist_data = {
-            'type': 'distribution',
-            'version': 2,
-            'repositories': {
-                'my_repo': {
-                    'source': {
-                        'type': 'git',
-                        'url': 'https://example.com/my_repo.git',
-                        'version': 'main',
-                    },
-                },
-            },
-        }
+        dist_data = sample_dist_file_data(url='https://example.com/my_repo.git')
         cfg = CacheConfig({
             'source_package_resources': {
                 'package.xml': True,
@@ -448,9 +383,9 @@ def test_custom_package_resource_scanner_end_to_end():
             },
         })
         dist_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
-        cached_src = CachedSourceManifestProvider(dist_cache, [_MemoryProvider(files)])
-        src_repo = dist_cache.distribution_file.repositories['my_repo'].source_repository
-        cached_rc = cached_src(src_repo)
+        cached_src = CachedSourceManifestProvider(dist_cache, [MemoryProvider(files)])
+        repo_spec = dist_cache.distribution_file.repositories['my_repo'].source_repository
+        cached_rc = cached_src(repo_spec)
         assert cached_rc['bot']['urdf_definitions']['urdf/arm.urdf'] == '<robot name="arm"/>'
         assert cached_rc['bot']['LICENSE'] == 'Line 1\nLine 2'
         assert cached_rc.get_resource_truncation('bot', 'LICENSE') == {
@@ -568,14 +503,14 @@ def test_custom_multi_wave_prepare_scanner():
             return {'indexed_blobs': out}
 
     reg = ResourceRegistry(list(get_resource_registry().scanners) + [_TwoStageIndexScanner()])
-    provider = _MemoryProvider({
-        'pkg_a/package.xml': _pkg_xml('pkg_a'),
+    provider = MemoryProvider({
+        'pkg_a/package.xml': pkg_xml('pkg_a'),
         'pkg_a/assets.index': 'data/a.txt\ndata/b.txt\n',
         'pkg_a/data/a.txt': 'alpha',
         'pkg_a/data/b.txt': 'beta',
     })
     with use_resource_registry(reg):
-        rc = fetch_source_cache(provider, _src_repo(), filepaths=('indexed_blobs',), metadata=())
+        rc = fetch_source_cache(provider, src_repo(), filepaths=('indexed_blobs',), metadata=())
 
     assert provider.prefetched == [
         ['pkg_a/assets.index'],
@@ -588,21 +523,9 @@ def test_custom_repository_metadata_scanner_truncation_and_companions():
     custom_reg = ResourceRegistry(list(get_resource_registry().scanners) + [_RepoLicenseScanner()])
     files = {
         'LICENSE.txt': 'BSD Line 1\nBSD Line 2\nBSD Line 3\nBSD Line 4\n',
-        'pkg_a/package.xml': _pkg_xml('pkg_a'),
+        'pkg_a/package.xml': pkg_xml('pkg_a'),
     }
-    dist_data = {
-        'type': 'distribution',
-        'version': 2,
-        'repositories': {
-            'my_repo': {
-                'source': {
-                    'type': 'git',
-                    'url': 'https://example.com/my_repo.git',
-                    'version': 'main',
-                },
-            },
-        },
-    }
+    dist_data = sample_dist_file_data(url='https://example.com/my_repo.git')
 
     with use_resource_registry(custom_reg):
         extended = CacheConfig.extended()
@@ -617,9 +540,9 @@ def test_custom_repository_metadata_scanner_truncation_and_companions():
             },
         })
         cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
-        provider = _MemoryProvider(files, metadata={'stars': 7})
-        src_repo = cache.distribution_file.repositories['my_repo'].source_repository
-        rc = CachedSourceManifestProvider(cache, [provider])(src_repo)
+        provider = MemoryProvider(files, metadata={'stars': 7})
+        repo_spec = cache.distribution_file.repositories['my_repo'].source_repository
+        rc = CachedSourceManifestProvider(cache, [provider])(repo_spec)
 
         # 'license' is scanned from the tree, NOT requested from provider fetch_metadata()
         assert provider.metadata_queries == [('stars',)]
@@ -664,7 +587,7 @@ def test_custom_repository_metadata_scanner_truncation_and_companions():
 
         # Increasing max_lines on a truncated entry invalidates for recrawl
         cache2 = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
-        CachedSourceManifestProvider(cache2, [_MemoryProvider(files, metadata={'stars': 7})])(src_repo)
+        CachedSourceManifestProvider(cache2, [MemoryProvider(files, metadata={'stars': 7})])(repo_spec)
         cache2.apply_config(CacheConfig({
             'source_package_resources': {'package.xml': True},
             'source_repo_metadata': {
@@ -696,17 +619,9 @@ def test_custom_structured_package_resources_pass_format3_schema():
             return out
 
     reg = ResourceRegistry(list(get_resource_registry().scanners) + [_MetricsScanner()])
-    dist_data = {
-        'type': 'distribution',
-        'version': 2,
-        'repositories': {
-            'my_repo': {
-                'source': {'type': 'git', 'url': 'https://example.com/my_repo.git', 'version': 'main'},
-            },
-        },
-    }
-    provider = _MemoryProvider({
-        'pkg_a/package.xml': _pkg_xml('pkg_a'),
+    dist_data = sample_dist_file_data(url='https://example.com/my_repo.git')
+    provider = MemoryProvider({
+        'pkg_a/package.xml': pkg_xml('pkg_a'),
         'pkg_a/test/test_a.py': 'pass\n',
     })
     with use_resource_registry(reg):
@@ -718,44 +633,22 @@ def test_custom_structured_package_resources_pass_format3_schema():
             },
         })
         cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
-        src_repo = cache.distribution_file.repositories['my_repo'].source_repository
-        rc = CachedSourceManifestProvider(cache, [provider])(src_repo)
+        repo_spec = cache.distribution_file.repositories['my_repo'].source_repository
+        rc = CachedSourceManifestProvider(cache, [provider])(repo_spec)
         assert rc['pkg_a']['package_metrics'] == {'file_count': 2, 'has_tests': True}
         assert rc['pkg_a']['test_files'] == ['test/test_a.py']
-        schema = json.loads(
-            pkgutil.get_data('rosdistro', 'rosdistro_cache_3.schema.json').decode('utf-8')
-        )
-        Draft202012Validator(schema).validate(cache.get_data(version=3))
+        validate_cache_data(cache.get_data(version=3))
 
 
 def test_parallel_workers_propagate_use_resource_registry(tmp_path):
     custom_reg = ResourceRegistry(list(get_resource_registry().scanners) + [_UrdfResourceScanner()])
-    dist_data = {
-        'type': 'distribution',
-        'version': 2,
-        'repositories': {
-            'repo_one': {
-                'source': {'type': 'git', 'url': 'https://example.com/one.git', 'version': 'main'},
-            },
-            'repo_two': {
-                'source': {'type': 'git', 'url': 'https://example.com/two.git', 'version': 'main'},
-            },
+    index_path = write_index_and_distros(tmp_path, {
+        'rolling': {
+            'repo_one': {'source': {'type': 'git', 'url': 'https://example.com/one.git', 'version': 'main'}},
+            'repo_two': {'source': {'type': 'git', 'url': 'https://example.com/two.git', 'version': 'main'}},
         },
-    }
-    (tmp_path / 'rolling').mkdir()
-    (tmp_path / 'rolling' / 'distribution.yaml').write_text(
-        yaml.safe_dump(dist_data), encoding='utf-8'
-    )
-    index_path = tmp_path / 'index.yaml'
-    index_path.write_text(
-        yaml.safe_dump({
-            'type': 'index',
-            'version': 4,
-            'distributions': {'rolling': {'distribution': ['rolling/distribution.yaml']}},
-        }),
-        encoding='utf-8',
-    )
-    index = get_index(path_to_url(str(index_path)))
+    })
+    index = get_index(path_to_url(index_path))
 
     class _PerRepoProvider(ManifestProvider):
         name = 'per_repo'
@@ -765,11 +658,11 @@ def test_parallel_workers_propagate_use_resource_registry(tmp_path):
 
         def open(self, query):
             pkg = 'pkg_one' if query.repo.name == 'repo_one' else 'pkg_two'
-            p = _MemoryProvider({
-                f'{pkg}/package.xml': _pkg_xml(pkg),
+            p = MemoryProvider({
+                f'{pkg}/package.xml': pkg_xml(pkg),
                 f'{pkg}/urdf/{pkg}.urdf': f'<robot name="{pkg}"/>\n',
             })
-            return _MemorySession(p)
+            return MemorySession(p)
 
     with use_resource_registry(custom_reg):
         cfg = CacheConfig({

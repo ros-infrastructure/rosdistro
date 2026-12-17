@@ -7,7 +7,6 @@ import tempfile
 import threading
 from unittest.mock import patch
 
-from rosdistro import logger
 from rosdistro.common import rmtree
 from rosdistro.distribution import Distribution
 from rosdistro.distribution_cache import DistributionCache
@@ -18,6 +17,8 @@ from rosdistro.source_repository_specification import SourceRepositorySpecificat
 import pytest
 
 from rosdistro.vcs import _version_gte, Git, non_interactive_git_env, normalize_git_url, ref_is_hash
+
+from .helpers import capture_logs as _capture_logs
 
 
 class _AuthChallengeHandler(BaseHTTPRequestHandler):
@@ -38,30 +39,6 @@ class _AuthChallengeHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         pass
-
-
-class _ListLogHandler(logging.Handler):
-
-    def __init__(self, level=logging.WARNING):
-        super(_ListLogHandler, self).__init__(level=level)
-        self.records = []
-
-    def emit(self, record):
-        self.records.append(record)
-
-
-@contextmanager
-def _capture_logs(level=logging.WARNING):
-    handler = _ListLogHandler(level=level)
-    old_level = logger.level
-    logger.addHandler(handler)
-    if logger.level == logging.NOTSET or logger.level > level:
-        logger.setLevel(level)
-    try:
-        yield handler.records
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(old_level)
 
 
 @contextmanager
