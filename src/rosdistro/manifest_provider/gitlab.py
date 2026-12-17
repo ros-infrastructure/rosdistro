@@ -36,6 +36,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -50,6 +51,7 @@ from rosdistro.manifest_provider import (
     SkipManifestProvider,
     get_http_header,
     get_http_timeout,
+    is_permanent_network_error,
     is_unauthenticated_http_url,
     normalize_prefetch_paths,
     read_http_error_body,
@@ -253,7 +255,15 @@ class _GitLabSession(ManifestSession):
         except HTTPError as e:
             if _is_definitive_gitlab_failure(e, repo.url):
                 raise PermanentManifestError(
-                    'Unable to fetch commits for ref "%s" from "%s": %s' % (self._query.ref, repo.url, e)
+                    'Unable to fetch commits for ref "%s" from "%s": %s' % (self._query.ref, repo.url, e),
+                    repo_level=True,
+                ) from e
+            raise
+        except (URLError, ssl.SSLError, socket.gaierror) as e:
+            if is_permanent_network_error(e):
+                raise PermanentManifestError(
+                    'Unable to fetch commits for ref "%s" from "%s": %s' % (self._query.ref, repo.url, e),
+                    repo_level=True,
                 ) from e
             raise
 
@@ -450,7 +460,7 @@ class GitLabProvider(ManifestProvider):
         return _GitLabSession(query)
 
     def is_permanent_error(self, err, repo):
-        return _is_definitive_gitlab_failure(err, repo.url)
+        return _is_definitive_gitlab_failure(err, repo.url) or is_permanent_network_error(err)
 
     def missing_is_permanent(self, repo):
         return is_unauthenticated_http_url(repo.url)

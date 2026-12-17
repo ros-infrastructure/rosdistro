@@ -33,7 +33,10 @@
 import base64
 import io
 import os
+import socket
+import ssl
 import tarfile
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from rosdistro.cache_profiler import sanitize_url_for_trace, trace_operation
@@ -41,6 +44,8 @@ from rosdistro.manifest_provider import (
     PermanentManifestError,
     SkipManifestProvider,
     get_http_timeout,
+    is_permanent_network_error,
+    is_unauthenticated_http_url,
 )
 from rosdistro.manifest_provider.engine import (
     ManifestProvider,
@@ -85,8 +90,23 @@ class _TarSession(ManifestSession):
         repo = self._query.repo
         request = _build_tar_request(repo.url)
         with trace_operation('http:get', fetch_type='tar', target=sanitize_url_for_trace(repo.url)):
-            with urlopen(request, timeout=get_http_timeout()) as response:
-                tar_bytes = response.read()
+            try:
+                with urlopen(request, timeout=get_http_timeout()) as response:
+                    tar_bytes = response.read()
+            except HTTPError as e:
+                if e.code in (404, 410, 451) and is_unauthenticated_http_url(repo.url):
+                    raise PermanentManifestError(
+                        'Failed to fetch "%s": %s' % (repo.url, e),
+                        repo_level=True,
+                    ) from e
+                raise
+            except (URLError, ssl.SSLError, socket.gaierror) as e:
+                if is_permanent_network_error(e):
+                    raise PermanentManifestError(
+                        'Failed to fetch "%s": %s' % (repo.url, e),
+                        repo_level=True,
+                    ) from e
+                raise
         self._tar = tarfile.open(fileobj=io.BytesIO(tar_bytes))
         members = {}
         for member in self._tar.getmembers():
@@ -130,6 +150,12 @@ class TarProvider(ManifestProvider):
 
     def open(self, query):
         return _TarSession(query)
+
+    def is_permanent_error(self, err, repo):
+        return (
+            (getattr(err, 'code', None) in (404, 410, 451) and is_unauthenticated_http_url(repo.url))
+            or is_permanent_network_error(err)
+        )
 
 
 TAR = TarProvider()

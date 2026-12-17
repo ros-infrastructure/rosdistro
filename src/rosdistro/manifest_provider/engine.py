@@ -37,7 +37,11 @@ from typing import Any, Dict, FrozenSet, NamedTuple, Optional, Tuple
 from catkin_pkg.package import InvalidPackage, parse_package_string
 
 from rosdistro.fetch_reporter import report_sub_fetch
-from rosdistro.manifest_provider import PermanentManifestError, SkipManifestProvider
+from rosdistro.manifest_provider import (
+    PermanentManifestError,
+    SkipManifestProvider,
+    is_permanent_network_error,
+)
 from rosdistro.manifest_provider.tree import partition_package_tree
 from rosdistro.rate_limiter import HostRateLimitError
 from rosdistro.resource_scanners import (
@@ -307,7 +311,9 @@ def _execute_tree_query(provider, session, query, registry=None):
         except Exception as e:
             sub_ctx.status = 'failed'
             if provider.is_permanent_error(e, repo):
-                raise PermanentManifestError(str(e)) from e
+                raise PermanentManifestError(
+                    str(e), repo_level=is_permanent_network_error(e)
+                ) from e
             raise
 
     blob_path_set = {p.replace('\\', '/').strip('/') for p in blob_paths if p and p.strip('/')}
@@ -374,7 +380,9 @@ def _execute_tree_query(provider, session, query, registry=None):
                 name = parse_package_string(package_xml).name
             except InvalidPackage as e:
                 sub_ctx.status = 'failed'
-                raise RuntimeError('Unable to parse package.xml file found in %s' % repo.url) from e
+                raise PermanentManifestError(
+                    'Unable to parse package.xml file found in %s' % repo.url
+                ) from e
             sub_ctx.target = '%s/%s' % (repo.name, name)
         scanned_packages.append(
             ScannedPackage(
@@ -419,7 +427,7 @@ def _execute_direct_query(provider, session, query):
 
     pkg_files = {}
     errors = {}
-    for filepath in ordered_filepaths:
+    for idx, filepath in enumerate(ordered_filepaths):
         rel_path = posixpath.join(query.subpath, filepath) if query.subpath else filepath
         is_required = filepath in required
         try:
@@ -427,18 +435,35 @@ def _execute_direct_query(provider, session, query):
         except PermanentManifestError as e:
             if is_required:
                 raise
+            if getattr(e, 'repo_level', False):
+                if not pkg_files:
+                    raise
+                for rem_fp in ordered_filepaths[idx:]:
+                    errors[rem_fp] = e
+                break
             errors[filepath] = e
             continue
         except Exception as e:
+            is_perm = provider.is_permanent_error(e, repo)
+            repo_level = is_perm and is_permanent_network_error(e)
             classified = (
-                PermanentManifestError('Failed to fetch "%s" from "%s": %s' % (rel_path, repo.url, e))
-                if provider.is_permanent_error(e, repo)
+                PermanentManifestError(
+                    'Failed to fetch "%s" from "%s": %s' % (rel_path, repo.url, e),
+                    repo_level=repo_level,
+                )
+                if is_perm
                 else e
             )
             if is_required:
                 if classified is not e:
                     raise classified from e
                 raise
+            if repo_level:
+                if not pkg_files:
+                    raise classified from e
+                for rem_fp in ordered_filepaths[idx:]:
+                    errors[rem_fp] = classified
+                break
             errors[filepath] = classified
             continue
 

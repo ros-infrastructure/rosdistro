@@ -114,6 +114,101 @@ DEFAULT_GIT_LS_REMOTE_TIMEOUT = 60.0
 DEFAULT_GIT_LOW_SPEED_LIMIT = 1000
 DEFAULT_GIT_LOW_SPEED_TIME = 30
 
+_GIT_RATE_LIMIT_GUARD_PATTERNS = (
+    'returned error: 429',
+    'http 429',
+    'status 429',
+    'too many requests',
+    'rate limit',
+    'ratelimit',
+    'secondary rate limit',
+    'abuse detection',
+)
+
+_PERMANENT_GIT_ERROR_PATTERNS = (
+    # Authentication / private or deleted repositories under non-interactive git
+    'terminal prompts disabled',
+    'could not read username',
+    'could not read password',
+    'authentication failed',
+    'invalid username or password',
+    'invalid username or token',
+    'permission denied (publickey',
+    'access denied',
+    # Repository missing, removed, or not a valid git remote
+    'repository not found',
+    'repository does not exist',
+    'does not appear to be a git repository',
+    'not a git repository',
+    'returned error: 401',
+    'returned error: 403',
+    'returned error: 404',
+    'returned error: 410',
+    'returned error: 451',
+    'unable to update url base from redirection',
+    # DNS resolution failures
+    'could not resolve host',
+    'name or service not known',
+    'nodename nor servname',
+    'no address associated with hostname',
+    'getaddrinfo failed',
+    # TLS / SSL certificate & handshake errors
+    'ssl certificate problem',
+    'ssl: certificate subject name',
+    'ssl: no alternative certificate subject name',
+    'does not match target hostname',
+    'certificate verify failed',
+    'server certificate verification failed',
+    'unable to get local issuer certificate',
+    'self signed certificate',
+    'self-signed certificate',
+    'certificate has expired',
+    'ssl peer certificate',
+    'tlsv1 alert',
+    'sslv3 alert',
+    'unsupported protocol',
+    'wrong version number',
+    'sec_e_untrusted_root',
+    'sec_e_cert_expired',
+    'sec_e_wrong_principal',
+)
+
+_PERMANENT_GIT_REPO_NOT_FOUND_RE = re.compile(r"repository\s+'[^']+'\s+not found")
+
+_PERMANENT_GIT_CHECKOUT_PATTERNS = (
+    'did not match any file(s) known to git',
+    'invalid reference:',
+    'reference is not a tree',
+    'not a commit',
+    'not a valid object name',
+)
+
+
+def is_permanent_git_error(error_text):
+    """Return True if *error_text* from git indicates a permanent repo/host failure.
+
+    Covers non-interactive authentication denials (e.g. ``terminal prompts disabled``),
+    missing/deleted repositories, HTTP 401/403/404/410/451, broken redirects, DNS
+    resolution failures, and TLS/SSL certificate errors. Rate-limit errors always
+    return False.
+    """
+    if not error_text:
+        return False
+    lower = str(error_text).lower()
+    if any(pat in lower for pat in _GIT_RATE_LIMIT_GUARD_PATTERNS):
+        return False
+    if any(pat in lower for pat in _PERMANENT_GIT_ERROR_PATTERNS):
+        return True
+    return _PERMANENT_GIT_REPO_NOT_FOUND_RE.search(lower) is not None
+
+
+def is_permanent_git_checkout_error(error_text):
+    """Return True if *error_text* from ``git checkout <ref>`` proves *ref* does not exist."""
+    if not error_text:
+        return False
+    lower = str(error_text).lower()
+    return any(pat in lower for pat in _PERMANENT_GIT_CHECKOUT_PATTERNS)
+
 
 def get_git_timeout(subcommand=None):
     """Return the configured git subprocess timeout in seconds, or None if disabled."""

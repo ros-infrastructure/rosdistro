@@ -16,7 +16,15 @@ from rosdistro.repository_specification import RepositorySpecification
 from rosdistro.source_repository_specification import SourceRepositorySpecification
 import pytest
 
-from rosdistro.vcs import _version_gte, Git, non_interactive_git_env, normalize_git_url, ref_is_hash
+from rosdistro.vcs import (
+    _version_gte,
+    Git,
+    is_permanent_git_checkout_error,
+    is_permanent_git_error,
+    non_interactive_git_env,
+    normalize_git_url,
+    ref_is_hash,
+)
 
 from .helpers import capture_logs as _capture_logs
 
@@ -171,9 +179,12 @@ def test_cached_manifest_provider_logs_private_repo_failure():
         assert 'Failed to fetch package.xml for package "fmi_adapter"' in error_msgs[0]
         assert 'fmi_adapter_ros2-release.git' in error_msgs[0]
         assert 'github_manifest_provider()' in error_msgs[0]
-        assert 'git_manifest_provider()' in error_msgs[0]
+        # Auth denial on ls-remote is permanent, so git_manifest_provider clone fallback is skipped
+        assert 'git_manifest_provider()' not in error_msgs[0]
         assert 'gitlab_manifest_provider()' not in error_msgs[0]
         assert 'tar_manifest_provider()' not in error_msgs[0]
+        assert 'fmi_adapter' in cache.failed_release_packages
+        assert cache.failed_release_packages['fmi_adapter']['permanent'] is True
 
 
 def test_cached_source_manifest_provider_logs_private_repo_failure():
@@ -245,6 +256,8 @@ def test_distribution_cache_update_logs_private_source_repo():
             cache.update_distribution(dist_file_data)
 
         assert 'fmi_adapter' not in cache.source_repo_package_xmls
+        assert 'fmi_adapter' in cache.failed_source_repos
+        assert cache.failed_source_repos['fmi_adapter']['permanent'] is True
         warning_msgs = [r.getMessage() for r in records if r.levelno == logging.WARNING]
         assert len(warning_msgs) == 1
         assert 'Unable to check hash for branch main of %s' % url in warning_msgs[0]
@@ -316,3 +329,80 @@ def test_ref_is_hash():
     assert ref_is_hash('0123456') is False
     assert ref_is_hash('kinetic-devel') is False
     assert ref_is_hash(None) is False
+
+
+@pytest.mark.parametrize('error_text, expected', [
+    ("fatal: could not read Username for 'https://github.com': terminal prompts disabled", True),
+    ("fatal: could not read Password for 'https://user@bitbucket.org': terminal prompts disabled", True),
+    ("remote: Repository not found.\nfatal: repository 'https://github.com/a/b.git/' not found", True),
+    ("fatal: repository 'https://example.com/foo.git/' not found", True),
+    ("fatal: unable to access 'https://example.com/a.git/': The requested URL returned error: 403", True),
+    ("fatal: unable to access 'https://example.com/a.git/': The requested URL returned error: 404", True),
+    ("fatal: unable to access 'https://example.com/a.git/': The requested URL returned error: 410", True),
+    ("fatal: unable to update url base from redirection:\n  asked for: https://code.google.com/p/x/", True),
+    ("fatal: unable to access 'https://git.gitorious.org/x.git/': Could not resolve host: git.gitorious.org", True),
+    ("ssh: Could not resolve hostname dead.example.invalid: Name or service not known", True),
+    ("fatal: unable to access 'https://git.fawkesrobotics.org/f.git/': SSL: certificate subject name (other) does not match target hostname 'git.fawkesrobotics.org'", True),
+    ("fatal: unable to access 'https://expired.example/r.git/': SSL certificate problem: certificate has expired", True),
+    ("fatal: unable to access 'https://selfsigned.example/r.git/': server certificate verification failed", True),
+    # Non-permanent / transient errors must NOT be classified as permanent
+    ("fatal: unable to access 'https://github.com/a/b.git/': The requested URL returned error: 429", False),
+    ("remote: Too many requests / rate limit exceeded", False),
+    ("fatal: unable to access 'https://example.com/a.git/': The requested URL returned error: 503", False),
+    ("fatal: Remote branch deadbeef not found in upstream origin", False),
+    ("Command timed out after 120 seconds", False),
+    ("fatal: unable to access 'https://example.com/a.git/': Connection reset by peer", False),
+    ("", False),
+    (None, False),
+])
+def test_is_permanent_git_error(error_text, expected):
+    assert is_permanent_git_error(error_text) is expected
+
+
+@pytest.mark.parametrize('error_text, expected', [
+    ("error: pathspec 'master' did not match any file(s) known to git", True),
+    ("fatal: invalid reference: production-lunar", True),
+    ("fatal: reference is not a tree: abc123", True),
+    ("fatal: not a valid object name: missing_branch", True),
+    ("fatal: unable to read tree", False),
+    ("", False),
+])
+def test_is_permanent_git_checkout_error(error_text, expected):
+    assert is_permanent_git_checkout_error(error_text) is expected
+
+
+def test_repository_specification_remote_refs_caches_permanent_error_only():
+    perm_calls = []
+
+    def fake_perm_cmd(self, *args):
+        perm_calls.append(args)
+        return {
+            'returncode': 128,
+            'output': '',
+            'error': "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+        }
+
+    repo_perm = RepositorySpecification('dead_repo', {'url': 'https://github.com/org/dead-release.git'})
+    with patch.object(Git, 'command', fake_perm_cmd):
+        with pytest.raises(RuntimeError, match='terminal prompts disabled'):
+            _ = repo_perm.remote_refs
+        # Second access on the same repo object must raise cached error without running git again
+        with pytest.raises(RuntimeError, match='terminal prompts disabled'):
+            _ = repo_perm.remote_refs
+    assert len(perm_calls) == 1
+
+    # Transient error is NOT cached on the repo object
+    transient_calls = []
+
+    def fake_transient_cmd(self, *args):
+        transient_calls.append(args)
+        if len(transient_calls) == 1:
+            return {'returncode': 128, 'output': '', 'error': 'The requested URL returned error: 503'}
+        return {'returncode': 0, 'output': 'a' * 40 + '\trefs/tags/v1.0.0'}
+
+    repo_transient = RepositorySpecification('flaky_repo', {'url': 'https://github.com/org/flaky.git'})
+    with patch.object(Git, 'command', fake_transient_cmd):
+        with pytest.raises(RuntimeError, match='503'):
+            _ = repo_transient.remote_refs
+        assert repo_transient.has_remote_tag('v1.0.0') is True
+    assert len(transient_calls) == 2
