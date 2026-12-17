@@ -18,19 +18,7 @@ from rosdistro.release_repository_specification import ReleaseRepositorySpecific
 from rosdistro.source_repository_specification import SourceRepositorySpecification
 
 from . import path_to_url
-
-
-def _pkg_xml(name, version='1.0.0'):
-    return (
-        '<?xml version="1.0"?>'
-        '<package format="2">'
-        f'<name>{name}</name>'
-        f'<version>{version}</version>'
-        f'<description>{name}</description>'
-        '<maintainer email="dev@example.com">Dev</maintainer>'
-        '<license>BSD</license>'
-        '</package>'
-    )
+from .helpers import capture_logs, pkg_xml, src_repo, write_index_and_distros
 
 
 class DictSession(ManifestSession):
@@ -119,11 +107,7 @@ def _rel_repo(repo_type='git', url='https://example.com/repo-release.git', tag='
 
 
 def _src_repo(url='https://example.com/repo.git', version='main'):
-    return SourceRepositorySpecification('my_repo', {
-        'type': 'git',
-        'url': url,
-        'version': version,
-    })
+    return src_repo(url=url, version=version)
 
 
 def test_manifest_query_profiles_and_properties():
@@ -159,15 +143,15 @@ def test_manifest_query_profiles_and_properties():
 def test_engine_tree_query_discovery_assets_metadata_and_not_in_tree():
     files = {
         'README.md': '# Root README\n',
-        'pkg_a/package.xml': _pkg_xml('pkg_a', '1.0.0'),
+        'pkg_a/package.xml': pkg_xml('pkg_a', '1.0.0'),
         'pkg_a/README.md': '# pkg_a README\n',
         'pkg_a/msg/Alpha.msg': 'int32 a\n',
         'pkg_a/srv/Query.srv': '---\nbool ok\n',
         'pkg_a/action/Go.action': '---\n---\n',
         'pkg_a/launch/start.launch.py': '# launch\n',
-        'pkg_a/test/nested/package.xml': _pkg_xml('nested'),
+        'pkg_a/test/nested/package.xml': pkg_xml('nested'),
         'ignored/CATKIN_IGNORE': '',
-        'ignored/package.xml': _pkg_xml('ignored'),
+        'ignored/package.xml': pkg_xml('ignored'),
     }
     provider = DictProvider(
         files=files,
@@ -180,17 +164,17 @@ def test_engine_tree_query_discovery_assets_metadata_and_not_in_tree():
 
     assert cache.ref() == 'b' * 40
     assert set(cache.keys()) == {'pkg_a'}
-    assert cache.stars() == 42
-    assert cache.description() == 'Desc'
-    assert cache.tags() == ['ros2']
-    assert cache.readme() == '# Root README\n'
-    assert cache.contributing() is None
+    assert cache.get_metadata('stars') == 42
+    assert cache.get_metadata('description') == 'Desc'
+    assert cache.get_metadata('tags') == ['ros2']
+    assert cache.get_metadata('readme') == '# Root README\n'
+    assert cache.get_metadata('contributing') is None
     assert cache['pkg_a']['README.md'] == '# pkg_a README\n'
     assert 'CHANGELOG.rst' not in cache['pkg_a']
-    assert cache.msg_files('pkg_a') == ['msg/Alpha.msg']
-    assert cache.srv_files('pkg_a') == ['srv/Query.srv']
-    assert cache.action_files('pkg_a') == ['action/Go.action']
-    assert cache.launch_files('pkg_a') == ['launch/start.launch.py']
+    assert cache['pkg_a']['msg_files'] == ['msg/Alpha.msg']
+    assert cache['pkg_a']['srv_files'] == ['srv/Query.srv']
+    assert cache['pkg_a']['action_files'] == ['action/Go.action']
+    assert cache['pkg_a']['launch_files'] == ['launch/start.launch.py']
     # Session closed and absent files were never passed to read_file()
     assert provider.sessions[0].closed is True
     read_paths = [e[2] for e in provider.events if e[0] == 'read_file']
@@ -202,7 +186,7 @@ def test_engine_tree_query_discovery_assets_metadata_and_not_in_tree():
 
 def test_engine_direct_query_required_optional_and_error_classification():
     files = {
-        'package.xml': _pkg_xml('pkg_a'),
+        'package.xml': pkg_xml('pkg_a'),
         'README.md': '# Release README\n',
     }
     provider = DictProvider(
@@ -237,11 +221,11 @@ def test_engine_direct_query_required_optional_and_error_classification():
 
     # Permanent error on required file -> PermanentManifestError; optional error recorded in result.errors
     err_provider = DictProvider(
-        files={'package.xml': _pkg_xml('pkg_a')},
+        files={'package.xml': pkg_xml('pkg_a')},
         file_errors={'README.md': RuntimeError('500')},
     )
     res = execute_query(err_provider, ManifestQuery.for_release(repo, 'pkg_a', ('package.xml', 'README.md')))
-    assert res.file('package.xml', 'pkg_a') == _pkg_xml('pkg_a')
+    assert res.file('package.xml', 'pkg_a') == pkg_xml('pkg_a')
     assert 'README.md' in res.errors
     with pytest.raises(RuntimeError, match='500'):
         res.file('README.md', 'pkg_a')
@@ -331,7 +315,7 @@ def test_single_provider_list_serves_both_release_and_source_queries(tmp_path):
 
     unified = DictProvider(
         files={
-            'package.xml': _pkg_xml('pkg_a', '1.0.0'),
+            'package.xml': pkg_xml('pkg_a', '1.0.0'),
             'README.md': '# pkg_a README\n',
         },
         resolved_ref='c' * 40,
@@ -341,20 +325,12 @@ def test_single_provider_list_serves_both_release_and_source_queries(tmp_path):
     # 1. Direct Distribution(..., providers=[unified])
     dist = Distribution(dist_file, providers=[unified])
     assert '<name>pkg_a</name>' in dist.get_release_package_xml('pkg_a')
-    assert dist.get_release_readme('pkg_a') == '# pkg_a README\n'
+    assert dist.get_release_resource('pkg_a', 'README.md') == '# pkg_a README\n'
     assert '<name>pkg_a</name>' in dist.get_source_package_xml('pkg_a')
     assert dist.get_source_repo_metadata('my_repo', 'stars') == 9
 
     # 2. Cached get_cached_distribution(..., providers=[unified])
-    dist_dir = tmp_path / 'rolling'
-    dist_dir.mkdir()
-    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump(dist_data))
-    index_path = tmp_path / 'index.yaml'
-    index_path.write_text(yaml.safe_dump({
-        'type': 'index',
-        'version': 4,
-        'distributions': {'rolling': {'distribution': ['rolling/distribution.yaml']}},
-    }))
+    index_path = write_index_and_distros(tmp_path, {'rolling': dist_data['repositories']})
     index = get_index(path_to_url(index_path))
     cache = DistributionCache('rolling', distribution_file_data=dist_data, config=CacheConfig.extended())
     cached_dist = get_cached_distribution(
@@ -366,14 +342,10 @@ def test_single_provider_list_serves_both_release_and_source_queries(tmp_path):
     assert 'my_repo' in cache.source_repo_resources
 
     # 3. BITBUCKET in a unified provider list skips cleanly on source queries and falls back to GIT
-    bb_src = SourceRepositorySpecification('bb_repo', {
-        'type': 'git',
-        'url': 'https://bitbucket.org/org/bb_repo.git',
-        'version': 'main',
-    })
+    bb_src = src_repo('https://bitbucket.org/org/bb_repo.git', name='bb_repo')
     git_dir = tmp_path / 'bb_clone'
     git_dir.mkdir()
-    (git_dir / 'package.xml').write_text(_pkg_xml('bb_pkg', '1.0.0'))
+    (git_dir / 'package.xml').write_text(pkg_xml('bb_pkg', '1.0.0'))
 
     @contextmanager
     def fake_clone(_url, _ref):
@@ -398,21 +370,11 @@ def test_single_provider_list_serves_both_release_and_source_queries(tmp_path):
     assert cached_src.last_fetch_info['fetch_type'] == 'git'
 
     # If GIT also fails, BITBUCKET's SkipManifestProvider is excluded from error logs
-    records = []
-
-    class _Cap(logging.Handler):
-        def emit(self, rec):
-            records.append(rec)
-
-    handler = _Cap(level=logging.ERROR)
-    logger.addHandler(handler)
-    try:
+    with capture_logs(logging.ERROR) as records:
         bb_cache2 = DistributionCache('rolling', distribution_file_data=dist_data)
         cached_src2 = CachedSourceManifestProvider(bb_cache2, [BITBUCKET, GIT])
         with patch('rosdistro.manifest_provider.git._temp_git_clone', side_effect=RuntimeError('clone boom')):
             assert cached_src2(bb_src) is None
-    finally:
-        logger.removeHandler(handler)
     assert len(records) == 1
     msg = records[0].getMessage()
     assert 'git():' in msg
@@ -423,13 +385,13 @@ def test_engine_interface_definitions_reuse_tree_paths_and_handle_errors():
     from rosdistro.rate_limiter import HostRateLimitError
 
     files = {
-        'pkg_a/package.xml': _pkg_xml('pkg_a', '1.0.0'),
+        'pkg_a/package.xml': pkg_xml('pkg_a', '1.0.0'),
         'pkg_a/msg/Alpha.msg': '# Alpha comment\r\nint32 a  \r\n',
         'pkg_a/msg/BadUtf8.msg': 'placeholder',
         'pkg_a/msg/Missing.msg': None,
         'pkg_a/msg/Flaky.msg': 'placeholder',
         'pkg_a/srv/Query.srv': 'string req\n---\nbool ok\n',
-        'pkg_a/test/nested/package.xml': _pkg_xml('nested'),
+        'pkg_a/test/nested/package.xml': pkg_xml('nested'),
         'pkg_a/test/nested/msg/Nested.msg': 'int32 n\n',
         'pkg_a/ignored_sub/AMENT_IGNORE': '',
         'pkg_a/ignored_sub/msg/Ignored.msg': 'int32 ig\n',
@@ -456,15 +418,15 @@ def test_engine_interface_definitions_reuse_tree_paths_and_handle_errors():
     assert 'msg_files' not in cache['pkg_a']
     assert 'srv_files' not in cache['pkg_a']
     assert 'action_files' not in cache['pkg_a']
-    assert list(cache.msg_definitions('pkg_a').keys()) == [
+    assert list(cache['pkg_a']['msg_definitions'].keys()) == [
         'msg/Alpha.msg', 'msg/BadUtf8.msg', 'msg/Flaky.msg', 'msg/Missing.msg',
     ]
-    assert cache.msg_definitions('pkg_a')['msg/Alpha.msg'] == '# Alpha comment\r\nint32 a  \r\n'
-    assert cache.msg_definitions('pkg_a')['msg/BadUtf8.msg'] is None
-    assert cache.msg_definitions('pkg_a')['msg/Flaky.msg'] is None
-    assert cache.msg_definitions('pkg_a')['msg/Missing.msg'] is None
-    assert cache.srv_definitions('pkg_a') == {'srv/Query.srv': 'string req\n---\nbool ok\n'}
-    assert cache.action_definitions('pkg_a') == {}
+    assert cache['pkg_a']['msg_definitions']['msg/Alpha.msg'] == '# Alpha comment\r\nint32 a  \r\n'
+    assert cache['pkg_a']['msg_definitions']['msg/BadUtf8.msg'] is None
+    assert cache['pkg_a']['msg_definitions']['msg/Flaky.msg'] is None
+    assert cache['pkg_a']['msg_definitions']['msg/Missing.msg'] is None
+    assert cache['pkg_a']['srv_definitions'] == {'srv/Query.srv': 'string req\n---\nbool ok\n'}
+    assert cache['pkg_a']['action_definitions'] == {}
     output = stream.getvalue()
     assert 'source:msg_definitions' in output
     assert 'source:srv_definitions' in output
@@ -472,7 +434,7 @@ def test_engine_interface_definitions_reuse_tree_paths_and_handle_errors():
 
     # 2. When *_definitions are NOT requested, zero read_file calls happen for .msg/.srv/.action
     no_def_provider = DictProvider(files={
-        'pkg_a/package.xml': _pkg_xml('pkg_a'),
+        'pkg_a/package.xml': pkg_xml('pkg_a'),
         'pkg_a/msg/Alpha.msg': 'int32 a\n',
         'pkg_a/srv/Query.srv': '---\nbool ok\n',
         'pkg_a/action/Go.action': '---\n---\n',
@@ -489,7 +451,7 @@ def test_engine_interface_definitions_reuse_tree_paths_and_handle_errors():
     # 3. HostRateLimitError MUST propagate instead of being swallowed as None
     rl_provider = DictProvider(
         files={
-            'pkg_a/package.xml': _pkg_xml('pkg_a'),
+            'pkg_a/package.xml': pkg_xml('pkg_a'),
             'pkg_a/msg/Alpha.msg': 'int32 a\n',
         },
         file_errors={'pkg_a/msg/Alpha.msg': HostRateLimitError('example.com', 5.0, reason='429')},
