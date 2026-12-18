@@ -60,6 +60,12 @@ class FormatVersionError(Exception):
         super(FormatVersionError, self).__init__(msg)
 
 
+from .cache_profiler import (  # noqa
+    CacheProfiler,
+    RosdistroSpanProcessor,
+    get_active_profiler,
+    use_profiler,
+)
 from .distribution import Distribution  # noqa
 from .fetch_reporter import (  # noqa
     FetchReporter,
