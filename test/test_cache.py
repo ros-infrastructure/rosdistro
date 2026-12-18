@@ -371,6 +371,86 @@ def test_load_cache_yaml_legacy_python2_string_tags():
         yaml.safe_load('x: !!python/str "should still fail"')
 
 
+def test_legacy_python2_tagged_cache_loads_in_get_cache_and_build_cache(tmp_path, monkeypatch):
+    dist_dir = tmp_path / 'hydro'
+    dist_dir.mkdir()
+    dist_data = {
+        'type': 'distribution', 'version': 2,
+        'repositories': {
+            'ar_sys': {
+                'release': {
+                    'packages': ['ar_sys'],
+                    'tags': {'release': 'release/hydro/{package}/{version}'},
+                    'url': 'https://github.com/Sahloul/arsys_release.git',
+                    'version': '1.0.4-0',
+                },
+            },
+        },
+    }
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump(dist_data))
+    ar_sys_xml = (
+        '<?xml version="1.0"?><package><name>ar_sys</name><version>1.0.4</version>'
+        '<description>ar_sys</description><maintainer email="a@example.com">René</maintainer>'
+        '<license>BSD</license></package>'
+    )
+    legacy_cache_yaml = (
+        'type: cache\nversion: 2\nname: hydro\ndistribution_file:\n'
+        + '\n'.join('  ' + line for line in yaml.safe_dump(dist_data).splitlines())
+        + '\nrelease_package_xmls:\n  ar_sys: !!python/str ' + json.dumps(ar_sys_xml, ensure_ascii=False) + '\n'
+    )
+    remote_cache_gz = tmp_path / 'remote_hydro-cache.yaml.gz'
+    with gzip.open(remote_cache_gz, 'wb') as f:
+        f.write(legacy_cache_yaml.encode('utf-8'))
+
+    index_path = tmp_path / 'index.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index', 'version': 4,
+        'distributions': {
+            'hydro': {'distribution': ['hydro/distribution.yaml'], 'distribution_cache': path_to_url(str(remote_cache_gz))},
+        },
+    }))
+    dist_cache = get_distribution_cache(get_index(path_to_url(str(index_path))), 'hydro')
+    assert '<name>ar_sys</name>' in dist_cache.release_package_xmls['ar_sys']
+
+    # Deprecated get_release_cache() also loads legacy !!python/str caches
+    legacy_v1_cache_gz = tmp_path / 'remote_v1_hydro-cache.yaml.gz'
+    with gzip.open(legacy_v1_cache_gz, 'wb') as f:
+        f.write(legacy_cache_yaml.replace('  version: 2\n', '  version: 1\n', 1).encode('utf-8'))
+    v1_index_path = tmp_path / 'index_v1.yaml'
+    v1_index_path.write_text(yaml.safe_dump({
+        'type': 'index', 'version': 3,
+        'distributions': {
+            'hydro': {'distribution': ['hydro/distribution.yaml'], 'distribution_cache': path_to_url(str(legacy_v1_cache_gz))},
+        },
+    }))
+    assert 'ar_sys' in get_release_cache(get_index(path_to_url(str(v1_index_path))), 'hydro').release_package_xmls
+
+    fetched = []
+
+    def dead_repo_provider(_dist_name, _repo, pkg_name, filepath='package.xml'):
+        if filepath == 'package.xml':
+            fetched.append(pkg_name)
+        raise RuntimeError('Repository not found')
+
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    monkeypatch.chdir(out_dir)
+    with patch('rosdistro.Distribution.default_manifest_providers', [dead_repo_provider]):
+        assert not build_cache_main([str(index_path), 'hydro', '--strict'])
+    assert fetched == []
+    regenerated_text = (out_dir / 'hydro-cache.yaml').read_text(encoding='utf-8')
+    assert 'ar_sys' in yaml.safe_load(regenerated_text)['release_package_xmls']
+    assert '!!python/' not in regenerated_text
+
+    local_dir = tmp_path / 'local_out'
+    local_dir.mkdir()
+    with gzip.open(local_dir / 'hydro-cache.yaml.gz', 'wb') as f:
+        f.write(legacy_cache_yaml.encode('utf-8'))
+    monkeypatch.chdir(local_dir)
+    with patch('rosdistro.Distribution.default_manifest_providers', [dead_repo_provider]):
+        assert not build_cache_main([str(index_path), 'hydro', '--strict'])
+    assert fetched == []
+
 
 def test_distribution_cache_metadata_roundtrip_pickle_apply_config_and_condition_context():
     dist_data = _load_foo_distribution_data()
