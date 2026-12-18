@@ -724,3 +724,717 @@ def test_cross_run_source_negative_cache_and_zero_package_hit():
     dist_z = Distribution(cache_z.distribution_file, source_manifest_providers=[])
     dist_z._source_repo_resources['docs_only'] = empty_rc
     assert dist_z.is_source_metadata_crawled('readme', repo_name='docs_only') is True
+
+
+def test_cross_run_release_negative_cache_ttl_invalidation_and_rate_limit(tmp_path, monkeypatch):
+    def _rel_dist(version='1.0.0-1', tag='release/humble/{package}/{version}'):
+        return {
+            'type': 'distribution', 'version': 2,
+            'repositories': {
+                'andino_rel': {
+                    'release': {
+                        'packages': ['andino_pkg', 'sibling_pkg'],
+                        'tags': {'release': tag},
+                        'url': 'https://github.com/Ekumen-OS/andino-release.git',
+                        'version': version,
+                    }
+                }
+            },
+        }
+
+    dist_data = _rel_dist()
+    cfg_rel = {'release_package_resources': {'package.xml': True}, 'failure_retry_delta': 3600}
+
+    # 1. HostRateLimitError must NOT poison failed_release_packages
+    c_rl = DistributionCache('humble', distribution_file_data=dist_data, config=cfg_rel)
+    with capture_logs(level=logging.ERROR):
+        assert CachedManifestProvider(c_rl, [MagicMock(side_effect=HostRateLimitError('github.com', 60.0, reason='429'))])(
+            'humble', c_rl.distribution_file.repositories['andino_rel'].release_repository, 'andino_pkg', 'package.xml',
+        ) is None
+    assert 'andino_pkg' not in c_rl.failed_release_packages
+
+    # 2. Permanent failure recorded while sibling succeeds; schema validates & legacy omits failures
+    c1 = DistributionCache('humble', distribution_file_data=dist_data, config=cfg_rel)
+    rel_repo1 = c1.distribution_file.repositories['andino_rel'].release_repository
+
+    def mixed_mp(_d, _r, pkg, filepath='package.xml'):
+        if pkg == 'andino_pkg':
+            raise PermanentManifestError('specified tag is not a git tag')
+        return pkg_xml(pkg, '1.0.0')
+
+    with capture_logs(level=logging.ERROR):
+        p1 = CachedManifestProvider(c1, [mixed_mp])
+        assert p1('humble', rel_repo1, 'andino_pkg', 'package.xml') is None
+        assert p1('humble', rel_repo1, 'sibling_pkg', 'package.xml') is not None
+    assert c1.failed_release_packages['andino_pkg']['permanent'] is True
+    assert c1.failed_release_packages['andino_pkg']['tag'] == 'release/humble/andino_pkg/1.0.0-1'
+    assert 'sibling_pkg' not in c1.failed_release_packages and 'sibling_pkg' in c1.release_resources
+
+    v3 = c1.get_data(version=3)
+    validate_cache_data(v3)
+    assert 'andino_pkg' not in v3['repositories']['andino_rel']['packages']
+    assert 'andino_pkg' in v3['repositories']['andino_rel']['release_failures']
+    assert 'release' in v3['repositories']['andino_rel']['packages']['sibling_pkg']
+    assert 'failed_release_packages' not in v3 and 'failed_release_packages' not in c1.get_legacy_data()
+
+    # 3. Reload within TTL -> cached_failure hit without provider call
+    loaded = json.loads(json.dumps(v3))
+    c2 = DistributionCache('humble', data=loaded)
+    c2.update_distribution([dist_data])
+    never = MagicMock(side_effect=AssertionError('Must skip release pkg within failure_retry_delta'))
+    p2 = CachedManifestProvider(c2, [never])
+    assert p2('humble', c2.distribution_file.repositories['andino_rel'].release_repository, 'andino_pkg', 'package.xml') is None
+    assert p2.last_fetch_info['fetch_type'] == 'cached_failure'
+    never.assert_not_called()
+
+    # 4. Version bump, tag template change, TTL expiry, delta=0, or removal all invalidate
+    c3 = DistributionCache('humble', data=loaded)
+    c3.update_distribution([_rel_dist(version='1.1.0-1')])
+    assert 'andino_pkg' not in c3.failed_release_packages
+    ok_mp = MagicMock(return_value=pkg_xml('andino_pkg', '1.1.0'))
+    assert CachedManifestProvider(c3, [ok_mp])('humble', c3.distribution_file.repositories['andino_rel'].release_repository, 'andino_pkg', 'package.xml') is not None
+    assert ok_mp.call_count == 1 and 'andino_pkg' in c3.release_resources and 'andino_pkg' not in c3.failed_release_packages
+
+    c_retag = DistributionCache('humble', data=loaded)
+    c_retag.update_distribution([_rel_dist(tag='v2/humble/{package}/{version}')])
+    assert 'andino_pkg' not in c_retag.failed_release_packages
+
+    # Permanent failure stays cached after 2h (within 7d permanent_failure_retry_delta),
+    # expires after > 7 days; transient failure expires after failure_retry_delta (1h).
+    c_kept = DistributionCache('humble', data=loaded)
+    c_kept.failed_release_packages['andino_pkg']['failed_at'] = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
+    ).isoformat()
+    c_kept.update_distribution([dist_data])
+    assert 'andino_pkg' in c_kept.failed_release_packages
+
+    c_exp = DistributionCache('humble', data=loaded)
+    c_exp.failed_release_packages['andino_pkg']['failed_at'] = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=8)
+    ).isoformat()
+    c_exp.update_distribution([dist_data])
+    assert 'andino_pkg' not in c_exp.failed_release_packages
+
+    c_trans = DistributionCache('humble', data=loaded)
+    c_trans.failed_release_packages['andino_pkg']['permanent'] = False
+    c_trans.failed_release_packages['andino_pkg']['failed_at'] = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2)
+    ).isoformat()
+    c_trans.update_distribution([dist_data])
+    assert 'andino_pkg' not in c_trans.failed_release_packages
+
+    c_zero = DistributionCache('humble', data=loaded)
+    c_zero.apply_config({'permanent_failure_retry_delta': 0})
+    c_zero.update_distribution([dist_data])
+    assert c_zero.failed_release_packages == {}
+
+    # failure_retry_delta=0 alone keeps permanent failures cached (only forces transient retries)
+    c_zero_transient = DistributionCache('humble', data=loaded)
+    c_zero_transient.apply_config({'failure_retry_delta': 0})
+    c_zero_transient.update_distribution([dist_data])
+    assert 'andino_pkg' in c_zero_transient.failed_release_packages
+
+    c_rem = DistributionCache('humble', data=loaded)
+    c_rem.update_distribution([{'type': 'distribution', 'version': 2, 'repositories': {}}])
+    assert c_rem.failed_release_packages == {}
+
+    # 5. End-to-end InvalidPackage failure cached across runs and skips GraphQL prefetch
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('GITHUB_TOKEN', 'test-token')
+    index_path = write_index_and_distros(tmp_path, {
+        'humble': {
+            'bad_xml_rel': {
+                'release': {
+                    'packages': ['bad_xml_pkg'],
+                    'tags': {'release': 'release/humble/{package}/{version}'},
+                    'url': 'https://github.com/org/bad-xml-release.git',
+                    'version': '1.0.0-1',
+                }
+            }
+        },
+    })
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    fetch_calls = []
+
+    def invalid_xml_mp(_d, _r, pkg, filepath='package.xml'):
+        fetch_calls.append((pkg, filepath))
+        return '<package format="2"><name>bad_xml_pkg</name><version>1.0.0</version></package>'
+
+    cfg_e2e = {
+        'release_package_resources': {'package.xml': True, 'README.md': True},
+        'source_package_resources': {},
+        'source_repo_metadata': {},
+        'failure_retry_delta': 3600,
+    }
+    with patch('rosdistro.Distribution.default_manifest_providers', [invalid_xml_mp]), capture_logs(level=logging.ERROR):
+        r1 = generate_distribution_caches(index_path, dist_names=['humble'], preclean=True, config=cfg_e2e, include_source=False, output_dir=str(out_dir))
+    assert r1['humble'].failed_release_packages['bad_xml_pkg']['permanent'] is True
+    assert 'invalid package.xml' in r1['humble'].failed_release_packages['bad_xml_pkg']['error']
+    assert 'bad_xml_pkg' not in r1['humble'].release_resources and len(fetch_calls) == 1
+
+    fetch_calls.clear()
+    with patch('rosdistro.Distribution.default_manifest_providers', [invalid_xml_mp]), \
+         patch('rosdistro.manifest_provider.github.prefetch_github_release_resources', side_effect=AssertionError('Must skip GraphQL prefetch')), \
+         capture_logs(level=logging.ERROR):
+        r2 = generate_distribution_caches(index_path, dist_names=['humble'], preclean=False, config=cfg_e2e, include_source=False, output_dir=str(out_dir))
+    assert fetch_calls == [] and 'bad_xml_pkg' in r2['humble'].failed_release_packages
+
+
+def test_temp_git_clone_permanent_errors_skip_full_clone_and_checkout_ref_not_found():
+    repo = SourceRepositorySpecification('perm_git_repo', {
+        'type': 'git',
+        'url': 'https://bitbucket.org/org/private_repo.git',
+        'version': 'master',
+    })
+
+    # 1. Permanent repo/host errors (auth denied, DNS, TLS) fail fast on shallow clone
+    # without attempting a second full clone and raise repo_level PermanentManifestError.
+    for err_text in (
+        "Cloning into '.'...\nfatal: could not read Username for 'https://bitbucket.org': terminal prompts disabled",
+        "fatal: unable to access 'https://git.gitorious.org/x.git/': Could not resolve host: git.gitorious.org",
+        "fatal: unable to access 'https://git.fawkesrobotics.org/x.git/': SSL: certificate subject name (other) does not match target hostname 'git.fawkesrobotics.org'",
+    ):
+        calls = []
+
+        def fake_perm_cmd(self, *args, _err=err_text):
+            if args == ('--version',):
+                return {'returncode': 0, 'output': 'git version 2.40.0'}
+            calls.append(args)
+            return {'returncode': 128, 'timed_out': False, 'output': '', 'error': _err}
+
+        with patch('rosdistro.manifest_provider.git.Git.command', fake_perm_cmd):
+            try:
+                git_source_manifest_provider(repo)
+                assert False, 'Expected PermanentManifestError'
+            except PermanentManifestError as e:
+                assert e.repo_level is True
+        assert len(calls) == 1
+        assert '--depth' in calls[0]
+
+    # 2. Missing checkout ref after full clone succeeds raises PermanentManifestError(repo_level=False)
+    checkout_calls = []
+
+    def fake_checkout_missing(self, *args):
+        if args == ('--version',):
+            return {'returncode': 0, 'output': 'git version 2.40.0'}
+        checkout_calls.append(args)
+        if args[0] == 'clone' and '--depth' in args:
+            return {
+                'returncode': 128, 'timed_out': False, 'output': '',
+                'error': 'fatal: Remote branch master not found in upstream origin',
+            }
+        if args[0] == 'clone':
+            return {'returncode': 0, 'timed_out': False, 'output': '', 'error': ''}
+        if args[0] == 'checkout':
+            return {
+                'returncode': 1, 'timed_out': False, 'output': '',
+                'error': "error: pathspec 'master' did not match any file(s) known to git",
+            }
+        return {'returncode': 0, 'output': '', 'error': ''}
+
+    with patch('rosdistro.manifest_provider.git.Git.command', fake_checkout_missing):
+        try:
+            git_source_manifest_provider(repo)
+            assert False, 'Expected PermanentManifestError on missing checkout ref'
+        except PermanentManifestError as e:
+            assert e.repo_level is False
+    assert [c[0] for c in checkout_calls] == ['clone', 'clone', 'checkout']
+
+
+def test_permanent_dns_and_tls_errors_across_http_providers():
+    import ssl
+    from urllib.error import URLError
+    from rosdistro.manifest_provider import is_permanent_network_error
+    from rosdistro.manifest_provider.bitbucket import bitbucket_manifest_provider
+    from rosdistro.manifest_provider.tar import tar_manifest_provider
+
+    dns_err = URLError(socket.gaierror(getattr(socket, 'EAI_NONAME', -2), 'Name or service not known'))
+    tls_err = URLError(ssl.SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] hostname mismatch'))
+    transient_dns = URLError(socket.gaierror(getattr(socket, 'EAI_AGAIN', -3), 'Temporary failure in name resolution'))
+    transient_timeout = URLError(TimeoutError('timed out'))
+
+    assert is_permanent_network_error(dns_err) is True
+    assert is_permanent_network_error(tls_err) is True
+    assert is_permanent_network_error(transient_dns) is False
+    assert is_permanent_network_error(transient_timeout) is False
+    if hasattr(ssl, 'SSLEOFError'):
+        assert is_permanent_network_error(URLError(ssl.SSLEOFError('eof'))) is False
+
+    gh_src = SourceRepositorySpecification('gh_dead', {
+        'type': 'git', 'url': 'https://github.com/org/repo.git', 'version': 'main',
+    })
+    gl_src = SourceRepositorySpecification('gl_dead', {
+        'type': 'git', 'url': 'https://gitlab.com/org/repo.git', 'version': 'main',
+    })
+    bb_rel = ReleaseRepositorySpecification('bb_dead', {
+        'type': 'git', 'url': 'https://bitbucket.org/org/repo-release.git',
+        'version': '1.0.0-1', 'tags': {'release': 'release/humble/{package}/{version}'},
+    })
+    tar_rel = ReleaseRepositorySpecification('tar_dead', {
+        'type': 'tar', 'url': 'https://dead.example.invalid/repo.tar.gz',
+        'version': '1.0.0-1', 'tags': {'release': 'repo-1.0.0'},
+    })
+
+    for net_err in (dns_err, tls_err):
+        with patch('rosdistro.manifest_provider.github.urlopen', side_effect=net_err):
+            try:
+                github_mp.github_source_manifest_provider(gh_src)
+                assert False, 'Expected PermanentManifestError for GitHub'
+            except PermanentManifestError as e:
+                assert e.repo_level is True
+
+        with patch('rosdistro.manifest_provider.gitlab.urlopen', side_effect=net_err):
+            try:
+                gitlab_mp.gitlab_source_manifest_provider(gl_src)
+                assert False, 'Expected PermanentManifestError for GitLab'
+            except PermanentManifestError as e:
+                assert e.repo_level is True
+
+        with patch.object(bb_rel, 'has_remote_tag', return_value=True), \
+                patch('rosdistro.manifest_provider.bitbucket.urlopen', side_effect=net_err):
+            try:
+                bitbucket_manifest_provider('humble', bb_rel, 'bb_dead', 'package.xml')
+                assert False, 'Expected PermanentManifestError for Bitbucket'
+            except PermanentManifestError as e:
+                assert e.repo_level is True
+
+        with patch('rosdistro.manifest_provider.tar.urlopen', side_effect=net_err):
+            try:
+                tar_manifest_provider('humble', tar_rel, 'tar_dead', 'package.xml')
+                assert False, 'Expected PermanentManifestError for Tar'
+            except PermanentManifestError as e:
+                assert e.repo_level is True
+
+
+def test_invalid_package_xml_and_unsupported_vcs_are_permanent():
+    # 1. InvalidPackage during source tree scan skips git clone fallback and records permanent=True
+    dist_file_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'bad_pkg_repo': {
+                'source': {
+                    'type': 'git',
+                    'url': 'https://github.com/org/bad_pkg_repo.git',
+                    'version': 'main',
+                }
+            },
+            'svn_legacy_repo': {
+                'source': {
+                    'type': 'svn',
+                    'url': 'https://swri-ros-pkg.googlecode.com/svn/branches/groovy/abb',
+                    'version': 'trunk',
+                }
+            },
+        },
+    }
+    cache = DistributionCache(
+        'humble',
+        distribution_file_data=dist_file_data,
+        config={'source_package_resources': {'package.xml': True}},
+    )
+
+    sha = 'a' * 40
+    tree_payload = json.dumps({
+        'truncated': False,
+        'tree': [{'path': 'package.xml', 'type': 'blob'}],
+    })
+    broken_xml = '<package format="2"><name>bad_pkg</name></package>'  # missing required tags
+
+    def fake_gh_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        resp = MagicMock()
+        if '/commits/' in url:
+            resp.read.return_value = sha.encode('utf-8')
+        elif '/git/trees/' in url:
+            resp.read.return_value = tree_payload.encode('utf-8')
+        else:
+            resp.read.return_value = broken_xml.encode('utf-8')
+        resp.headers = {}
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = False
+        return resp
+
+    git_fallback = MagicMock(side_effect=AssertionError('Must not clone on InvalidPackage'))
+    cached_src = CachedSourceManifestProvider(cache, [github_mp.github_source_manifest_provider, git_fallback])
+    with patch('rosdistro.manifest_provider.github.urlopen', side_effect=fake_gh_urlopen), \
+            capture_logs(level=logging.ERROR):
+        assert cached_src(cache.distribution_file.repositories['bad_pkg_repo'].source_repository) is None
+    git_fallback.assert_not_called()
+    assert 'bad_pkg_repo' in cache.failed_source_repos
+    assert cache.failed_source_repos['bad_pkg_repo']['permanent'] is True
+
+    # 2. Non-git/non-tar VCS (all providers raise SkipManifestProvider) is recorded as permanent=True
+    cached_src_full = CachedSourceManifestProvider(cache, Distribution.default_source_manifest_providers)
+    with capture_logs(level=logging.ERROR):
+        assert cached_src_full(cache.distribution_file.repositories['svn_legacy_repo'].source_repository) is None
+    assert 'svn_legacy_repo' in cache.failed_source_repos
+    assert cache.failed_source_repos['svn_legacy_repo']['permanent'] is True
+
+
+def test_release_optional_resource_and_repo_level_failure_caching(tmp_path, monkeypatch):
+    from rosdistro.distribution_cache_generator import write_distribution_cache
+
+    dist_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'dead_multi_rel': {
+                'release': {
+                    'packages': ['pkg_a', 'pkg_b', 'pkg_c'],
+                    'tags': {'release': 'release/foxy/{package}/{version}'},
+                    'url': 'https://github.com/org/dead_multi-release.git',
+                    'version': '1.0.0-1',
+                },
+            },
+            'partial_tag_rel': {
+                'release': {
+                    'packages': ['missing_tag_pkg', 'good_sibling_pkg'],
+                    'tags': {'release': 'release/foxy/{package}/{version}'},
+                    'url': 'https://github.com/org/partial_tag-release.git',
+                    'version': '1.0.0-1',
+                },
+            },
+        },
+    }
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('GITHUB_TOKEN', 'test-token')
+    dist_dir = tmp_path / 'foxy'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump(dist_data), encoding='utf-8')
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': 4,
+        'distributions': {'foxy': {'distribution': ['foxy/distribution.yaml']}},
+    }), encoding='utf-8')
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+
+    # Seed a warm cache that ALREADY has package.xml for all packages (like legacy caches)
+    # but is missing README.md and CHANGELOG.rst.
+    cfg = CacheConfig({
+        'release_package_resources': {
+            'package.xml': True,
+            'README.md': True,
+            'CHANGELOG.rst': True,
+        },
+        'source_package_resources': {},
+        'source_repo_metadata': {},
+        'min_update_delta': 21600,  # 6h
+    })
+    seed_cache = DistributionCache('foxy', distribution_file_data=dist_data, config=cfg)
+    for pkg in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg', 'good_sibling_pkg'):
+        seed_cache.release_resources[pkg] = {
+            'version': '1.0.0-1',
+            'package.xml': pkg_xml(pkg, '1.0.0'),
+        }
+    write_distribution_cache(
+        'foxy', seed_cache, write_extended=True, output_dir=str(out_dir)
+    )
+
+    ls_remote_calls = []
+
+    def fake_git_cmd(self, *args):
+        if args == ('--version',):
+            return {'returncode': 0, 'output': 'git version 2.40.0'}
+        ls_remote_calls.append(args)
+        url = args[1] if len(args) > 1 else ''
+        if 'dead_multi-release.git' in url:
+            return {
+                'returncode': 128,
+                'output': '',
+                'error': "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            }
+        # partial_tag-release.git has good_sibling_pkg tag, NOT missing_tag_pkg tag
+        return {
+            'returncode': 0,
+            'output': 'b' * 40 + '\trefs/tags/release/foxy/good_sibling_pkg/1.0.0-1',
+            'error': '',
+        }
+
+    def fake_raw_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if 'good_sibling_pkg' in url and url.endswith('README.md'):
+            resp = MagicMock()
+            resp.read.return_value = b'# Good sibling README\n'
+            resp.headers = {}
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+        raise HTTPError(url, 404, 'Not Found', {}, None)
+
+    # Run 1: dead_multi-release.git fails once with repo-level auth denial;
+    # git_manifest_provider is NEVER called; partial_tag-release.git fails only missing_tag_pkg.
+    with patch('rosdistro.vcs.Git.command', fake_git_cmd), \
+            patch('rosdistro.manifest_provider.git._temp_git_clone', side_effect=AssertionError('Must not git clone')), \
+            patch('rosdistro.manifest_provider.github.prefetch_github_release_resources', return_value=({}, {})), \
+            patch('rosdistro.manifest_provider.github.urlopen', side_effect=fake_raw_urlopen), \
+            capture_logs(level=logging.ERROR):
+        caches_r1 = generate_distribution_caches(
+            str(index_path), dist_names=['foxy'], preclean=False, config=cfg,
+            include_source=False, output_dir=str(out_dir), max_workers=1,
+        )
+
+    c1 = caches_r1['foxy']
+    validate_cache_data(c1.get_data(version=3))
+    # dead_multi-release.git ran git ls-remote AT MOST ONCE across all 3 packages!
+    dead_ls_calls = [a for a in ls_remote_calls if 'dead_multi-release.git' in str(a)]
+    assert len(dead_ls_calls) == 1
+    # Cached package.xml stayed intact for all packages, and optional-doc failures were persisted!
+    for pkg in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg'):
+        assert 'package.xml' in c1.release_resources[pkg]
+        assert pkg in c1.failed_release_packages
+        assert c1.failed_release_packages[pkg]['permanent'] is True
+    # Sibling package in partial_tag-release.git succeeded cleanly (not poisoned by tag-level error)!
+    assert 'good_sibling_pkg' not in c1.failed_release_packages
+    assert c1.release_resources['good_sibling_pkg']['README.md'] == '# Good sibling README'
+    assert c1.release_resources['good_sibling_pkg']['CHANGELOG.rst'] is None
+
+    # Age failures by 2 days (> 6h min_update_delta, < 7d permanent_failure_retry_delta) on disk.
+    ext_json_path = out_dir / 'foxy-extended-cache.json'
+    ext_gz_path = out_dir / 'foxy-extended-cache.json.gz'
+    two_days_ago = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)
+    ).strftime('%Y-%m-%dT%H:%M:%SZ')
+    disk_data = json.loads(ext_json_path.read_text(encoding='utf-8'))
+    for rname in ('dead_multi_rel', 'partial_tag_rel'):
+        for fail_entry in disk_data['repositories'][rname].get('release_failures', {}).values():
+            fail_entry['failed_at'] = two_days_ago
+    ext_json_path.write_text(json.dumps(disk_data), encoding='utf-8')
+    ext_gz_path.unlink()
+
+    # Run 2 (2 days later): skips BOTH GraphQL prefetch AND git/HTTP provider calls for all 4 failed pkgs!
+    with patch('rosdistro.vcs.Git.command', side_effect=AssertionError('Must skip cached failure')), \
+            patch('rosdistro.manifest_provider.git._temp_git_clone', side_effect=AssertionError('Must not git clone')), \
+            patch('rosdistro.manifest_provider.github.prefetch_github_release_resources', side_effect=AssertionError('Must skip GraphQL prefetch')), \
+            patch('rosdistro.manifest_provider.github.urlopen', side_effect=AssertionError('Must skip raw HTTP')):
+        caches_r2 = generate_distribution_caches(
+            str(index_path), dist_names=['foxy'], preclean=False, config=cfg,
+            include_source=False, output_dir=str(out_dir), max_workers=1,
+        )
+    c2 = caches_r2['foxy']
+    for pkg in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg'):
+        assert 'package.xml' in c2.release_resources[pkg]
+        assert pkg in c2.failed_release_packages
+
+    # Switching config back to minimal (package.xml only) clears optional-resource failures!
+    c2_minimal = DistributionCache('foxy', data=c2.get_data(version=3))
+    c2_minimal.apply_config(CacheConfig.minimal())
+    assert c2_minimal.failed_release_packages == {}
+
+    # Run 3 (8 days later, > 7d permanent_failure_retry_delta): entries expire and recover cleanly!
+    eight_days_ago = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=8)
+    ).strftime('%Y-%m-%dT%H:%M:%SZ')
+    disk_data = json.loads(ext_json_path.read_text(encoding='utf-8'))
+    for rname in ('dead_multi_rel', 'partial_tag_rel'):
+        for fail_entry in disk_data['repositories'][rname].get('release_failures', {}).values():
+            fail_entry['failed_at'] = eight_days_ago
+    ext_json_path.write_text(json.dumps(disk_data), encoding='utf-8')
+    if ext_gz_path.exists():
+        ext_gz_path.unlink()
+
+    def recovered_tags(self, *args):
+        if args == ('--version',):
+            return {'returncode': 0, 'output': 'git version 2.40.0'}
+        lines = [
+            'c' * 40 + '\trefs/tags/release/foxy/%s/1.0.0-1' % p
+            for p in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg', 'good_sibling_pkg')
+        ]
+        return {'returncode': 0, 'output': '\n'.join(lines), 'error': ''}
+
+    def recovered_raw(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if url.endswith('README.md'):
+            resp = MagicMock()
+            resp.read.return_value = b'# Recovered README\n'
+            resp.headers = {}
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            return resp
+        raise HTTPError(url, 404, 'Not Found', {}, None)
+
+    with patch('rosdistro.repository_specification.Git.command', recovered_tags), \
+            patch('rosdistro.manifest_provider.github.prefetch_github_release_resources', return_value=({}, {})), \
+            patch('rosdistro.manifest_provider.github.urlopen', side_effect=recovered_raw):
+        caches_r3 = generate_distribution_caches(
+            str(index_path), dist_names=['foxy'], preclean=False, config=cfg,
+            include_source=False, output_dir=str(out_dir), max_workers=1,
+        )
+    c3 = caches_r3['foxy']
+    assert c3.failed_release_packages == {}
+    for pkg in ('pkg_a', 'pkg_b', 'pkg_c', 'missing_tag_pkg'):
+        assert c3.release_resources[pkg]['README.md'] == '# Recovered README'
+        assert c3.release_resources[pkg]['CHANGELOG.rst'] is None
+
+
+def test_cross_distro_within_run_failure_sharing_and_cli_overrides(tmp_path, monkeypatch):
+    from rosdistro.cli.rosdistro_build_cache import main as build_cache_main
+
+    distro_a_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'timeout_repo': {
+                'source': {'type': 'git', 'url': 'https://dead.example/timeout.git', 'version': 'master'},
+            },
+            'dead_host_repo': {
+                'source': {'type': 'git', 'url': 'https://bitbucket.org/org/private.git', 'version': 'branch_a'},
+            },
+            'missing_branch_repo': {
+                'source': {'type': 'git', 'url': 'https://github.com/org/partial.git', 'version': 'missing_branch'},
+            },
+            'dead_release_repo': {
+                'release': {
+                    'packages': ['dead_rel_a'],
+                    'tags': {'release': 'release/distro_a/{package}/{version}'},
+                    'url': 'https://github.com/org/dead-rel.git',
+                    'version': '1.0.0-1',
+                },
+            },
+        },
+    }
+    distro_b_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            # Exact same (url, version) as distro_a -> skipped in distro_b
+            'timeout_repo': {
+                'source': {'type': 'git', 'url': 'https://dead.example/timeout.git', 'version': 'master'},
+            },
+            # Different branch on same repo-level permanently failed URL -> skipped in distro_b
+            'dead_host_repo': {
+                'source': {'type': 'git', 'url': 'https://bitbucket.org/org/private.git', 'version': 'branch_b'},
+            },
+            # Same missing branch -> skipped in distro_b; valid branch on same URL -> still fetched!
+            'missing_branch_repo': {
+                'source': {'type': 'git', 'url': 'https://github.com/org/partial.git', 'version': 'missing_branch'},
+            },
+            'good_branch_repo': {
+                'source': {'type': 'git', 'url': 'https://github.com/org/partial.git', 'version': 'main'},
+            },
+            # Same dead release repo URL -> skipped in distro_b (including GraphQL prefetch)
+            'dead_release_repo': {
+                'release': {
+                    'packages': ['dead_rel_b'],
+                    'tags': {'release': 'release/distro_b/{package}/{version}'},
+                    'url': 'https://github.com/org/dead-rel.git',
+                    'version': '1.0.0-1',
+                },
+            },
+        },
+    }
+    monkeypatch.chdir(tmp_path)
+    for dname, ddata in (('distro_a', distro_a_data), ('distro_b', distro_b_data)):
+        ddir = tmp_path / dname
+        ddir.mkdir()
+        (ddir / 'distribution.yaml').write_text(yaml.safe_dump(ddata), encoding='utf-8')
+    index_path = tmp_path / 'index-v4.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index',
+        'version': 4,
+        'distributions': {
+            'distro_a': {'distribution': ['distro_a/distribution.yaml']},
+            'distro_b': {'distribution': ['distro_b/distribution.yaml']},
+        },
+    }), encoding='utf-8')
+
+    src_calls = []
+    rel_calls = []
+
+    def fake_src_mp(repo, filepaths=None, metadata=None):
+        src_calls.append((repo.url, repo.version))
+        if 'timeout.git' in repo.url:
+            raise RuntimeError('Command timed out after 120 seconds')
+        if 'private.git' in repo.url:
+            raise PermanentManifestError('terminal prompts disabled', repo_level=True)
+        if 'partial.git' in repo.url and repo.version == 'missing_branch':
+            raise PermanentManifestError('HTTP Error 422: Unprocessable Entity', repo_level=False)
+        rc = SourceRepositoryCache.from_ref('f' * 40)
+        rc.add('good_pkg', '', pkg_xml('good_pkg'), 'package.xml')
+        return rc
+
+    def fake_rel_mp(dist_name, repo, pkg_name, filepath='package.xml'):
+        rel_calls.append((dist_name, repo.url, pkg_name, filepath))
+        raise PermanentManifestError('terminal prompts disabled', repo_level=True)
+
+    cfg = CacheConfig({
+        'release_package_resources': {'package.xml': True},
+        'source_package_resources': {'package.xml': True},
+        'source_repo_metadata': {},
+    })
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+
+    with patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src_mp]), \
+            patch('rosdistro.Distribution.default_manifest_providers', [fake_rel_mp]), \
+            capture_logs(level=logging.ERROR):
+        caches = generate_distribution_caches(
+            str(index_path),
+            dist_names=['distro_a', 'distro_b'],
+            preclean=True,
+            config=cfg,
+            output_dir=str(out_dir),
+            max_workers=1,
+        )
+
+    # Each broken repo/ref was attempted ONLY ONCE across both distros, while good_branch_repo succeeded!
+    assert src_calls == [
+        ('https://bitbucket.org/org/private.git', 'branch_a'),
+        ('https://github.com/org/partial.git', 'missing_branch'),
+        ('https://dead.example/timeout.git', 'master'),
+        ('https://github.com/org/partial.git', 'main'),
+    ]
+    assert rel_calls == [
+        ('distro_a', 'https://github.com/org/dead-rel.git', 'dead_rel_a', 'package.xml'),
+    ]
+
+    # Failures were persisted in BOTH distros' caches with accurate permanent flags
+    for dname, rel_pkg in (('distro_a', 'dead_rel_a'), ('distro_b', 'dead_rel_b')):
+        c = caches[dname]
+        assert c.failed_source_repos['timeout_repo']['permanent'] is False
+        assert c.failed_source_repos['dead_host_repo']['permanent'] is True
+        assert c.failed_source_repos['missing_branch_repo']['permanent'] is True
+        assert c.failed_release_packages[rel_pkg]['permanent'] is True
+    assert 'good_branch_repo' in caches['distro_b'].source_repo_resources
+
+    # CLI --failure-retry-delta 0 forces retrying transient timeout_repo while keeping permanent failures cached!
+    src_calls.clear()
+    rel_calls.clear()
+    monkeypatch.chdir(out_dir)
+    with patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src_mp]), \
+            patch('rosdistro.Distribution.default_manifest_providers', [fake_rel_mp]), \
+            capture_logs(level=logging.ERROR):
+        rc = build_cache_main([
+            str(index_path), 'distro_a', '--config', 'minimal',
+            '--include-source',
+            '--failure-retry-delta', '0',
+        ])
+    assert not rc
+    # Only the transient timeout_repo was retried; permanent dead_host_repo, missing_branch_repo,
+    # and dead_rel_a stayed skipped!
+    assert src_calls == [('https://dead.example/timeout.git', 'master')]
+    assert rel_calls == []
+    disk_a = json.loads((out_dir / 'distro_a-extended-cache.json').read_text(encoding='utf-8'))
+    assert disk_a['config']['failure_retry_delta'] == 0
+    assert disk_a['config']['permanent_failure_retry_delta'] == 604800
+
+    # CLI --permanent-failure-retry-delta 0 forces retrying permanent failures too!
+    src_calls.clear()
+    rel_calls.clear()
+    with patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src_mp]), \
+            patch('rosdistro.Distribution.default_manifest_providers', [fake_rel_mp]), \
+            capture_logs(level=logging.ERROR):
+        rc = build_cache_main([
+            str(index_path), 'distro_a', '--config', 'minimal',
+            '--include-source',
+            '--permanent-failure-retry-delta', '0',
+        ])
+    assert not rc
+    assert ('https://bitbucket.org/org/private.git', 'branch_a') in src_calls
+    assert ('https://github.com/org/partial.git', 'missing_branch') in src_calls
+    assert ('distro_a', 'https://github.com/org/dead-rel.git', 'dead_rel_a', 'package.xml') in rel_calls
+    disk_a2 = json.loads((out_dir / 'distro_a-extended-cache.json').read_text(encoding='utf-8'))
+    assert disk_a2['config']['permanent_failure_retry_delta'] == 0
