@@ -198,3 +198,52 @@ def test_call_source_provider_adapters_and_no_double_call_on_internal_typeerror(
         call_source_provider(mp3_buggy, 'R', filepaths=['README.md'], metadata=['stars'])
     assert len(invocations) == 1
 
+
+def test_cached_source_provider_does_not_reinvoke_on_internal_typeerror():
+    class FakeCache:
+        def __init__(self):
+            self.source_repo_resources = {}
+            self.release_resources = {}
+
+    invocations = []
+
+    def mp3_buggy(repo, filepaths=None, metadata=None):
+        invocations.append(repo.name)
+        raise TypeError('internal bug')
+
+    repo = SourceRepositorySpecification('r', {'url': 'https://example.com/r.git', 'version': 'main'})
+    cached = CachedSourceManifestProvider(FakeCache(), [mp3_buggy])
+    assert cached(repo) is None
+    assert invocations == ['r']
+
+
+def test_legacy_release_cache_handles_provider_returning_none():
+    class LegacyReleaseCache:
+        def __init__(self):
+            self.release_package_xmls = {}
+
+    repo = ReleaseRepositorySpecification('pkg', {
+        'url': 'https://example.com/pkg-release.git',
+        'version': '1.0.0-1',
+        'tags': {'release': 'release/rolling/{package}/{version}'},
+    })
+    calls = []
+
+    def mp_none(dist_name, repo, pkg_name):
+        calls.append('none')
+        return None
+
+    def mp_ok(dist_name, repo, pkg_name):
+        calls.append('ok')
+        return '<package><name>pkg</name></package>'
+
+    cache = LegacyReleaseCache()
+    cached = CachedManifestProvider(cache, [mp_none, mp_ok])
+    xml = cached('rolling', repo, 'pkg')
+    assert '<name>pkg</name>' in xml
+    assert calls == ['none', 'ok']
+
+    # All providers returning None returns None cleanly instead of crashing sanitize_xml(None)
+    cache2 = LegacyReleaseCache()
+    cached2 = CachedManifestProvider(cache2, [mp_none])
+    assert cached2('rolling', repo, 'pkg') is None

@@ -1,18 +1,26 @@
 # -*- coding: utf-8 -*-
 
+import json
 import os
 import re
 import subprocess
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError, URLError
 
 import pytest
 
+from rosdistro.distribution_cache import CacheConfig, DistributionCache
 from rosdistro.manifest_provider.bitbucket import bitbucket_manifest_provider
-from rosdistro.manifest_provider.cache import CachedManifestProvider
+from rosdistro.manifest_provider.cache import CachedManifestProvider, CachedSourceManifestProvider
 from rosdistro.manifest_provider.git import _temp_git_clone, git_manifest_provider, git_source_manifest_provider
 import rosdistro.manifest_provider.github
 from rosdistro.manifest_provider.gitlab import gitlab_manifest_provider, gitlab_source_manifest_provider
-from rosdistro.manifest_provider.sanitize import sanitize_xml
+from rosdistro.manifest_provider.sanitize import (
+    get_truncation_entry,
+    sanitize_xml,
+    set_truncation_entry,
+    truncate_doc_with_metadata,
+)
 import rosdistro.manifest_provider.tar
 from rosdistro.manifest_provider.tar import tar_manifest_provider, tar_source_manifest_provider
 from rosdistro.manifest_provider.tree import list_local_repo_files, partition_package_tree
@@ -21,7 +29,24 @@ from rosdistro.source_repository_specification import SourceRepositorySpecificat
 from rosdistro.vcs import Git
 
 from . import path_to_url
-from .helpers import build_tar_bytes, init_git_repo, mock_http_response, pkg_xml, src_repo
+from .helpers import (
+    MemoryProvider,
+    build_tar_bytes,
+    init_git_repo,
+    make_gitlab_urlopen,
+    make_source_repo_cache,
+    mock_http_response,
+    pkg_xml,
+    src_repo,
+)
+
+_SAMPLE_GITLAB_PACKAGE_XML = pkg_xml('ros2trace_analysis', '1.0.3', fmt=2)
+_SAMPLE_TAR_PACKAGE_XML = pkg_xml('genmsg', '0.5.16', fmt=2)
+
+
+# ---------------------------------------------------------------------------
+# Original live network tests
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.network
@@ -35,20 +60,19 @@ def test_gitlab():
 
 
 def test_cached():
-    class FakeDistributionCache(object):
-        def __init__(self):
-            self.release_package_xmls = {}
+    class FakeDistributionCache:
+        release_package_xmls = {}
+        release_resources = {}
     calls = []
 
-    def fake_provider(_dist, _repo, pkg):
-        calls.append(pkg)
+    def fake_provider(_dist, _repo, pkg, filepath='package.xml'):
+        calls.append((pkg, filepath))
         return pkg_xml(pkg, '0.5.11', fmt=2)
 
-    dc = FakeDistributionCache()
-    cache = CachedManifestProvider(dc, [fake_provider])
+    cache = CachedManifestProvider(FakeDistributionCache(), [fake_provider])
     assert '</package>' in cache('melodic', _genmsg_release_repo(), 'genmsg')
     assert '</package>' in cache('melodic', _genmsg_release_repo(), 'genmsg')
-    assert calls == ['genmsg']
+    assert calls == [('genmsg', 'package.xml')]
 
 
 @pytest.mark.network
@@ -144,6 +168,120 @@ def test_tar_source():
     assert '<version>0.5.16</version>' in repo_cache['genmsg']['package.xml']
 
 
+# ---------------------------------------------------------------------------
+# Offline provider, sanitization, git fallback, and truncation tests
+# ---------------------------------------------------------------------------
+
+
+def test_gitlab_and_tar_mocked_docs_missing_and_filepaths():
+    called_urls = []
+    with patch('rosdistro.manifest_provider.gitlab.urlopen', side_effect=lambda req, timeout=None: (called_urls.append(req.get_full_url()), mock_http_response(_SAMPLE_GITLAB_PACKAGE_XML))[1]), \
+            patch('rosdistro.manifest_provider.gitlab.logger') as mock_logger:
+        assert '<version>1.0.3</version>' in gitlab_manifest_provider('foxy', _tracetools_analysis_release_repo(), 'tracetools_analysis')
+        assert any('repository/files/package.xml/raw' in u for u in called_urls)
+        mock_logger.debug.assert_called()
+        mock_logger.warn.assert_not_called()
+        called_urls.clear()
+        assert gitlab_manifest_provider('foxy', _tracetools_analysis_release_repo(), 'tracetools_analysis', filepath='docs/README.md') == _SAMPLE_GITLAB_PACKAGE_XML
+        assert any('repository/files/docs%2FREADME.md/raw' in u for u in called_urls)
+
+    with pytest.raises(RuntimeError):
+        gitlab_manifest_provider('melodic', _genmsg_release_repo(), 'genmsg')
+
+    long_changelog = '\n'.join('Changelog line %d' % i for i in range(1, 121))
+    readme_text = '# ros2trace_analysis\nSome documentation   \n'
+    gl_files = {
+        'ros2trace_analysis/package.xml': _SAMPLE_GITLAB_PACKAGE_XML,
+        'ros2trace_analysis/test/nested_pkg/package.xml': pkg_xml('nested', fmt=2),
+        'ros2trace_analysis/CHANGELOG.rst': long_changelog,
+        'ros2trace_analysis/README.md': readme_text,
+    }
+    gl_urlopen = make_gitlab_urlopen(
+        gl_files, sha='cd30853005ef3a591cb8594b4aa49f9ef400d30f',
+        project_encoded='ros-tracing%2Ftracetools_analysis',
+        project_info={'star_count': 17, 'description': 'Tools for analysing trace data', 'tag_list': ['ros2', 'tracing']},
+    )
+    with patch('rosdistro.manifest_provider.gitlab.urlopen', side_effect=gl_urlopen):
+        rc = gitlab_source_manifest_provider(_tracetools_analysis_source_repo())
+        assert rc.ref() == 'cd30853005ef3a591cb8594b4aa49f9ef400d30f'
+        assert (rc.get_metadata('stars'), rc.get_metadata('description'), rc.get_metadata('tags')) == (17, 'Tools for analysing trace data', ['ros2', 'tracing'])
+        assert list(rc.keys()) == ['ros2trace_analysis'] and rc['ros2trace_analysis']['CHANGELOG.rst'] == long_changelog
+
+        class FakeCache:
+            def __init__(self, config):
+                self.config, self.release_resources, self.source_repo_resources = config, {}, {}
+
+        c100 = CachedSourceManifestProvider(FakeCache(CacheConfig.extended()), [gitlab_source_manifest_provider])(_tracetools_analysis_source_repo())
+        assert len(c100['ros2trace_analysis']['CHANGELOG.rst'].splitlines()) == 100
+        assert c100.get_resource_truncation('ros2trace_analysis', 'CHANGELOG.rst') == {'kept_lines': 100, 'total_lines': 120}
+        assert c100['ros2trace_analysis']['README.md'] == '# ros2trace_analysis\nSome documentation'
+
+        c150 = CachedSourceManifestProvider(FakeCache(CacheConfig({'source_package_resources': {'CHANGELOG.rst': {'max_lines': 150}}})), [gitlab_source_manifest_provider])(_tracetools_analysis_source_repo())
+        assert len(c150['ros2trace_analysis']['CHANGELOG.rst'].splitlines()) == 120 and c150.get_resource_truncation('ros2trace_analysis', 'CHANGELOG.rst') is None
+
+        xml_only = gitlab_source_manifest_provider(_tracetools_analysis_source_repo(), filepaths=['package.xml'])
+        assert 'CHANGELOG.rst' not in xml_only['ros2trace_analysis'] and 'README.md' not in xml_only['ros2trace_analysis']
+
+    # Tarball release missing package.xml + tarball source root package_path '' & filepaths filtering
+    rel_tar = build_tar_bytes({
+        'genmsg-release-release-melodic-genmsg-0.5.16-1/package.xml': _SAMPLE_TAR_PACKAGE_XML,
+        'genmsg-release-release-melodic-genmsg-0.5.16-1/README.md': '# genmsg release\n',
+    })
+    with patch('rosdistro.manifest_provider.tar.urlopen', side_effect=lambda *a, **kw: mock_http_response(rel_tar)):
+        assert '<version>0.5.16</version>' in tar_manifest_provider('melodic', _genmsg_release_tarball(), 'genmsg')
+        assert tar_manifest_provider('melodic', _genmsg_release_tarball(), 'genmsg', filepath='README.md') == '# genmsg release\n'
+        assert tar_manifest_provider('melodic', _genmsg_release_tarball(), 'genmsg', filepath='CHANGELOG.rst') is None
+        with pytest.raises(RuntimeError, match='Could not find'):
+            tar_manifest_provider('melodic', _genmsg_release_tarball(), 'nonexistent_pkg', filepath='package.xml')
+
+    root_tar = build_tar_bytes({'package.xml': _SAMPLE_TAR_PACKAGE_XML})
+    with patch('rosdistro.manifest_provider.tar.urlopen', side_effect=lambda *a, **kw: mock_http_response(root_tar)):
+        t_rc = tar_source_manifest_provider(_genmsg_source_tarball(), filepaths=['CHANGELOG.rst', 'README.md'])
+        assert t_rc['genmsg']['package_path'] == '' and 'README.md' not in t_rc['genmsg']
+
+
+def test_sanitize():
+    assert '<a>abc</a>' in sanitize_xml('<a>ab<!-- comment -->c</a>')
+    assert '<a><b/><c>ab c</c></a>' in sanitize_xml('<a><b> </b>  <c>  ab  c  </c></a>')
+    assert '<a>français</a>' in sanitize_xml('<a> français  </a>')
+    assert '<a><empty/></a>' in sanitize_xml('<a> <empty> <!-- comment --> </empty> </a>')
+
+
+def test_github_404_no_git_fallback_and_root_rosindex_ignore():
+    repo = _genmsg_release_repo()
+    with patch.object(repo, 'has_remote_tag', return_value=True), \
+            patch('rosdistro.manifest_provider.github._get_url_contents', side_effect=lambda u: (_ for _ in ()).throw(HTTPError(u, 404, 'Not Found', {}, None))):
+        assert rosdistro.manifest_provider.github.github_manifest_provider('melodic', repo, 'genmsg', filepath='README.md') is None
+
+    class FakeDistributionCache:
+        release_resources = {'genmsg': {'package.xml': '<package/>'}}
+
+    dc = FakeDistributionCache()
+    git_mock = MagicMock(side_effect=AssertionError('Should not fall back to git_manifest_provider'))
+    github_calls = []
+
+    def fake_github_mp(_dist, _repo, pkg_name, filepath='package.xml'):
+        github_calls.append((pkg_name, filepath))
+        return None
+
+    cached_mp = CachedManifestProvider(dc, [fake_github_mp, git_mock])
+    assert cached_mp('melodic', repo, 'genmsg', 'README.md') is None
+    assert dc.release_resources['genmsg']['README.md'] is None and len(github_calls) == 1
+    assert cached_mp('melodic', repo, 'genmsg', 'README.md') is None and len(github_calls) == 1
+
+    # Repo-root .rosindex_ignore skips indexing all packages
+    def fake_ignored_url(req):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        if '/commits/' in url:
+            return 'a' * 40
+        if '/git/trees/' in url:
+            return json.dumps({'sha': '1' * 40, 'truncated': False, 'tree': [{'path': '.rosindex_ignore', 'type': 'blob'}, {'path': 'pkg_a/package.xml', 'type': 'blob'}]})
+        return '{}'
+
+    with patch('rosdistro.manifest_provider.github._get_url_contents', side_effect=fake_ignored_url):
+        assert list(rosdistro.manifest_provider.github.github_source_manifest_provider(_genmsg_source_repo()).keys()) == []
+
+
 def test_git_and_tar_nested_package_path_posix(tmp_path):
     roslib_xml = pkg_xml('roslib', '1.14.0', fmt=2)
     repo_dir = init_git_repo(
@@ -235,75 +373,97 @@ def test_temp_git_clone_shallow_fallback_and_single_slash_file_url(tmp_path):
         git_source_manifest_provider(src_repo(url, version='nonexistent-branch', name='ros'))
 
 
-def test_sanitize():
-    assert '<a>abc</a>' in sanitize_xml('<a>ab<!-- comment -->c</a>')
-    assert '<a><b/><c>ab c</c></a>' in sanitize_xml('<a><b> </b>  <c>  ab  c  </c></a>')
+def test_structured_truncation_sanitize_and_provider_caching():
+    doc_185 = '\n'.join(f'Line {i}' for i in range(1, 186)) + '   \n\n'
+    text_100, meta_100 = truncate_doc_with_metadata(doc_185, max_length=100)
+    assert 'Truncated content' not in text_100 and text_100.splitlines() == [f'Line {i}' for i in range(1, 101)]
+    assert meta_100 == {'kept_lines': 100, 'total_lines': 185}
+    assert truncate_doc_with_metadata(doc_185, max_length=0) == ('', {'kept_lines': 0, 'total_lines': 185})
+    assert truncate_doc_with_metadata('', max_length=0) == ('', None)
+    assert truncate_doc_with_metadata(None, max_length=100) == (None, None)
 
-    # This unicode check should be valid.
-    assert '<a>français</a>' in sanitize_xml('<a> français  </a>')
+    doc_40 = '\n'.join(f'Line {i}' for i in range(1, 41))
+    assert truncate_doc_with_metadata(doc_40, max_length=100)[1] is None
+    assert truncate_doc_with_metadata('\n'.join(f'Line {i}' for i in range(1, 101)), max_length=100)[1] is None
+    assert truncate_doc_with_metadata(doc_185, max_length=None)[1] is None
 
-    # subsequent parse calls will collapse empty tags, therefore sanitize should do the same
-    assert '<a><empty/></a>' in sanitize_xml('<a> <empty> <!-- comment --> </empty> </a>')
+    container = {}
+    set_truncation_entry(container, 'README.md', meta_100)
+    assert get_truncation_entry(container, 'README.md') == meta_100
+    set_truncation_entry(container, 'README.md', None)
+    assert '_truncation' not in container
+
+    demo_xml = pkg_xml('demo', fmt=2)
+    rel_repo = ReleaseRepositorySpecification('demo', {
+        'packages': ['demo'], 'tags': {'release': 'release/rolling/{package}/{version}'},
+        'url': 'https://example.com/demo-release.git', 'version': '1.0.0-1',
+    })
+    files_map = {'package.xml': demo_xml, 'README.md': doc_185, 'CHANGELOG.rst': doc_40}
+    empty_dist = {'type': 'distribution', 'version': 2, 'repositories': {}}
+
+    cache = DistributionCache('rolling', distribution_file_data=empty_dist, config=CacheConfig.extended())
+    cached_rel = CachedManifestProvider(cache, [MemoryProvider(files_map)])
+    assert cached_rel('rolling', rel_repo, 'demo', 'README.md') == text_100
+    assert cached_rel('rolling', rel_repo, 'demo', 'CHANGELOG.rst') == doc_40
+    assert cached_rel('rolling', rel_repo, 'demo', 'MISSING.md') is None
+    assert cache.release_resources['demo']['_truncation'] == {'README.md': meta_100}
+    assert cached_rel('rolling', rel_repo, 'demo', 'README.md') == text_100
+    assert cache.release_resources['demo']['_truncation'] == {'README.md': meta_100}
+
+    cache_batched = DistributionCache('rolling', distribution_file_data=empty_dist, config=CacheConfig.extended())
+    provider_batch = MemoryProvider(files_map)
+    cached_batch = CachedManifestProvider(cache_batched, [provider_batch])
+    res_batch = cached_batch.fetch_many('rolling', rel_repo, 'demo', ('package.xml', 'README.md', 'CHANGELOG.rst', 'NOTES.md'))
+    assert res_batch['README.md'] == text_100 and res_batch['CHANGELOG.rst'] == doc_40 and res_batch['NOTES.md'] is None
+    assert cache_batched.release_resources['demo']['_truncation'] == {'README.md': meta_100}
+    reads_after_cold = len(provider_batch.read_paths)
+    assert cached_batch.fetch_many('rolling', rel_repo, 'demo', ('package.xml', 'README.md', 'CHANGELOG.rst'))['README.md'] == text_100
+    assert len(provider_batch.read_paths) == reads_after_cold
+
+    demo_src = src_repo('https://example.com/demo.git', name='demo_repo')
+    raw_rc = make_source_repo_cache(ref='deadbeef', stars=7, readme=doc_185, contributing=doc_40)
+    raw_rc.add('demo', '', demo_xml, 'package.xml')
+    raw_rc.add('demo', '', doc_185, 'README.md')
+    raw_rc.add('demo', '', doc_40, 'CHANGELOG.rst')
+    src_calls = []
+
+    def fake_src_mp(repo, filepaths=None, metadata=None):
+        src_calls.append(repo.name)
+        return raw_rc
+
+    rc1 = CachedSourceManifestProvider(cache_batched, [fake_src_mp])(demo_src)
+    assert src_calls == ['demo_repo']
+    assert rc1.get_metadata_truncation('readme') == meta_100 and rc1.get_metadata_truncation('contributing') is None
+    assert rc1.get_resource_truncation('demo', 'README.md') == meta_100 and rc1.get_resource_truncation('demo', 'CHANGELOG.rst') is None
+    assert 'truncation' not in rc1.get_all_metadata() and '_truncation' not in rc1.get_all_metadata()
+
+    rc2 = CachedSourceManifestProvider(cache_batched, [fake_src_mp])(demo_src)
+    assert src_calls == ['demo_repo'] and rc2.get_metadata_truncation('readme') == meta_100 and rc2.get_resource_truncation('demo', 'README.md') == meta_100
 
 
 def _genmsg_release_repo():
-    return ReleaseRepositorySpecification('genmsg', {
-        'url': 'https://github.com/ros-gbp/genmsg-release.git',
-        'tags': {'release': 'release/melodic/{package}/{version}'},
-        'version': '0.5.11-0'
-    })
+    return ReleaseRepositorySpecification('genmsg', {'url': 'https://github.com/ros-gbp/genmsg-release.git', 'tags': {'release': 'release/melodic/{package}/{version}'}, 'version': '0.5.11-0'})
 
 
 def _genmsg_release_tarball():
-    return ReleaseRepositorySpecification('genmsg', {
-        'url': 'https://github.com/ros-gbp/genmsg-release/archive/release/melodic/genmsg/0.5.16-1.tar.gz',
-        'tags': {'release': '{package}-release-release-melodic-{package}-{version}'},
-        'version': '0.5.16-1',
-        'type': 'tar'
-    })
+    return ReleaseRepositorySpecification('genmsg', {'url': 'https://github.com/ros-gbp/genmsg-release/archive/release/melodic/genmsg/0.5.16-1.tar.gz', 'tags': {'release': '{package}-release-release-melodic-{package}-{version}'}, 'version': '0.5.16-1', 'type': 'tar'})
 
 
 def _genmsg_source_repo():
-    return SourceRepositorySpecification('genmsg', {
-        'url': 'https://github.com/ros/genmsg.git',
-        'version': '0.5.11'
-    })
+    return SourceRepositorySpecification('genmsg', {'url': 'https://github.com/ros/genmsg.git', 'version': '0.5.11'})
 
 
 def _genmsg_source_tarball():
-    return SourceRepositorySpecification('genmsg', {
-        'url': 'https://github.com/ros/genmsg/archive/0.5.16.tar.gz',
-        'type': 'tar'
-    })
-
-
-def _ros_source_repo():
-    return SourceRepositorySpecification('ros', {
-        'url': 'https://github.com/ros/ros.git',
-        'version': 'kinetic-devel'
-    })
+    return SourceRepositorySpecification('genmsg', {'url': 'https://github.com/ros/genmsg/archive/0.5.16.tar.gz', 'type': 'tar'})
 
 
 def _rospeex_release_repo():
-    return ReleaseRepositorySpecification('rospeex', {
-        'packages': ['rospeex', 'rospeex_msgs'],
-        'tags': {'release': 'release/indigo/{package}/{version}'},
-        'url': 'https://bitbucket.org/rospeex/rospeex-release.git',
-        'version': '2.14.7-0'
-    })
+    return ReleaseRepositorySpecification('rospeex', {'packages': ['rospeex', 'rospeex_msgs'], 'tags': {'release': 'release/indigo/{package}/{version}'}, 'url': 'https://bitbucket.org/rospeex/rospeex-release.git', 'version': '2.14.7-0'})
 
 
 def _tracetools_analysis_release_repo():
-    return ReleaseRepositorySpecification('tracetools_analysis', {
-        'packages': ['ros2trace_analysis', 'tracetools_analysis'],
-        'tags': {'release': 'release/foxy/{package}/{version}'},
-        'url': 'https://gitlab.com/ros-tracing/tracetools_analysis-release.git',
-        'version': '1.0.3-1'
-    })
+    return ReleaseRepositorySpecification('tracetools_analysis', {'packages': ['ros2trace_analysis', 'tracetools_analysis'], 'tags': {'release': 'release/foxy/{package}/{version}'}, 'url': 'https://gitlab.com/ros-tracing/tracetools_analysis-release.git', 'version': '1.0.3-1'})
 
 
 def _tracetools_analysis_source_repo():
-    return SourceRepositorySpecification('tracetools_analysis', {
-        'url': 'https://gitlab.com/ros-tracing/tracetools_analysis.git',
-        'version': '1.0.3'
-    })
+    return SourceRepositorySpecification('tracetools_analysis', {'url': 'https://gitlab.com/ros-tracing/tracetools_analysis.git', 'version': '1.0.3'})

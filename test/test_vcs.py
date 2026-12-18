@@ -8,7 +8,12 @@ import threading
 from unittest.mock import patch
 
 from rosdistro.common import rmtree
+from rosdistro.distribution import Distribution
+from rosdistro.distribution_cache import DistributionCache
+from rosdistro.manifest_provider.cache import CachedManifestProvider, CachedSourceManifestProvider
+from rosdistro.release_repository_specification import ReleaseRepositorySpecification
 from rosdistro.repository_specification import RepositorySpecification
+from rosdistro.source_repository_specification import SourceRepositorySpecification
 import pytest
 
 from rosdistro.vcs import (
@@ -140,6 +145,148 @@ def test_repository_specification_remote_refs_auth_failure():
             assert url in str(e)
             assert 'Could not git ls-remote repository' in str(e)
             assert len(str(e)) > len('Could not git ls-remote repository "%s"' % url)
+
+
+def test_cached_manifest_provider_logs_private_repo_failure():
+    with _auth_challenge_git_server():
+        dist_file_data = {
+            'type': 'distribution',
+            'version': 2,
+            'repositories': {
+                'fmi_adapter': {
+                    'release': {
+                        'url': 'https://github.com/boschresearch/fmi_adapter_ros2-release.git',
+                        'version': '2.1.2-1',
+                        'tags': {'release': 'release/rolling/{package}/{version}'},
+                    }
+                }
+            }
+        }
+        cache = DistributionCache('rolling', distribution_file_data=dist_file_data)
+        provider = CachedManifestProvider(cache, Distribution.default_manifest_providers)
+        repo = ReleaseRepositorySpecification('fmi_adapter', {
+            'url': 'https://github.com/boschresearch/fmi_adapter_ros2-release.git',
+            'version': '2.1.2-1',
+            'tags': {'release': 'release/rolling/{package}/{version}'},
+        })
+
+        with _capture_logs() as records:
+            pkg_xml = provider('rolling', repo, 'fmi_adapter')
+
+        assert pkg_xml is None
+        error_msgs = [r.getMessage() for r in records if r.levelno == logging.ERROR]
+        assert len(error_msgs) == 1
+        assert 'Failed to fetch package.xml for package "fmi_adapter"' in error_msgs[0]
+        assert 'fmi_adapter_ros2-release.git' in error_msgs[0]
+        assert 'github_manifest_provider()' in error_msgs[0]
+        # Auth denial on ls-remote is permanent, so git_manifest_provider clone fallback is skipped
+        assert 'git_manifest_provider()' not in error_msgs[0]
+        assert 'gitlab_manifest_provider()' not in error_msgs[0]
+        assert 'tar_manifest_provider()' not in error_msgs[0]
+        assert 'fmi_adapter' in cache.failed_release_packages
+        assert cache.failed_release_packages['fmi_adapter']['permanent'] is True
+
+
+def test_cached_source_manifest_provider_logs_private_repo_failure():
+    with _auth_challenge_git_server() as port:
+        url = 'http://127.0.0.1:%d/boschresearch/fmi_adapter_ros2.git' % port
+        dist_file_data = {
+            'type': 'distribution',
+            'version': 2,
+            'repositories': {
+                'fmi_adapter': {
+                    'source': {
+                        'type': 'git',
+                        'url': url,
+                        'version': 'main',
+                    }
+                }
+            }
+        }
+        cache = DistributionCache('rolling', distribution_file_data=dist_file_data)
+        provider = CachedSourceManifestProvider(cache, Distribution.default_source_manifest_providers)
+        repo = SourceRepositorySpecification('fmi_adapter', {
+            'type': 'git',
+            'url': url,
+            'version': 'main',
+        })
+
+        with _capture_logs() as records:
+            repo_cache = provider(repo)
+
+        assert repo_cache is None
+        error_msgs = [r.getMessage() for r in records if r.levelno == logging.ERROR]
+        assert len(error_msgs) == 1
+        assert 'Failed to fetch source package.xml files for repo "fmi_adapter"' in error_msgs[0]
+        assert url in error_msgs[0]
+        assert 'git_source_manifest_provider()' in error_msgs[0]
+
+
+def test_distribution_cache_update_logs_private_source_repo():
+    with _auth_challenge_git_server() as port:
+        url = 'http://127.0.0.1:%d/boschresearch/fmi_adapter_ros2.git' % port
+        dist_file_data = [{
+            'type': 'distribution',
+            'version': 2,
+            'repositories': {
+                'fmi_adapter': {
+                    'source': {
+                        'type': 'git',
+                        'url': url,
+                        'version': 'main',
+                    }
+                }
+            }
+        }]
+        cache_data = {
+            'type': 'cache',
+            'version': 2,
+            'name': 'rolling',
+            'distribution_file': dist_file_data,
+            'release_package_xmls': {},
+            'source_repo_package_xmls': {
+                'fmi_adapter': {
+                    '_ref': '0123456789abcdef0123456789abcdef01234567',
+                    'fmi_adapter': ['', '<package><name>fmi_adapter</name></package>'],
+                }
+            }
+        }
+        cache = DistributionCache('rolling', data=cache_data)
+        with _capture_logs() as records:
+            cache.update_distribution(dist_file_data)
+
+        assert 'fmi_adapter' not in cache.source_repo_package_xmls
+        assert 'fmi_adapter' in cache.failed_source_repos
+        assert cache.failed_source_repos['fmi_adapter']['permanent'] is True
+        warning_msgs = [r.getMessage() for r in records if r.levelno == logging.WARNING]
+        assert len(warning_msgs) == 1
+        assert 'Unable to check hash for branch main of %s' % url in warning_msgs[0]
+
+
+def test_tar_repo_does_not_invoke_git_providers():
+    dist_file_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {}
+    }
+    cache = DistributionCache('melodic', distribution_file_data=dist_file_data)
+    repo = ReleaseRepositorySpecification('genmsg', {
+        'url': 'https://github.com/ros-gbp/genmsg-release/archive/release/melodic/genmsg/0.5.16-1.tar.gz',
+        'tags': {'release': '{package}-release-release-melodic-{package}-{version}'},
+        'version': '0.5.16-1',
+        'type': 'tar',
+    })
+    fake_xml = '<package><name>genmsg</name><version>0.5.16</version></package>'
+    with patch('rosdistro.manifest_provider.tar.tar_manifest_provider', return_value=fake_xml) as mock_tar, \
+            patch.object(Git, 'command') as mock_git_cmd:
+        providers = Distribution.default_manifest_providers[:-1] + [mock_tar]
+        provider = CachedManifestProvider(cache, providers)
+        with _capture_logs() as records:
+            pkg_xml = provider('melodic', repo, 'genmsg')
+
+        assert '<name>genmsg</name>' in pkg_xml
+        mock_git_cmd.assert_not_called()
+        assert records == []
 
 
 @pytest.mark.parametrize("version, required_version, expected", [
