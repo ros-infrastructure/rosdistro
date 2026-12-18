@@ -201,6 +201,404 @@ def _load_remote_cache(index, dist_name, local_path=None):
             raise ext_err
 
 
+def _is_max_lines_projectable(source_max, target_max):
+    return (
+        source_max == target_max
+        or source_max is None
+        or (target_max is not None and target_max < source_max)
+    )
+
+
+def _is_release_resource_compatible(
+    source_config, target_config, pkg_name, repo, filepath, value
+):
+    if not source_config.is_release_resource_enabled(filepath):
+        return False
+    if filepath == 'package.xml':
+        if not isinstance(value, str) or not value:
+            return False
+        try:
+            parsed = parse_package_string(value)
+        except InvalidPackage:
+            return False
+        if parsed.name != pkg_name:
+            return False
+        if not re.match(r'^%s(-[\dA-z~\+\.]+)?$' % re.escape(parsed.version), repo.version):
+            return False
+        return True
+    if value is None or not get_resource_registry().resource_supports_max_lines(filepath):
+        return True
+    if not isinstance(value, str):
+        return False
+    source_max = source_config.get_release_resource_max_lines(filepath)
+    target_max = target_config.get_release_resource_max_lines(filepath)
+    return _is_max_lines_projectable(source_max, target_max)
+
+
+def _copy_release_resource_value(
+    source_config, target_config, filepath, value, existing_truncation=None
+):
+    copied = copy.deepcopy(value)
+    if isinstance(copied, str) and get_resource_registry().resource_supports_max_lines(filepath):
+        source_max = source_config.get_release_resource_max_lines(filepath)
+        target_max = target_config.get_release_resource_max_lines(filepath)
+        trunc_meta = copy.deepcopy(existing_truncation) if existing_truncation is not None else None
+        if target_max is not None and (source_max is None or target_max < source_max):
+            copied, trunc_meta = truncate_doc_with_metadata(
+                copied, max_length=target_max, existing_truncation=trunc_meta
+            )
+        return copied, trunc_meta
+    return copied, None
+
+
+def _is_source_config_compatible(source_config, target_config):
+    registry = get_resource_registry()
+    for res in target_config.enabled_source_resources():
+        if not source_config.is_source_resource_enabled(res):
+            return False
+        if registry.resource_supports_max_lines(res):
+            source_max = source_config.get_source_resource_max_lines(res)
+            target_max = target_config.get_source_resource_max_lines(res)
+            if not _is_max_lines_projectable(source_max, target_max):
+                return False
+    for meta in target_config.enabled_source_metadata():
+        if not source_config.is_source_metadata_enabled(meta):
+            return False
+        if registry.metadata_supports_max_lines(meta):
+            source_max = source_config.get_source_metadata_max_lines(meta)
+            target_max = target_config.get_source_metadata_max_lines(meta)
+            if not _is_max_lines_projectable(source_max, target_max):
+                return False
+    return True
+
+
+def _project_source_repo_cache(source_cache, source_config, target_config, verified_now=False):
+    registry = get_resource_registry()
+    enabled_resources = set(target_config.enabled_source_resources())
+    enabled_metadata = set(target_config.enabled_source_metadata())
+
+    new_data = {'_ref': source_cache.ref()}
+    if verified_now:
+        new_data['_last_update_time'] = format_utc_timestamp()
+    else:
+        last_update = source_cache.last_update_time()
+        if last_update is not None:
+            new_data['_last_update_time'] = format_utc_timestamp(last_update)
+
+    for key, val in source_cache._data.items():
+        if key.startswith('_'):
+            if key in ('_ref', '_last_update_time', TRUNCATION_KEY):
+                continue
+            meta_name = key[1:]
+            effective_meta = registry.companion_to_primary_metadata_key(meta_name)
+            if effective_meta not in enabled_metadata:
+                continue
+            copied_meta = copy.deepcopy(val)
+            trunc_meta = None
+            if registry.metadata_supports_max_lines(meta_name) and isinstance(copied_meta, str):
+                trunc_meta = get_truncation_entry(source_cache._data, key)
+                source_max = source_config.get_source_metadata_max_lines(meta_name)
+                target_max = target_config.get_source_metadata_max_lines(meta_name)
+                if target_max is not None and (source_max is None or target_max < source_max):
+                    copied_meta, trunc_meta = truncate_doc_with_metadata(
+                        copied_meta, max_length=target_max, existing_truncation=trunc_meta
+                    )
+            new_data[key] = copied_meta
+            set_truncation_entry(new_data, key, trunc_meta)
+        elif isinstance(val, dict):
+            pkg_entry = {'package_path': val.get('package_path', '')}
+            for res_key, res_val in val.items():
+                if res_key in ('package_path', TRUNCATION_KEY) or res_key not in enabled_resources:
+                    continue
+                copied_res = copy.deepcopy(res_val)
+                trunc_meta = None
+                if isinstance(copied_res, str) and registry.resource_supports_max_lines(res_key):
+                    trunc_meta = get_truncation_entry(val, res_key)
+                    source_max = source_config.get_source_resource_max_lines(res_key)
+                    target_max = target_config.get_source_resource_max_lines(res_key)
+                    if target_max is not None and (source_max is None or target_max < source_max):
+                        copied_res, trunc_meta = truncate_doc_with_metadata(
+                            copied_res, max_length=target_max, existing_truncation=trunc_meta
+                        )
+                pkg_entry[res_key] = copied_res
+                set_truncation_entry(pkg_entry, res_key, trunc_meta)
+            new_data[key] = pkg_entry
+
+    return SourceRepositoryCache(new_data)
+
+
+class _NeighborCachePool(object):
+    """Manages neighboring DistributionCache instances (already-processed distros and lazily
+    loaded local cache files) and tracks authoritative remote git refs observed during the run.
+
+    Local cache files loaded on demand for future distros are handed over via
+    ``take_local_cache()`` when those distros are subsequently updated, so no distro cache file
+    is loaded from disk more than once per run.
+    """
+
+    def __init__(self, index=None, ignore_local=False, initial_caches=None, cache_dir=None):
+        self._lock = threading.RLock()
+        self._ref_locks = {}
+        self._ignore_local = ignore_local
+        self._processed_order = []
+        self._processed_caches = {}
+        self._pending_local = []
+        self._local_caches = {}
+        self._local_order = []
+        self._attempted_local = set()
+        self._source_url_indexes = {}
+        self.known_remote_refs = {}
+
+        if initial_caches:
+            if isinstance(initial_caches, dict):
+                for d_name, d_cache in initial_caches.items():
+                    if isinstance(d_cache, DistributionCache):
+                        self.add_cache(d_name, d_cache)
+            else:
+                for d_cache in initial_caches:
+                    if isinstance(d_cache, DistributionCache):
+                        self.add_cache(d_cache.distribution_file.name, d_cache)
+
+        if not ignore_local and index is not None and isinstance(getattr(index, 'distributions', None), dict):
+            discovered = []
+            for other_dist in sorted(index.distributions.keys()):
+                candidate = _find_local_cache_file(other_dist, cache_dir=cache_dir)
+                if candidate is not None:
+                    try:
+                        mtime = os.path.getmtime(candidate)
+                    except OSError:
+                        mtime = 0.0
+                    discovered.append((mtime, other_dist, candidate))
+            discovered.sort(key=lambda item: (-item[0], item[1]))
+            self._pending_local = [(d_name, path) for _, d_name, path in discovered]
+
+    def add_cache(self, dist_name, cache):
+        if not isinstance(cache, DistributionCache):
+            return
+        with self._lock:
+            self._processed_caches[dist_name] = cache
+            self._local_caches.pop(dist_name, None)
+            self._source_url_indexes.pop(dist_name, None)
+            if dist_name in self._processed_order:
+                self._processed_order.remove(dist_name)
+            self._processed_order.append(dist_name)
+
+    def take_local_cache(self, dist_name):
+        """Transfer ownership of a local DistributionCache already loaded on demand for a future
+        distro, avoiding re-reading its cache file from disk when it is updated.
+        """
+        with self._lock:
+            self._source_url_indexes.pop(dist_name, None)
+            return self._local_caches.pop(dist_name, None)
+
+    def record_remote_ref(self, url, version, ref_hash):
+        if url and version and ref_hash:
+            with self._lock:
+                self.known_remote_refs[(url, version)] = ref_hash
+
+    def _get_source_url_index(self, dist_name, cache):
+        with self._lock:
+            url_index = self._source_url_indexes.get(dist_name)
+            if url_index is None:
+                url_index = _build_source_url_index(cache, require_nonempty=True, key_by_type=False)
+                self._source_url_indexes[dist_name] = url_index
+            return url_index
+
+    def _iter_neighbors(self, exclude_dist_name):
+        with self._lock:
+            processed = [
+                (d, self._processed_caches[d])
+                for d in reversed(self._processed_order) if d != exclude_dist_name
+            ]
+            seen = {d for d, _ in processed}
+            loaded_local = [
+                (d, self._local_caches[d][0])
+                for d in self._local_order
+                if d != exclude_dist_name and d not in seen and d in self._local_caches
+            ]
+            seen.update(d for d, _ in loaded_local)
+            pending = [(d, p) for d, p in self._pending_local if d != exclude_dist_name and d not in seen]
+
+        for item in processed:
+            yield item
+        for item in loaded_local:
+            yield item
+
+        # Lazily load any remaining local neighbor cache files on disk (at most once per file)
+        for d_name, path in pending:
+            yield_cache = None
+            loaded_dur = None
+            with self._lock:
+                if d_name in self._processed_caches:
+                    yield_cache = self._processed_caches[d_name]
+                elif d_name in self._local_caches:
+                    yield_cache = self._local_caches[d_name][0]
+                elif d_name in self._attempted_local:
+                    continue
+                else:
+                    self._attempted_local.add(d_name)
+                    loaded_cache = None
+                    with trace_span(
+                        'cache:neighbor_load', kind='fetch', resource_type='cache:neighbor_load',
+                        fetch_type='local_file', target=d_name, detail='path=%s' % path,
+                    ) as lspan:
+                        try:
+                            loaded_cache, _ = _load_local_cache_file(d_name, path=path)
+                            if loaded_cache is None:
+                                lspan.status = 'not_found'
+                        except Exception as e:
+                            lspan.status = 'failed'
+                            logger.debug('Failed to load neighboring local cache "%s" from "%s": %s' % (d_name, path, e))
+                    if loaded_cache is not None:
+                        self._local_caches[d_name] = (loaded_cache, path)
+                        self._local_order.append(d_name)
+                        yield_cache = loaded_cache
+                        loaded_dur = lspan.duration_s
+            if loaded_dur is not None:
+                report_fetch(
+                    'cache:neighbor_load', d_name, 'local_file', status='ok',
+                    duration_s=loaded_dur, detail='path=%s' % path, level='top',
+                )
+            if yield_cache is not None:
+                yield d_name, yield_cache
+
+    def find_release_resource(self, exclude_dist_name, pkg_name, repo, filepath, target_config):
+        if repo is None or repo.version is None:
+            return False, None, None, None
+        try:
+            release_tag = repo.get_release_tag(pkg_name)
+        except KeyError:
+            return False, None, None, None
+        with trace_operation('neighbor:lookup', target=pkg_name):
+            for neighbor_dist, neighbor_cache in self._iter_neighbors(exclude_dist_name):
+                pkg_data = (neighbor_cache.release_resources or {}).get(pkg_name)
+                if not isinstance(pkg_data, dict) or filepath not in pkg_data:
+                    continue
+                dist_file = neighbor_cache.distribution_file
+                n_pkg = dist_file.release_packages.get(pkg_name)
+                if n_pkg is None:
+                    continue
+                n_repo_entry = dist_file.repositories.get(n_pkg.repository_name)
+                if n_repo_entry is None or n_repo_entry.release_repository is None:
+                    continue
+                n_repo = n_repo_entry.release_repository
+                if (
+                    n_repo.version is None
+                    or pkg_data.get('version') != n_repo.version
+                    or n_repo.type != repo.type
+                    or n_repo.url != repo.url
+                    or n_repo.version != repo.version
+                ):
+                    continue
+                try:
+                    if n_repo.get_release_tag(pkg_name) != release_tag:
+                        continue
+                except KeyError:
+                    continue
+                val = pkg_data[filepath]
+                if not _is_release_resource_compatible(
+                    neighbor_cache.config, target_config, pkg_name, repo, filepath, val
+                ):
+                    continue
+                existing_trunc = get_truncation_entry(pkg_data, filepath)
+                copied, trunc_meta = _copy_release_resource_value(
+                    neighbor_cache.config, target_config, filepath, val,
+                    existing_truncation=existing_trunc,
+                )
+                return True, copied, neighbor_dist, trunc_meta
+        return False, None, None, None
+
+    def find_source_repo_cache(self, exclude_dist_name, target_repo, target_config):
+        if target_repo is None or not target_repo.url:
+            return None, None
+        if target_repo.type == 'git' and not target_repo.version:
+            return None, None
+
+        with trace_operation('neighbor:lookup', target=target_repo.name):
+            now = datetime.datetime.now()
+            ref_key = (target_repo.url, target_repo.version)
+
+            expected_sha = None
+            ls_remote_failed = False
+            if target_repo.type == 'git':
+                if ref_is_hash(target_repo.version):
+                    expected_sha = target_repo.version
+                else:
+                    with self._lock:
+                        if ref_key in self.known_remote_refs:
+                            expected_sha = self.known_remote_refs[ref_key]
+                            if expected_sha is None:
+                                ls_remote_failed = True
+
+            min_update_delta = target_config.min_update_delta
+
+            expired_git_candidates = []
+            compatible_neighbors = []
+
+            for neighbor_dist, neighbor_cache in self._iter_neighbors(exclude_dist_name):
+                if not _is_source_config_compatible(neighbor_cache.config, target_config):
+                    continue
+                url_entries = self._get_source_url_index(neighbor_dist, neighbor_cache).get(target_repo.url, ())
+                if not url_entries:
+                    continue
+                compatible_neighbors.append((neighbor_dist, neighbor_cache, url_entries))
+
+                if expected_sha is not None:
+                    for _, n_repo, repo_cache in url_entries:
+                        if n_repo.type != 'git' or repo_cache.ref() != expected_sha:
+                            continue
+                        if not _is_source_entry_complete(repo_cache, target_config):
+                            continue
+                        verified_now = not ref_is_hash(target_repo.version)
+                        copied = _project_source_repo_cache(
+                            repo_cache, neighbor_cache.config, target_config, verified_now=verified_now
+                        )
+                        return copied, neighbor_dist
+                    continue
+
+                if ls_remote_failed:
+                    continue
+
+                for _, n_repo, repo_cache in url_entries:
+                    if n_repo.type != target_repo.type or n_repo.version != target_repo.version:
+                        continue
+                    if not _is_source_entry_complete(repo_cache, target_config):
+                        continue
+                    last_update_time = repo_cache.last_update_time()
+                    if min_update_delta > 0 and last_update_time is not None:
+                        if _age_seconds(last_update_time, now=now) < min_update_delta:
+                            copied = _project_source_repo_cache(
+                                repo_cache, neighbor_cache.config, target_config, verified_now=False
+                            )
+                            return copied, neighbor_dist
+                    if target_repo.type == 'git' and isinstance(repo_cache.ref(), str) and repo_cache.ref():
+                        expired_git_candidates.append((neighbor_dist, neighbor_cache, repo_cache))
+
+            if expected_sha is None and not ls_remote_failed and expired_git_candidates:
+                with self._lock:
+                    ref_lock = self._ref_locks.setdefault(ref_key, threading.Lock())
+                with ref_lock:
+                    with self._lock:
+                        already_known = ref_key in self.known_remote_refs
+                        remote_hash = self.known_remote_refs.get(ref_key)
+                    if not already_known:
+                        remote_hash, _ = resolve_git_remote_ref(target_repo.url, target_repo.version)
+                        with self._lock:
+                            self.known_remote_refs[ref_key] = remote_hash
+                if remote_hash is not None:
+                    for neighbor_dist, neighbor_cache, url_entries in compatible_neighbors:
+                        for _, n_repo, repo_cache in url_entries:
+                            if n_repo.type != 'git' or repo_cache.ref() != remote_hash:
+                                continue
+                            if not _is_source_entry_complete(repo_cache, target_config):
+                                continue
+                            copied = _project_source_repo_cache(
+                                repo_cache, neighbor_cache.config, target_config, verified_now=True
+                            )
+                            return copied, neighbor_dist
+
+        return None, None
+
 
 def _get_last_provider_fetch_info(dist, attr_name):
     providers = getattr(dist, attr_name, None)
@@ -566,7 +964,10 @@ def generate_distribution_caches(
             if not dist_names:
                 dist_names = sorted(index.distributions.keys())
 
-            neighbor_pool = None
+            neighbor_pool = (
+                None if (preclean or cache_only)
+                else _NeighborCachePool(index=index, ignore_local=ignore_local, cache_dir=output_dir)
+            )
 
             errors = []
             caches = {}
@@ -852,7 +1253,15 @@ def _generate_distribution_cache_impl(
         failure_retry_delta=failure_retry_delta,
         permanent_failure_retry_delta=permanent_failure_retry_delta,
     )
-    neighbor_pool = None
+    if preclean or cache_only:
+        neighbor_pool = None
+    elif isinstance(neighbor_caches, _NeighborCachePool):
+        neighbor_pool = neighbor_caches
+    else:
+        neighbor_pool = _NeighborCachePool(
+            index=index, ignore_local=ignore_local, initial_caches=neighbor_caches,
+            cache_dir=cache_dir,
+        )
 
     get_cached_kwargs = {}
     if cache_dir not in (None, '', '.'):
