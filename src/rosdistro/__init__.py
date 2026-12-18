@@ -89,7 +89,17 @@ from .fetch_reporter import (  # noqa
     get_provider_name,
     use_reporter,
 )
-from .distribution_cache import DistributionCache  # noqa
+from .distribution_cache import (  # noqa
+    CacheConfig,
+    DEFAULT_EXTENDED_CONFIG,
+    DistributionCache,
+    MINIMAL_CACHE_CONFIG,
+    ResourceNotCrawledError,
+    compress_gzip,
+    decompress_gzip,
+    load_cache_data,
+    load_cache_yaml,
+)
 from .distribution_file import DistributionFile  # noqa
 from .distribution_file import create_distribution_file  # noqa
 from .external.appdirs import site_config_dir, user_config_dir  # noqa
