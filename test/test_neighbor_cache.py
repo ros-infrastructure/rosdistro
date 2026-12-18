@@ -539,3 +539,439 @@ def test_release_strict_rejections_and_max_lines_projection(tmp_path, monkeypatc
     assert caches_none['distro_b'].source_repo_resources['shared_repo'].get_resource_truncation('shared_pkg', 'README.md') == {
         'kept_lines': 5, 'total_lines': 14,
     }
+
+
+# ---------------------------------------------------------------------------
+# 4. Git verification, pinned hashes, branches, known_remote_refs, and TTL
+# ---------------------------------------------------------------------------
+
+def test_git_neighbor_ls_remote_pinned_branch_known_refs_and_ttl(tmp_path, monkeypatch):
+    old_sha, new_sha = 'a' * 40, 'f' * 40
+    expired = datetime.datetime.now() - datetime.timedelta(hours=3)
+
+    # 1. Expired git neighbors: unchanged verified via ls-remote & TTL refreshed; moved refetched
+    sub1 = tmp_path / 'exp'
+    sub1.mkdir()
+    monkeypatch.chdir(sub1)
+    repos1 = {
+        'unchanged_repo': _shared_repo_stanza(pkg_name='pkg_unchanged', source_url='https://github.com/org/unchanged.git'),
+        'moved_repo': _shared_repo_stanza(pkg_name='pkg_moved', source_url='https://github.com/org/moved.git'),
+    }
+    idx1 = write_index_and_distros(sub1, {'distro_a': repos1, 'distro_b': repos1})
+    _make_neighbor(
+        'distro_a', repos1,
+        release={p: _rel_entry(p) for p in ('pkg_unchanged', 'pkg_moved')},
+        source={
+            'unchanged_repo': _src_cache(old_sha, pkg_name='pkg_unchanged', last_update_time=expired),
+            'moved_repo': _src_cache(old_sha, pkg_name='pkg_moved', last_update_time=expired),
+        },
+        write_dir=sub1,
+    )
+
+    def _ls_remote(*args, **kwargs):
+        if args == ('ls-remote', 'https://github.com/org/unchanged.git', 'main'):
+            return {'returncode': 0, 'output': f'{old_sha}\trefs/heads/main'}
+        if args == ('ls-remote', 'https://github.com/org/moved.git', 'main'):
+            return {'returncode': 0, 'output': f'{new_sha}\trefs/heads/main'}
+        raise AssertionError(f'Unexpected git command: {args}')
+
+    c1, r1, s1, _ = _run_caches(
+        idx1, source_map={('git', 'https://github.com/org/moved.git', 'main'): _src_cache(new_sha, pkg_name='pkg_moved', readme='# Updated!')},
+        git_side_effect=_ls_remote, dist_names=['distro_b'], preclean=False, config='extended',
+    )
+    assert r1 == [] and [c[0] for c in s1] == ['moved_repo']
+    unch = c1['distro_b'].source_repo_resources['unchanged_repo']
+    assert unch.ref() == old_sha
+    assert (datetime.datetime.now(datetime.timezone.utc) - unch.last_update_time()).total_seconds() < 60
+    assert c1['distro_b'].source_repo_resources['moved_repo'].ref() == new_sha
+    assert c1['distro_b'].source_repo_resources['moved_repo']['pkg_moved']['README.md'] == '# Updated!'
+
+    # 2. Pinned 40-char commit hash copies from expired branch neighbor without network or ls-remote
+    sub2 = tmp_path / 'pinned'
+    sub2.mkdir()
+    monkeypatch.chdir(sub2)
+    pinned_sha = '1234567890abcdef' * 2 + '12345678'
+    ra2 = {'repo_a': _shared_repo_stanza(source_version='main')}
+    rb2 = {'repo_b_renamed': _shared_repo_stanza(source_version=pinned_sha)}
+    idx2 = write_index_and_distros(sub2, {'distro_a': ra2, 'distro_b': rb2})
+    _make_neighbor(
+        'distro_a', ra2,
+        release={'shared_pkg': _rel_entry()},
+        source={'repo_a': _src_cache(pinned_sha, last_update_time=datetime.datetime.now() - datetime.timedelta(days=30))},
+        write_dir=sub2,
+    )
+    c2, r2, s2, git2 = _run_caches(idx2, dist_names=['distro_b'], preclean=False, config='extended')
+    assert r2 == [] and s2 == []
+    git2.return_value.command.assert_not_called()
+    assert c2['distro_b'].source_repo_resources['repo_b_renamed'].ref() == pinned_sha
+    assert c2['distro_b'].distribution_file.source_packages['shared_pkg'].repository_name == 'repo_b_renamed'
+
+    # 3. Different branch not copied unless ls-remote proves commit hash matches
+    sub3 = tmp_path / 'branch'
+    sub3.mkdir()
+    monkeypatch.chdir(sub3)
+    sha_a, sha_b = 'a' * 40, 'b' * 40
+    ra3 = {'shared_repo': _shared_repo_stanza(source_version='humble')}
+    rb3 = {'shared_repo': _shared_repo_stanza(source_version='jazzy')}
+    idx3 = write_index_and_distros(sub3, {'distro_a': ra3, 'distro_b': rb3})
+    _make_neighbor(
+        'distro_a', ra3,
+        release={'shared_pkg': _rel_entry()},
+        source={'shared_repo': _src_cache(sha_a, readme='# Humble branch', last_update_time=datetime.datetime.now())},
+        write_dir=sub3,
+    )
+    c3a, _, s3a, git3a = _run_caches(
+        idx3, source_map={('git', _SRC_URL, 'jazzy'): _src_cache(sha_b, readme='# Jazzy branch')},
+        dist_names=['distro_b'], preclean=False, config='extended',
+    )
+    assert len(s3a) == 1
+    git3a.return_value.command.assert_not_called()
+    assert c3a['distro_b'].source_repo_resources['shared_repo'].ref() == sha_b
+
+    _make_neighbor(
+        'distro_b', rb3,
+        release={'shared_pkg': _rel_entry()},
+        source={'shared_repo': _src_cache('0' * 40, last_update_time=expired)},
+        write_dir=sub3,
+    )
+    c3b, _, s3b, git3b = _run_caches(
+        idx3, git_return={'returncode': 0, 'output': f'{sha_a}\trefs/heads/jazzy'},
+        dist_names=['distro_b'], preclean=False, config='extended',
+    )
+    git3b.return_value.command.assert_called_once_with('ls-remote', _SRC_URL, 'jazzy')
+    assert s3b == [] and c3b['distro_b'].source_repo_resources['shared_repo'].ref() == sha_a
+
+    # 4. known_remote_refs blocks copying a stale TTL-fresh neighbor AND avoids duplicate ls-remote across distros
+    sub4 = tmp_path / 'known_refs'
+    sub4.mkdir()
+    monkeypatch.chdir(sub4)
+    repos4 = {'shared_repo': _shared_repo_stanza()}
+    idx4 = write_index_and_distros(sub4, {'distro_a': repos4, 'distro_b': repos4})
+    _make_neighbor(
+        'distro_a', repos4,
+        release={'shared_pkg': _rel_entry()},
+        source={'shared_repo': _src_cache(old_sha, last_update_time=datetime.datetime.now() - datetime.timedelta(minutes=5))},
+        write_dir=sub4,
+    )
+    _make_neighbor(
+        'distro_b', repos4,
+        release={'shared_pkg': _rel_entry()},
+        source={'shared_repo': _src_cache(old_sha, last_update_time=expired)},
+        write_dir=sub4,
+    )
+    c4, _, s4, _ = _run_caches(
+        idx4, source_map={('git', _SRC_URL, 'main'): _src_cache(new_sha, readme='# New Commit Content')},
+        git_return={'returncode': 0, 'output': f'{new_sha}\trefs/heads/main'},
+        dist_names=['distro_b'], preclean=False, config='extended',
+    )
+    assert len(s4) == 1
+    assert c4['distro_b'].source_repo_resources['shared_repo'].ref() == new_sha
+    assert c4['distro_b'].source_repo_resources['shared_repo']['shared_pkg']['README.md'] == '# New Commit Content'
+
+    # Both distros expired -> single ls-remote & single crawl shared across distro_a and distro_b
+    for d in ('distro_a', 'distro_b'):
+        _make_neighbor(
+            d, repos4,
+            release={'shared_pkg': _rel_entry()},
+            source={'shared_repo': _src_cache(old_sha, last_update_time=expired)},
+            write_dir=sub4,
+        )
+    c4b, _, s4b, git4b = _run_caches(
+        idx4, source_map={('git', _SRC_URL, 'main'): _src_cache(new_sha, readme='# New Content')},
+        git_return={'returncode': 0, 'output': f'{new_sha}\trefs/heads/main'},
+        dist_names=['distro_a', 'distro_b'], preclean=False, config='extended',
+    )
+    git4b.return_value.command.assert_called_once_with('ls-remote', _SRC_URL, 'main')
+    assert len(s4b) == 1
+    assert c4b['distro_a'].source_repo_resources['shared_repo'].ref() == new_sha
+    assert c4b['distro_b'].source_repo_resources['shared_repo'].ref() == new_sha
+
+    # 5. Prefers fresh neighbor over expired neighbor regardless of order; min_update_delta=0 forces ls-remote
+    sub5 = tmp_path / 'ttl_order'
+    sub5.mkdir()
+    monkeypatch.chdir(sub5)
+    idx5 = write_index_and_distros(sub5, {'old_dist': repos4, 'fresh_dist': repos4, 'target_dist': repos4})
+    index5 = get_index(path_to_url(idx5))
+    old_n = _make_neighbor(
+        'old_dist', repos4, release={'shared_pkg': _rel_entry()},
+        source={'shared_repo': _src_cache('1' * 40, last_update_time=datetime.datetime.now() - datetime.timedelta(hours=5))},
+    )
+    fresh_n = _make_neighbor(
+        'fresh_dist', repos4, release={'shared_pkg': _rel_entry()},
+        source={'shared_repo': _src_cache('2' * 40, last_update_time=datetime.datetime.now() - datetime.timedelta(minutes=5))},
+    )
+    c5, r5, s5, git5 = _run_single(
+        index5, 'target_dist', preclean=False, ignore_local=True, config='extended',
+        neighbor_caches={'fresh_dist': fresh_n, 'old_dist': old_n},
+    )
+    assert r5 == [] and s5 == []
+    git5.return_value.command.assert_not_called()
+    assert c5.source_repo_resources['shared_repo'].ref() == '2' * 40
+
+    cfg_zero = CacheConfig.extended().to_dict()
+    cfg_zero['min_update_delta'] = 0
+    c5z, r5z, s5z, git5z = _run_single(
+        index5, 'target_dist',
+        git_return={'returncode': 0, 'output': '%s\trefs/heads/main' % ('2' * 40)},
+        preclean=False, ignore_local=True, config=cfg_zero,
+        neighbor_caches={'fresh_dist': fresh_n},
+    )
+    git5z.return_value.command.assert_called_once_with('ls-remote', _SRC_URL, 'main')
+    assert r5z == [] and s5z == [] and c5z.source_repo_resources['shared_repo'].ref() == '2' * 40
+
+
+# ---------------------------------------------------------------------------
+# 5. Source config projection, max_lines, doc fallback, tar, and definitions
+# ---------------------------------------------------------------------------
+
+def test_source_config_projection_max_lines_tar_doc_and_definitions(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sha = 'c' * 40
+    repos = {'shared_repo': _shared_repo_stanza()}
+    index_path = write_index_and_distros(tmp_path, {'distro_a': repos, 'distro_b': repos})
+    index = get_index(path_to_url(index_path))
+
+    # 1. Superset neighbor projected to subset target; subset & incomplete neighbors rejected by extended target
+    ext_n = _make_neighbor(
+        'distro_a', repos,
+        release={'shared_pkg': _rel_entry(readme='# Release README', changelog='Release Changelog')},
+        source={'shared_repo': _src_cache(sha, tags=['ros2'], last_update_time=datetime.datetime.now())},
+    )
+    subset_cfg = CacheConfig({
+        'release_package_resources': {'package.xml': True},
+        'source_package_resources': {'package.xml': True, 'README.md': True},
+        'source_repo_metadata': {'stars': True},
+    })
+    cache_sub, r_sub, s_sub, _ = _run_single(
+        index, 'distro_b', preclean=False, ignore_local=True, config=subset_cfg, neighbor_caches={'distro_a': ext_n},
+    )
+    assert r_sub == [] and s_sub == []
+    assert set(cache_sub.release_resources['shared_pkg'].keys()) == {'version', 'package.xml'}
+    src_b = cache_sub.source_repo_resources['shared_repo']
+    assert src_b.get_metadata('stars') == 42 and src_b.get_metadata('description') is None
+    for stripped in ('_description', '_tags', '_contributing', '_readme'):
+        assert stripped not in src_b._data
+    assert set(src_b['shared_pkg'].keys()) == {'package_path', 'package.xml', 'README.md'}
+
+    refetch_src = {('git', _SRC_URL, 'main'): _src_cache(sha, readme='# Re-crawled extended')}
+    refetch_rel = {('git', _REL_URL, _REL_TAG, 'README.md'): '# Re-fetched release README'}
+    cache_ext, r_ext, s_ext, _ = _run_single(
+        index, 'distro_b', refetch_rel, refetch_src,
+        preclean=False, ignore_local=True, config='extended', neighbor_caches={'distro_a': cache_sub},
+    )
+    assert {(c[3], c[4]) for c in r_ext} == {('shared_pkg', 'README.md'), ('shared_pkg', 'CHANGELOG.rst')}
+    assert len(s_ext) == 1
+    assert cache_ext.source_repo_resources['shared_repo']['shared_pkg']['README.md'] == '# Re-crawled extended'
+
+    # Incomplete neighbor (missing assets despite claiming extended config) rejected
+    incomp_n = _make_neighbor(
+        'distro_a', repos,
+        release={'shared_pkg': copy.deepcopy(ext_n.release_resources['shared_pkg'])},
+        source={'shared_repo': _src_cache(sha, include_assets=False, last_update_time=datetime.datetime.now())},
+    )
+    _, _, s_inc, _ = _run_single(
+        index, 'distro_b', source_map=refetch_src,
+        preclean=False, ignore_local=True, config='extended', neighbor_caches={'distro_a': incomp_n},
+    )
+    assert len(s_inc) == 1
+
+    # 2. Source package README max_lines: upsize (50->100, 100->None) rejected; downsize (100->50) projected
+    long_readme = '\n'.join(f'Line {i}' for i in range(1, 121))
+    pkg_src_map = {('git', _SRC_URL, 'main'): _bare_src_cache(sha, readme=long_readme)}
+    for n_max, t_max, expect_calls in ((50, 100, 1), (100, None, 1), (100, 50, 0)):
+        t_text, t_meta = truncate_doc_with_metadata(long_readme, n_max)
+        rc = _bare_src_cache(sha, readme=t_text, last_update_time=datetime.datetime.now())
+        rc.set_resource_truncation('shared_pkg', 'README.md', t_meta)
+        n = _make_neighbor(
+            'distro_a', repos,
+            config=CacheConfig({'source_package_resources': {'package.xml': True, 'README.md': {'max_lines': n_max}}}),
+            release={'shared_pkg': _rel_entry(include_docs=False)},
+            source={'shared_repo': rc},
+        )
+        cb, _, sc, _ = _run_single(
+            index, 'distro_b', source_map=pkg_src_map, preclean=False, ignore_local=True,
+            config=CacheConfig({'source_package_resources': {'package.xml': True, 'README.md': {'max_lines': t_max}}}),
+            neighbor_caches={'distro_a': n},
+        )
+        assert len(sc) == expect_calls
+        got_rc = cb.source_repo_resources['shared_repo']
+        assert got_rc['shared_pkg']['README.md'] == truncate_doc_with_metadata(long_readme, t_max)[0]
+        if expect_calls == 0:
+            assert got_rc.get_resource_truncation('shared_pkg', 'README.md') == {'kept_lines': 50, 'total_lines': 120}
+
+    # 3. Source metadata max_lines: downsize (100->50) projects preserving total_lines; upsize (100->150/None, 50->100) rejected
+    long_root = '\n'.join(f'Readme {i}' for i in range(1, 186))
+    long_contrib = '\n'.join(f'Contrib {i}' for i in range(1, 161))
+    t_r, m_r = truncate_doc_with_metadata(long_root, 100)
+    t_c, m_c = truncate_doc_with_metadata(long_contrib, 100)
+    meta_rc = _bare_src_cache(sha, root_readme=t_r, contributing=t_c, last_update_time=datetime.datetime.now())
+    meta_rc.set_metadata_truncation('readme', m_r)
+    meta_rc.set_metadata_truncation('contributing', m_c)
+    meta_n = _make_neighbor(
+        'distro_a', repos,
+        config=CacheConfig({
+            'source_package_resources': {'package.xml': True},
+            'source_repo_metadata': {
+                'readme': {'enabled': True, 'max_lines': 100},
+                'contributing': {'enabled': True, 'max_lines': 100},
+            },
+        }),
+        release={'shared_pkg': _rel_entry(include_docs=False)},
+        source={'shared_repo': meta_rc},
+    )
+    meta_src_map = {('git', _SRC_URL, 'main'): _bare_src_cache(sha, root_readme=long_root, contributing=long_contrib)}
+    for t_max, expect_calls in ((50, 0), (150, 1), (None, 1)):
+        cb, _, sc, _ = _run_single(
+            index, 'distro_b', source_map=meta_src_map, preclean=False, ignore_local=True,
+            config={
+                'source_package_resources': {'package.xml': True},
+                'source_repo_metadata': {
+                    'readme': {'enabled': True, 'max_lines': t_max},
+                    'contributing': {'enabled': True, 'max_lines': t_max},
+                },
+            },
+            neighbor_caches={'distro_a': meta_n},
+        )
+        assert len(sc) == expect_calls
+        rc_out = cb.source_repo_resources['shared_repo']
+        if t_max == 50:
+            assert rc_out.get_metadata('readme').splitlines() == [f'Readme {i}' for i in range(1, 51)]
+            assert rc_out.get_metadata('contributing').splitlines() == [f'Contrib {i}' for i in range(1, 51)]
+            assert rc_out.get_metadata_truncation('readme') == {'kept_lines': 50, 'total_lines': 185}
+            assert rc_out.get_metadata_truncation('contributing') == {'kept_lines': 50, 'total_lines': 160}
+        else:
+            assert len(rc_out.get_metadata('readme').splitlines()) == (150 if t_max else 185)
+
+    # 4. Interface definitions (*_definitions) copy isolation and completeness check
+    defs_n = _make_neighbor(
+        'distro_a', repos,
+        release={'shared_pkg': _rel_entry(readme='# R')},
+        source={'shared_repo': _src_cache(
+            sha,
+            msg_files=['msg/Scan.msg'], msg_definitions={'msg/Scan.msg': '# meters\nfloat32 range_min'},
+            srv_files=['srv/Ping.srv'], srv_definitions={'srv/Ping.srv': '---\nbool ok'},
+            action_files=['action/Go.action'], action_definitions={'action/Go.action': 'int32 x\n---\nbool ok\n---\nfloat32 pct'},
+            last_update_time=datetime.datetime.now(),
+        )},
+    )
+    cb_def, r_def, s_def, _ = _run_single(
+        index, 'distro_b', preclean=False, ignore_local=True, config='extended', neighbor_caches={'distro_a': defs_n},
+    )
+    assert r_def == [] and s_def == []
+    got_pkg = cb_def.source_repo_resources['shared_repo']['shared_pkg']
+    assert got_pkg['msg_definitions'] == {'msg/Scan.msg': '# meters\nfloat32 range_min'}
+    assert got_pkg['srv_definitions'] == {'srv/Ping.srv': '---\nbool ok'}
+    assert got_pkg['action_definitions'] == {'action/Go.action': 'int32 x\n---\nbool ok\n---\nfloat32 pct'}
+    got_pkg['msg_definitions']['msg/Mutated.msg'] = 'int32 m'
+    assert 'msg/Mutated.msg' not in defs_n.source_repo_resources['shared_repo']['shared_pkg']['msg_definitions']
+
+    no_defs_n = copy.deepcopy(defs_n)
+    no_defs_n.source_repo_resources['shared_repo'] = _src_cache(
+        sha, include_assets=True, include_definitions=False, last_update_time=datetime.datetime.now(),
+    )
+    cb_def2, _, s_def2, _ = _run_single(
+        index, 'distro_b',
+        source_map={('git', _SRC_URL, 'main'): _src_cache(sha, msg_definitions={'msg/Foo.msg': 'int32 refetched'})},
+        preclean=False, ignore_local=True, config='extended', neighbor_caches={'distro_a': no_defs_n},
+    )
+    assert len(s_def2) == 1
+    assert cb_def2.source_repo_resources['shared_repo']['shared_pkg']['msg_definitions'] == {'msg/Foo.msg': 'int32 refetched'}
+
+    # 5. Doc-only fallback and renamed repo cross-copy
+    sub_doc = tmp_path / 'doc_cross'
+    sub_doc.mkdir()
+    monkeypatch.chdir(sub_doc)
+    doc_url = 'https://github.com/org/doc_repo.git'
+    idx_doc = write_index_and_distros(sub_doc, {
+        'distro_a': {'doc_only_name': {'doc': {'type': 'git', 'url': doc_url, 'version': 'main'}}},
+        'distro_b': {'src_renamed': {'source': {'type': 'git', 'url': doc_url, 'version': 'main'}}},
+    })
+    c_doc, _, s_doc, _ = _run_caches(
+        idx_doc, source_map={('git', doc_url, 'main'): _src_cache('e' * 40, pkg_name='doc_pkg')},
+        dist_names=['distro_a', 'distro_b'], preclean=False, config='extended',
+    )
+    assert len(s_doc) == 1
+    assert c_doc['distro_b'].source_repo_resources['src_renamed'].ref() == 'e' * 40
+    assert c_doc['distro_b'].distribution_file.source_packages['doc_pkg'].repository_name == 'src_renamed'
+
+    # 6. Tar source repo copied when fresh and refetched (without git) when expired
+    tar_url = 'https://example.com/archive/my_pkg-1.0.tar.gz'
+    tar_repos = {'tar_repo': {'source': {'type': 'tar', 'url': tar_url}}}
+    idx_tar = write_index_and_distros(tmp_path / 'tar', {'distro_a': tar_repos, 'distro_b': tar_repos})
+    tar_index = get_index(path_to_url(idx_tar))
+    tar_cfg = CacheConfig({'source_package_resources': {'package.xml': True}})
+    fresh_tar = _make_neighbor(
+        'distro_a', tar_repos, config=tar_cfg,
+        source={'tar_repo': _bare_src_cache(None, pkg_name='tar_pkg', last_update_time=datetime.datetime.now() - datetime.timedelta(minutes=5))},
+    )
+    c_tar, _, s_tar, git_tar = _run_single(
+        tar_index, 'distro_b', preclean=False, ignore_local=True, config=tar_cfg, neighbor_caches={'distro_a': fresh_tar},
+    )
+    assert s_tar == [] and 'tar_pkg' in c_tar.source_repo_resources['tar_repo']
+    git_tar.return_value.command.assert_not_called()
+
+    exp_tar = copy.deepcopy(fresh_tar)
+    exp_tar.source_repo_resources['tar_repo'].set_last_update_time(datetime.datetime.now() - datetime.timedelta(hours=3))
+    c_tar2, _, s_tar2, git_tar2 = _run_single(
+        tar_index, 'distro_b',
+        source_map={('tar', tar_url, None): _bare_src_cache(None, pkg_name='tar_pkg', pkg_version='2.0.0')},
+        preclean=False, ignore_local=True, config=tar_cfg, neighbor_caches={'distro_a': exp_tar},
+    )
+    assert len(s_tar2) == 1
+    git_tar2.return_value.command.assert_not_called()
+    assert '<version>2.0.0</version>' in c_tar2.source_repo_resources['tar_repo']['tar_pkg']['package.xml']
+
+
+# ---------------------------------------------------------------------------
+# 6. Multi-distro local cache files loaded at most once
+# ---------------------------------------------------------------------------
+
+def test_multi_distro_update_loads_each_local_cache_file_at_most_once(tmp_path, monkeypatch):
+    from rosdistro import distribution_cache_generator as dcg
+
+    monkeypatch.chdir(tmp_path)
+    now = datetime.datetime.now() - datetime.timedelta(minutes=5)
+    sha_a, sha_b, sha_c = 'a' * 40, 'b' * 40, 'c' * 40
+    repos = {
+        f'repo_{ch}': _shared_repo_stanza(
+            pkg_name=f'pkg_{ch}',
+            release_url=f'https://github.com/org/{ch}-release.git',
+            source_url=f'https://github.com/org/{ch}.git',
+        )
+        for ch in ('a', 'b', 'c')
+    }
+    index_path = write_index_and_distros(tmp_path, {'distro_a': repos, 'distro_b': repos, 'distro_c': repos})
+
+    for ch, sha in (('a', sha_a), ('b', sha_b), ('c', sha_c)):
+        d = f'distro_{ch}'
+        _make_neighbor(
+            d, repos,
+            release={f'pkg_{ch}': _rel_entry(f'pkg_{ch}', readme=f'# pkg_{ch} README')},
+            source={f'repo_{ch}': _src_cache(sha, pkg_name=f'pkg_{ch}', tags=[d], last_update_time=now)},
+            write_dir=tmp_path,
+        )
+
+    loaded_dists = []
+    real_loader = dcg._load_local_cache_file
+
+    def tracking_loader(dist_name, path=None):
+        loaded_dists.append(dist_name)
+        return real_loader(dist_name, path=path)
+
+    with patch.object(dcg, '_load_local_cache_file', side_effect=tracking_loader):
+        caches, rel_calls, src_calls, mock_git = _run_caches(
+            index_path, dist_names=['distro_a', 'distro_b', 'distro_c'], preclean=False, config='extended',
+        )
+
+    assert rel_calls == [] and src_calls == []
+    mock_git.return_value.command.assert_not_called()
+    for d in ('distro_a', 'distro_b', 'distro_c'):
+        assert loaded_dists.count(d) == 1
+        assert set(caches[d].release_resources.keys()) == {'pkg_a', 'pkg_b', 'pkg_c'}
+        assert caches[d].source_repo_resources['repo_a'].ref() == sha_a
+        assert caches[d].source_repo_resources['repo_b'].ref() == sha_b
+        assert caches[d].source_repo_resources['repo_c'].ref() == sha_c
+
+    caches['distro_b'].source_repo_resources['repo_b'].get_metadata('tags').append('only_b')
+    assert 'only_b' not in caches['distro_a'].source_repo_resources['repo_b'].get_metadata('tags')
+    assert 'only_b' not in caches['distro_c'].source_repo_resources['repo_b'].get_metadata('tags')
