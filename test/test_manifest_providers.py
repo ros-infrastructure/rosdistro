@@ -9,9 +9,10 @@ import rosdistro.manifest_provider.github
 import rosdistro.vcs
 
 from rosdistro.manifest_provider.bitbucket import bitbucket_manifest_provider
-from rosdistro.manifest_provider.cache import CachedManifestProvider, sanitize_xml
+from rosdistro.manifest_provider.cache import CachedManifestProvider
 from rosdistro.manifest_provider.git import git_manifest_provider, git_source_manifest_provider
 from rosdistro.manifest_provider.gitlab import gitlab_manifest_provider, gitlab_source_manifest_provider
+from rosdistro.manifest_provider.sanitize import sanitize_xml
 from rosdistro.release_repository_specification import ReleaseRepositorySpecification
 from rosdistro.source_repository_specification import SourceRepositorySpecification
 
