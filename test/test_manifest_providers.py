@@ -113,13 +113,11 @@ def mock_get_url_contents(req):
 @patch('rosdistro.manifest_provider.github._get_url_contents', mock_get_url_contents)
 def test_github_source():
     repo_cache = rosdistro.manifest_provider.github.github_source_manifest_provider(_genmsg_source_repo())
-
     # This hash corresponds to the 0.5.7 tag.
     assert repo_cache.ref() == '81b66fe5eb00043c43894ddeee07e738d9b9712f'
 
-    package_path, package_xml = repo_cache['genmsg']
-    assert '' == package_path
-    assert '<version>0.5.11</version>' in package_xml
+    assert repo_cache['genmsg'][0] == ''
+    assert '<version>0.5.11</version>' in repo_cache['genmsg'][1]
 
 
 @pytest.mark.network

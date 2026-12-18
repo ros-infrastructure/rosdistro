@@ -15,6 +15,7 @@ import yaml
 
 from rosdistro import logger as rosdistro_logger
 from rosdistro.resource_scanners import get_resource_registry
+from rosdistro.source_repository_cache import SourceRepositoryCache
 from rosdistro.source_repository_specification import SourceRepositorySpecification
 
 _VALIDATOR_CACHE = {}
@@ -98,6 +99,28 @@ def build_tar_bytes(files_dict, prefix=''):
             tar.addfile(info, io.BytesIO(data))
     buf.seek(0)
     return buf.getvalue()
+
+
+def make_source_repo_cache(ref='a' * 40, packages=None, metadata=None, last_update_time=None, **meta_kwargs):
+    """Build a ``SourceRepositoryCache`` with optional packages and repository metadata."""
+    rc = SourceRepositoryCache.from_ref(ref)
+    for pkg_name, pkg_data in (packages or {}).items():
+        if isinstance(pkg_data, str):
+            rc.add(pkg_name, pkg_name, pkg_data, 'package.xml')
+        else:
+            pkg_dict = dict(pkg_data)
+            pkg_path = pkg_dict.pop('package_path', pkg_name)
+            xml_str = pkg_dict.pop('package.xml', pkg_xml(pkg_name))
+            rc.add(pkg_name, pkg_path, xml_str, 'package.xml')
+            for res_key, res_val in pkg_dict.items():
+                rc.add(pkg_name, pkg_path, res_val, res_key)
+    combined_meta = dict(metadata or {})
+    combined_meta.update(meta_kwargs)
+    for key, val in combined_meta.items():
+        rc.set_metadata(key, val)
+    if last_update_time is not None:
+        rc.set_last_update_time(last_update_time)
+    return rc
 
 
 def write_index_and_distros(
