@@ -554,3 +554,370 @@ def _get_github_token():
 def _has_control_chars(value):
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
+
+def _parse_github_owner_repo(url):
+    if not url or not isinstance(url, str):
+        return None
+    match = RepositorySpecification.VCS_REGEX.match(url.strip())
+    if not match:
+        return None
+    server, path = match.groups()
+    if server.rsplit('@', 1)[-1].lower() != 'github.com':
+        return None
+    parts = path.strip('/').split('/')
+    if len(parts) != 2:
+        return None
+    owner, name = parts
+    if not owner or not name or _has_control_chars(owner) or _has_control_chars(name):
+        return None
+    return owner, name
+
+
+def _extract_graphql_commit_oid(ref_obj):
+    if not isinstance(ref_obj, dict):
+        return None
+    target = ref_obj.get('target')
+    if not isinstance(target, dict):
+        return None
+    oid = target.get('oid')
+    if not oid:
+        inner = target.get('target')
+        if isinstance(inner, dict):
+            oid = inner.get('oid')
+    if isinstance(oid, str) and ref_is_hash(oid):
+        return oid
+    return None
+
+
+def _build_graphql_refs_query(batch):
+    lines = ['query {']
+    for repo_alias, owner, name, version_entries in batch:
+        lines.append('  %s: repository(owner: %s, name: %s) {' % (
+            repo_alias, json.dumps(owner), json.dumps(name),
+        ))
+        for idx, ver_str, _ in version_entries:
+            if ver_str.startswith('refs/'):
+                lines.append('    q%d: ref(qualifiedName: %s) %s' % (
+                    idx, json.dumps(ver_str), _GRAPHQL_TARGET_SELECTION,
+                ))
+            else:
+                lines.append('    h%d: ref(qualifiedName: %s) %s' % (
+                    idx, json.dumps('refs/heads/' + ver_str), _GRAPHQL_TARGET_SELECTION,
+                ))
+                lines.append('    t%d: ref(qualifiedName: %s) %s' % (
+                    idx, json.dumps('refs/tags/' + ver_str), _GRAPHQL_TARGET_SELECTION,
+                ))
+        lines.append('  }')
+    lines.append('  rateLimit { remaining resetAt cost }')
+    lines.append('}')
+    return '\n'.join(lines)
+
+
+def _resolve_graphql_batch_size(batch_size):
+    if batch_size is not None:
+        return max(1, int(batch_size))
+    return resolve_env_int('ROSDISTRO_GITHUB_GRAPHQL_BATCH_SIZE', DEFAULT_GITHUB_GRAPHQL_BATCH_SIZE)
+
+
+def resolve_github_remote_refs(url_version_pairs, batch_size=None, max_workers=1):
+    """Batch-resolve ``github.com`` ``(url, version)`` pairs to peeled commit SHAs via GraphQL.
+
+    Returns a ``dict[(url, version), commit_sha]`` containing only cleanly resolved refs;
+    ambiguous, missing, errored, or unauthenticated entries are omitted so callers fall back
+    to ``git ls-remote`` without recording false negative-cache entries.
+    """
+    if not _github_graphql_enabled():
+        return {}
+    token = _get_github_token()
+    if not token:
+        return {}
+
+    grouped = {}
+    for pair in url_version_pairs:
+        if not pair or len(pair) != 2:
+            continue
+        url, version = pair
+        if version is None:
+            continue
+        ver_str = str(version)
+        if not ver_str or ref_is_hash(ver_str) or _has_control_chars(ver_str):
+            continue
+        parsed = _parse_github_owner_repo(url)
+        if parsed is None:
+            continue
+        owner, name = parsed
+        repo_key = (owner.lower(), name.lower())
+        entry = grouped.get(repo_key)
+        if entry is None:
+            entry = (owner, name, {})
+            grouped[repo_key] = entry
+        pairs_for_ver = entry[2].setdefault(ver_str, [])
+        if pair not in pairs_for_ver:
+            pairs_for_ver.append(pair)
+
+    if not grouped:
+        return {}
+
+    effective_batch_size = _resolve_graphql_batch_size(batch_size)
+    repo_items = list(grouped.values())
+    batches = []
+    for start in range(0, len(repo_items), effective_batch_size):
+        chunk = repo_items[start:start + effective_batch_size]
+        batch = []
+        for r_idx, (owner, name, versions_map) in enumerate(chunk):
+            version_entries = [
+                (v_idx, ver_str, orig_pairs)
+                for v_idx, (ver_str, orig_pairs) in enumerate(versions_map.items())
+            ]
+            batch.append(('r%d' % r_idx, owner, name, version_entries))
+        batches.append(batch)
+
+    stop_graphql = threading.Event()
+    total_batches = len(batches)
+    indexed_batches = list(enumerate(batches))
+
+    def _run_batch(item):
+        batch_idx, batch = item
+        if stop_graphql.is_set():
+            return {}
+        query = _build_graphql_refs_query(batch)
+        batch_detail = 'batch=%d/%d, repos=%d' % (batch_idx + 1, total_batches, len(batch))
+        data, errored_repos, errored_fields, _, _ = _execute_github_graphql(
+            query, token, batch_detail, label='batch', stop_event=stop_graphql
+        )
+        if not isinstance(data, dict):
+            return {}
+
+        batch_resolved = {}
+        for repo_alias, _owner, _name, version_entries in batch:
+            if repo_alias in errored_repos:
+                continue
+            repo_data = data.get(repo_alias)
+            if not isinstance(repo_data, dict):
+                continue
+            for idx, ver_str, orig_pairs in version_entries:
+                if ver_str.startswith('refs/'):
+                    q_field = 'q%d' % idx
+                    if (repo_alias, q_field) in errored_fields:
+                        continue
+                    oid = _extract_graphql_commit_oid(repo_data.get(q_field))
+                else:
+                    h_field = 'h%d' % idx
+                    t_field = 't%d' % idx
+                    if (repo_alias, h_field) in errored_fields or (repo_alias, t_field) in errored_fields:
+                        continue
+                    head_oid = _extract_graphql_commit_oid(repo_data.get(h_field))
+                    tag_oid = _extract_graphql_commit_oid(repo_data.get(t_field))
+                    if head_oid and tag_oid and head_oid != tag_oid:
+                        continue
+                    oid = tag_oid or head_oid
+                if oid:
+                    for orig_pair in orig_pairs:
+                        batch_resolved[orig_pair] = oid
+        return batch_resolved
+
+    effective_workers = min(max(1, int(max_workers or 1)), 4)
+    resolved = {}
+    for batch_result in _run_parallel(indexed_batches, _run_batch, effective_workers, 'rosdistro-gql'):
+        if batch_result:
+            resolved.update(batch_result)
+    return resolved
+
+
+def _build_graphql_release_query(batch):
+    lines = ['query {']
+    for repo_alias, owner, name, tag_entries in batch:
+        lines.append('  %s: repository(owner: %s, name: %s) {' % (
+            repo_alias, json.dumps(owner), json.dumps(name),
+        ))
+        for t_idx, tag_str, _orig_urls, paths in tag_entries:
+            qual_tag = tag_str if tag_str.startswith('refs/') else ('refs/tags/' + tag_str)
+            lines.append('    t%d: ref(qualifiedName: %s) %s' % (
+                t_idx, json.dumps(qual_tag), _GRAPHQL_TARGET_SELECTION,
+            ))
+            for f_idx, path in enumerate(paths):
+                expr = '%s:%s' % (qual_tag, path)
+                lines.append(
+                    '    f%d_%d: object(expression: %s) { ... on Blob { text isBinary } }'
+                    % (t_idx, f_idx, json.dumps(expr))
+                )
+        lines.append('  }')
+    lines.append('  rateLimit { remaining resetAt cost }')
+    lines.append('}')
+    return '\n'.join(lines)
+
+
+def prefetch_github_release_resources(
+    requests, batch_size=None, blob_batch_size=None, max_workers=1
+):
+    """Batch-verify GitHub release tags and prefetch requested release files via GraphQL.
+
+    *requests* is an iterable of ``(repo_url, release_tag, filepaths)`` tuples.
+    Returns ``(verified_tags, prefetched_files)`` where:
+    - ``verified_tags`` maps ``(repo_url, release_tag) -> commit_sha`` for tags confirmed to exist.
+    - ``prefetched_files`` maps ``(repo_url, release_tag, norm_filepath) -> str | None`` for files
+      cleanly resolved on a verified tag (``None`` means confirmed absent at that tag).
+
+    Missing, binary, errored, or unauthenticated entries are omitted so callers fall back
+    to ``has_remote_tag()`` / ``raw.githubusercontent.com`` without changing error semantics.
+    """
+    if not _github_graphql_enabled():
+        return {}, {}
+    token = _get_github_token()
+    if not token:
+        return {}, {}
+
+    # Group by (owner.lower(), name.lower()) -> (owner, name, {tag: (set(orig_urls), list(norm_paths))})
+    grouped = {}
+    for item in requests:
+        if not item or len(item) != 3:
+            continue
+        url, tag, filepaths = item
+        if not tag or not isinstance(tag, str) or _has_control_chars(tag):
+            continue
+        parsed = _parse_github_owner_repo(url)
+        if parsed is None:
+            continue
+        owner, name = parsed
+        norm_paths = []
+        for raw_fp in (filepaths or ()):
+            if not isinstance(raw_fp, str):
+                continue
+            norm = raw_fp.replace('\\', '/').strip('/')
+            if norm and not _has_control_chars(norm) and norm not in norm_paths:
+                norm_paths.append(norm)
+        if not norm_paths:
+            continue
+        repo_key = (owner.lower(), name.lower())
+        entry = grouped.get(repo_key)
+        if entry is None:
+            entry = (owner, name, {})
+            grouped[repo_key] = entry
+        tag_map = entry[2]
+        tag_entry = tag_map.get(tag)
+        if tag_entry is None:
+            tag_entry = (set(), [])
+            tag_map[tag] = tag_entry
+        tag_entry[0].add(url)
+        for p in norm_paths:
+            if p not in tag_entry[1]:
+                tag_entry[1].append(p)
+
+    if not grouped:
+        return {}, {}
+
+    max_repos = _resolve_graphql_batch_size(batch_size)
+    max_blobs = (
+        max(1, int(blob_batch_size))
+        if blob_batch_size is not None
+        else resolve_env_int('ROSDISTRO_GITHUB_BLOB_BATCH_SIZE', DEFAULT_GITHUB_BLOB_BATCH_SIZE)
+    )
+
+    # Pack into batches bounded by both max_repos and max_blobs.
+    batches = []
+    cur_batch = []
+    cur_blobs = 0
+
+    def _flush_batch():
+        nonlocal cur_batch, cur_blobs
+        if cur_batch:
+            numbered = [
+                ('r%d' % r_idx, owner, name, [
+                    (t_idx, t_str, urls, paths)
+                    for t_idx, (t_str, urls, paths) in enumerate(t_entries)
+                ])
+                for r_idx, (owner, name, t_entries) in enumerate(cur_batch)
+            ]
+            batches.append(numbered)
+            cur_batch = []
+            cur_blobs = 0
+
+    for owner, name, tag_map in grouped.values():
+        cur_repo_tags = []
+        for tag_str, (orig_urls, paths) in tag_map.items():
+            # Split paths if a single tag somehow asks for > max_blobs files
+            for p_start in range(0, len(paths), max_blobs):
+                path_slice = paths[p_start:p_start + max_blobs]
+                slice_cost = len(path_slice)
+                if (
+                    (cur_batch or cur_repo_tags)
+                    and (
+                        cur_blobs + slice_cost > max_blobs
+                        or (not cur_repo_tags and len(cur_batch) >= max_repos)
+                    )
+                ):
+                    if cur_repo_tags:
+                        cur_batch.append((owner, name, cur_repo_tags))
+                        cur_repo_tags = []
+                    _flush_batch()
+                cur_repo_tags.append((tag_str, tuple(orig_urls), path_slice))
+                cur_blobs += slice_cost
+        if cur_repo_tags:
+            if len(cur_batch) >= max_repos:
+                _flush_batch()
+            cur_batch.append((owner, name, cur_repo_tags))
+    _flush_batch()
+
+    stop_graphql = threading.Event()
+    total_batches = len(batches)
+    indexed_batches = list(enumerate(batches))
+
+    def _run_batch(item):
+        batch_idx, batch = item
+        if stop_graphql.is_set():
+            return {}, {}
+        query = _build_graphql_release_query(batch)
+        blob_count = sum(len(paths) for _, _, _, t_entries in batch for _, _, _, paths in t_entries)
+        batch_detail = 'batch=%d/%d, repos=%d, files=%d' % (
+            batch_idx + 1, total_batches, len(batch), blob_count,
+        )
+        data, errored_repos, errored_fields, _, _ = _execute_github_graphql(
+            query, token, batch_detail, label='release batch', stop_event=stop_graphql
+        )
+        if not isinstance(data, dict):
+            return {}, {}
+
+        batch_tags = {}
+        batch_files = {}
+        for repo_alias, _owner, _name, tag_entries in batch:
+            if repo_alias in errored_repos:
+                continue
+            repo_data = data.get(repo_alias)
+            if not isinstance(repo_data, dict):
+                continue
+            for t_idx, tag_str, orig_urls, paths in tag_entries:
+                t_field = 't%d' % t_idx
+                if (repo_alias, t_field) in errored_fields:
+                    continue
+                oid = _extract_graphql_commit_oid(repo_data.get(t_field))
+                if not oid:
+                    continue
+                for orig_url in orig_urls:
+                    batch_tags[(orig_url, tag_str)] = oid
+                for f_idx, norm_path in enumerate(paths):
+                    f_field = 'f%d_%d' % (t_idx, f_idx)
+                    if (repo_alias, f_field) in errored_fields or f_field not in repo_data:
+                        continue
+                    obj = repo_data[f_field]
+                    if obj is None:
+                        for orig_url in orig_urls:
+                            batch_files[(orig_url, tag_str, norm_path)] = None
+                    elif isinstance(obj, dict):
+                        if obj.get('isBinary') is True:
+                            continue
+                        if isinstance(obj.get('text'), str):
+                            for orig_url in orig_urls:
+                                batch_files[(orig_url, tag_str, norm_path)] = obj['text']
+        return batch_tags, batch_files
+
+    effective_workers = min(max(1, int(max_workers or 1)), 4)
+    verified_tags = {}
+    prefetched_files = {}
+    for batch_tags, batch_files in _run_parallel(
+        indexed_batches, _run_batch, effective_workers, 'rosdistro-gql-rel'
+    ):
+        if batch_tags:
+            verified_tags.update(batch_tags)
+        if batch_files:
+            prefetched_files.update(batch_files)
+    return verified_tags, prefetched_files
