@@ -716,38 +716,212 @@ class CachedManifestProvider(_CachedProviderBase):
         return results.get(filepath)
 
 
-class CachedSourceManifestProvider(object):
+class CachedSourceManifestProvider(_CachedProviderBase):
 
-    def __init__(self, distribution_cache, source_manifest_providers=None):
-        self._distribution_cache = distribution_cache
+    def __init__(self, distribution_cache, source_manifest_providers=None, run_failures=None):
+        super(CachedSourceManifestProvider, self).__init__(distribution_cache, run_failures=run_failures)
         self._source_manifest_providers = source_manifest_providers
+        self._failed_source_keys = set()
+        self._failed_source_repos = {}
+
+    def __setstate__(self, state):
+        super(CachedSourceManifestProvider, self).__setstate__(state)
+        self.__dict__.setdefault('_failed_source_repos', {})
+
+    def _get_shared_source_failure(self, url, version):
+        if not url:
+            return None
+        with self._lock:
+            entry = self._failed_source_repos.get(url)
+        if entry is not None:
+            return dict(entry)
+        return self._run_failures.get_source_failure(url, version) if self._run_failures is not None else None
+
+    def _get_source_query_params(self):
+        config = getattr(self._distribution_cache, 'config', None)
+        if config is not None and config.has_any_source_enabled():
+            filepaths = [fp for fp in config.enabled_source_resources() if fp != 'package.xml']
+            return filepaths, config.enabled_source_metadata()
+        return list(get_resource_registry().default_source_filepaths()), None
+
+    def _get_max_lines(self, filepath, default=100):
+        config = getattr(self._distribution_cache, 'config', None)
+        if config is not None and hasattr(config, 'get_source_resource_max_lines'):
+            return config.get_source_resource_max_lines(filepath, default=default)
+        return default
+
+    def _get_metadata_max_lines(self, key, default=100):
+        config = getattr(self._distribution_cache, 'config', None)
+        if config is not None and hasattr(config, 'get_source_metadata_max_lines'):
+            return config.get_source_metadata_max_lines(key, default=default)
+        return default
+
+    def _sanitize_repo_cache(self, repo_name, repo_cache, cache_lock, in_place):
+        read_only_hit = (not in_place) and (not self._source_manifest_providers)
+        default_max = None if read_only_hit else 100
+        release_resources = getattr(self._distribution_cache, 'release_resources', None)
+        edits = []
+        with trace_operation('source:sanitize', target=repo_name):
+            registry = get_resource_registry()
+            for spec in registry.repository_specs():
+                handler = registry.get_repository_resource(spec.name)
+                if handler is None:
+                    continue
+                scanner, _ = handler
+                meta_val = repo_cache.get_metadata(spec.name, _MISSING)
+                existing_trunc = repo_cache.get_metadata_truncation(spec.name)
+                if meta_val is not _MISSING and meta_val is not None:
+                    max_lines = self._get_metadata_max_lines(spec.name, default=default_max) if spec.supports_max_lines else None
+                    sanitized_meta, trunc_meta = scanner.sanitize(spec.name, meta_val, max_lines=max_lines, existing_truncation=existing_trunc)
+                    if sanitized_meta != meta_val:
+                        edits.append(('set_metadata', spec.name, sanitized_meta))
+                    if trunc_meta != existing_trunc:
+                        edits.append(('set_metadata_truncation', spec.name, trunc_meta))
+                    clear_companions = sanitized_meta is None
+                else:
+                    if existing_trunc is not None:
+                        edits.append(('set_metadata_truncation', spec.name, None))
+                    clear_companions = True
+                if clear_companions:
+                    for comp_key in spec.companion_keys:
+                        if repo_cache.get_metadata(comp_key, _MISSING) is not _MISSING:
+                            edits.append(('pop_metadata', comp_key, None))
+            for package_name, pkg_entries in list(repo_cache.resource_items()):
+                if not isinstance(pkg_entries, dict):
+                    continue
+                pkg_path = pkg_entries.get('package_path', '')
+                for resource_type, raw_val in list(pkg_entries.items()):
+                    if resource_type in ('package_path', TRUNCATION_KEY):
+                        continue
+                    existing_trunc = repo_cache.get_resource_truncation(package_name, resource_type)
+                    if raw_val is None:
+                        if existing_trunc is not None:
+                            edits.append(('set_resource_truncation', package_name, resource_type, None))
+                        continue
+                    content, trunc_meta = self._sanitize_resource_with_metadata(
+                        resource_type, raw_val, existing_truncation=existing_trunc,
+                        max_lines=self._get_max_lines(resource_type, default=default_max),
+                        read_only_hit=read_only_hit,
+                    )
+                    if isinstance(content, str) and isinstance(release_resources, dict):
+                        with cache_lock:
+                            release_content = release_resources.get(package_name, {}).get(resource_type)
+                        if release_content is not None and content == release_content:
+                            content = release_content
+                    if content != raw_val or (in_place and content is not raw_val):
+                        edits.append(('add', package_name, pkg_path, content, resource_type, False))
+                    if trunc_meta != existing_trunc:
+                        edits.append(('set_resource_truncation', package_name, resource_type, trunc_meta))
+        if not edits:
+            return repo_cache
+        target = repo_cache if in_place else copy.deepcopy(repo_cache)
+        for op, *args in edits:
+            getattr(target, op)(*args)
+        return target
 
     def __call__(self, repo):
         assert repo.url
-        repo_cache = self._distribution_cache.source_repo_package_xmls.get(repo.name, None)
-        if not repo_cache:
-            # Use manifest providers to lazy load
-            for mp in self._source_manifest_providers or []:
-                try:
-                    repo_cache = mp(repo)
-                except Exception as e:
-                    # pass and try next manifest provider
-                    logger.debug('Skipped "%s()": %s' % (mp.__name__, e))
-                    continue
+        with self._get_key_lock((repo.url, repo.version)):
+            return self._fetch_repo(repo)
 
-                self._distribution_cache.source_repo_package_xmls[repo.name] = repo_cache
-                break
-        else:
-            logger.debug('Load package XMLs for repo "%s" from cache' % repo.name)
+    def _fetch_repo(self, repo):
+        start_s = time.perf_counter()
+        self.last_fetch_info = None
+        fetched_provider = 'cache'
+        cache_lock = self._get_cache_lock()
 
-        # De-duplicate with the release package XMLs. This will cause the YAML writer
-        # to use references for the common strings, saving a lot of space in the cache file.
-        if repo_cache:
-            for package_name, package_path, package_xml in repo_cache.items():
-                package_xml = sanitize_xml(package_xml)
-                release_package_xml = self._distribution_cache.release_package_xmls.get(package_name, None)
-                if package_xml == release_package_xml:
-                    package_xml = release_package_xml
-                repo_cache.add(package_name, package_path, package_xml)
+        with cache_lock:
+            repo_cache = self._distribution_cache.source_repo_resources.get(repo.name, None)
+        if repo_cache is not None:
+            try:
+                sanitized = self._sanitize_repo_cache(repo.name, repo_cache, cache_lock, in_place=False)
+            except (ValueError, expat.ExpatError) as e:
+                logger.warning('Invalid cached source package.xml for repo "%s": %s' % (repo.name, e))
+                with cache_lock:
+                    if self._distribution_cache.source_repo_resources.get(repo.name) is repo_cache:
+                        self._distribution_cache.source_repo_resources.pop(repo.name, None)
+                repo_cache = None
+            else:
+                if sanitized is not repo_cache:
+                    with cache_lock:
+                        self._distribution_cache.source_repo_resources[repo.name] = sanitized
+                    repo_cache = sanitized
 
+        if repo_cache is None:
+            if not self._source_manifest_providers:
+                self._record_and_report(
+                    'source:repo', repo.name, 'cache_miss', 'not_found', start_s, emit_report=False,
+                )
+                return None
+            source_key = (repo.url, repo.version)
+            with self._lock:
+                in_failed_keys = source_key in self._failed_source_keys
+            is_cached_failure = in_failed_keys or (
+                hasattr(self._distribution_cache, 'is_source_repo_failed')
+                and self._distribution_cache.is_source_repo_failed(repo.name, repo.url, repo.version)
+            )
+            if not is_cached_failure:
+                shared_failure = self._get_shared_source_failure(repo.url, repo.version)
+                if shared_failure is not None:
+                    with self._lock:
+                        self._failed_source_keys.add(source_key)
+                    if hasattr(self._distribution_cache, 'record_source_repo_failure'):
+                        self._distribution_cache.record_source_repo_failure(
+                            repo.name, repo.url, repo.version,
+                            error=shared_failure.get('error'),
+                            permanent=shared_failure.get('permanent', False),
+                            failed_at=shared_failure.get('failed_at'),
+                        )
+                    is_cached_failure = True
+            if is_cached_failure:
+                self._record_and_report('source:repo', repo.name, 'cached_failure', 'skipped', start_s)
+                return None
+
+            filepaths, metadata = self._get_source_query_params()
+            outcome = run_provider_chain(
+                self._source_manifest_providers,
+                lambda mp: call_source_provider(mp, repo, filepaths=filepaths, metadata=metadata),
+                target=repo.name,
+                accept=lambda raw: REJECT if raw is None else self._sanitize_repo_cache(repo.name, raw, cache_lock, in_place=True),
+            )
+            if not outcome.succeeded:
+                details = format_attempts(outcome.attempts, multiline=True)
+                msg = 'Failed to fetch source package.xml files for repo "%s" from "%s"' % (repo.name, repo.url)
+                logger.error('%s:\n%s' % (msg, details) if details else msg)
+                rate_limited, eff_perm, repo_level = _classify_failure_attempts(
+                    outcome.attempts, outcome.permanent, repo.url
+                )
+                if not rate_limited:
+                    summary = format_attempts(outcome.attempts, multiline=False) or None
+                    ts = format_utc_timestamp()
+                    with self._lock:
+                        self._failed_source_keys.add(source_key)
+                        if eff_perm and repo_level:
+                            self._failed_source_repos[repo.url] = {'error': summary, 'permanent': True, 'failed_at': ts}
+                    if hasattr(self._distribution_cache, 'record_source_repo_failure'):
+                        self._distribution_cache.record_source_repo_failure(
+                            repo.name, repo.url, repo.version, error=summary, permanent=eff_perm, failed_at=ts,
+                        )
+                    if self._run_failures is not None:
+                        self._run_failures.record_source_failure(
+                            repo.url, repo.version, error=summary, permanent=eff_perm,
+                            repo_level=eff_perm and repo_level, failed_at=ts,
+                        )
+                self._record_and_report('source:repo', repo.name, 'failed', 'failed', start_s)
+                return None
+
+            repo_cache = outcome.result
+            fetched_provider = outcome.provider_name
+            if hasattr(repo_cache, 'last_update_time') and repo_cache.last_update_time() is None:
+                repo_cache.set_last_update_time(datetime.datetime.now(datetime.timezone.utc))
+            with cache_lock:
+                self._distribution_cache.source_repo_resources[repo.name] = repo_cache
+                if hasattr(self._distribution_cache, 'clear_source_repo_failure'):
+                    self._distribution_cache.clear_source_repo_failure(repo.name, repo.url, repo.version)
+
+        self._record_and_report(
+            'source:repo', repo.name, fetched_provider, 'ok', start_s,
+            provider=fetched_provider if fetched_provider != 'cache' else None,
+            detail='packages=%d' % len(repo_cache),
+        )
         return repo_cache

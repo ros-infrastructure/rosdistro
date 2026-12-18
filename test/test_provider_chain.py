@@ -200,3 +200,137 @@ def test_call_source_provider_adapters_and_no_double_call_on_internal_typeerror(
         call_source_provider(mp3_buggy, 'R', filepaths=['README.md'], metadata=['stars'])
     assert len(invocations) == 1
 
+
+def test_cached_source_provider_does_not_reinvoke_on_internal_typeerror():
+    class FakeCache:
+        def __init__(self):
+            self.source_repo_resources = {}
+            self.release_resources = {}
+
+    invocations = []
+
+    def mp3_buggy(repo, filepaths=None, metadata=None):
+        invocations.append(repo.name)
+        raise TypeError('internal bug')
+
+    repo = SourceRepositorySpecification('r', {'url': 'https://example.com/r.git', 'version': 'main'})
+    cached = CachedSourceManifestProvider(FakeCache(), [mp3_buggy])
+    assert cached(repo) is None
+    assert invocations == ['r']
+
+
+def test_legacy_release_cache_handles_provider_returning_none():
+    class LegacyReleaseCache:
+        def __init__(self):
+            self.release_package_xmls = {}
+
+    repo = ReleaseRepositorySpecification('pkg', {
+        'url': 'https://example.com/pkg-release.git',
+        'version': '1.0.0-1',
+        'tags': {'release': 'release/rolling/{package}/{version}'},
+    })
+    calls = []
+
+    def mp_none(dist_name, repo, pkg_name):
+        calls.append('none')
+        return None
+
+    def mp_ok(dist_name, repo, pkg_name):
+        calls.append('ok')
+        return '<package><name>pkg</name></package>'
+
+    cache = LegacyReleaseCache()
+    cached = CachedManifestProvider(cache, [mp_none, mp_ok])
+    xml = cached('rolling', repo, 'pkg')
+    assert '<name>pkg</name>' in xml
+    assert calls == ['none', 'ok']
+
+    # All providers returning None returns None cleanly instead of crashing sanitize_xml(None)
+    cache2 = LegacyReleaseCache()
+    cached2 = CachedManifestProvider(cache2, [mp_none])
+    assert cached2('rolling', repo, 'pkg') is None
+
+
+def test_run_batched_release_chain_legacy_fallback_and_pkg_xml_break():
+    calls, xml = [], '<package><name>pkg</name></package>'
+
+    def mp3(_d, _r, _p):
+        calls.append(('mp3', 'package.xml'))
+        return xml
+
+    def mp4(_d, _r, _p, fp='package.xml'):
+        calls.append(('mp4', fp))
+        return {'package.xml': xml, 'README.md': '# hi', 'CHANGELOG.rst': None}[fp]
+
+    def accept(fp, raw):
+        if raw == 'bad':
+            raise ValueError('invalid')
+        return REJECT if fp == 'package.xml' and raw is None else raw
+
+    res, att, perm = run_batched_release_chain([mp3, mp4], 'rolling', 'R', 'pkg', ('README.md', 'package.xml', 'CHANGELOG.rst'), accept_file=accept)
+    assert res == {'package.xml': (xml, 'mp3'), 'README.md': ('# hi', 'mp4'), 'CHANGELOG.rst': (None, 'mp4')}
+    assert calls == [('mp3', 'package.xml'), ('mp4', 'README.md'), ('mp4', 'CHANGELOG.rst')]
+    assert att['README.md'][0].skipped and not perm['README.md']
+    res_only, att_only, perm_only = run_batched_release_chain([mp3], 'rolling', 'R', 'pkg', ('package.xml', 'README.md'), accept_file=accept)
+    assert 'package.xml' in res_only and 'README.md' not in res_only and perm_only['README.md'] is False
+    assert att_only['README.md'][0].skipped and isinstance(att_only['README.md'][0].error, _UnsupportedFilepath)
+
+    for mode in ('err', 'reject', 'accept_err'):
+        bad_calls = []
+
+        def mp_bad(_d, _r, _p, fp='package.xml', _m=mode, _c=bad_calls):
+            _c.append(fp)
+            if _m == 'err':
+                raise RuntimeError('boom')
+            return None if _m == 'reject' else 'bad'
+
+        r2, a2, _ = run_batched_release_chain([mp_bad, mp4], 'rolling', 'R', 'pkg', ('package.xml', 'README.md'), accept_file=accept)
+        assert bad_calls == ['package.xml'] and r2['package.xml'] == (xml, 'mp4') and r2['README.md'] == ('# hi', 'mp4')
+        assert len(a2['package.xml']) == 1 and not a2['package.xml'][0].skipped
+
+
+def test_cached_providers_c005_c029_c036_c049_c063(monkeypatch):
+    import io
+    from urllib.error import HTTPError
+    from rosdistro import CacheConfig, DistributionCache
+    from rosdistro.source_repository_cache import SourceRepositoryCache
+    dist = {'type': 'distribution', 'version': 2, 'repositories': {'r': {
+        'release': {'packages': ['pkg'], 'tags': {'release': 'rel/{package}/{version}'}, 'url': 'https://github.com/o/r.git', 'version': '1.0.0-1'},
+        'source': {'type': 'git', 'url': 'https://github.com/o/r.git', 'version': 'main'}}}}
+    rel, src, ok_xml = ReleaseRepositorySpecification('r', dist['repositories']['r']['release']), SourceRepositorySpecification('r', dist['repositories']['r']['source']), '<package><name>pkg</name></package>'
+    c, calls = DistributionCache('rolling', distribution_file_data=dist), []
+    assert '<name>pkg</name>' in CachedManifestProvider(c, [lambda *_a: calls.append('n') and None, lambda _d, _r, _p, fp='package.xml': (calls.append('o'), ok_xml if fp == 'package.xml' else None)[1]])('rolling', rel, 'pkg')
+    assert calls == ['n', 'o'] and not c.failed_release_packages
+    def _skip_mp(*_a, **_kw):
+        raise SkipManifestProvider('not mine')
+    for chain in ([lambda _d, _r, _p: ok_xml], [lambda _d, _r, _p: ok_xml, _skip_mp]):
+        c3 = DistributionCache('rolling', distribution_file_data=dist, config=CacheConfig.extended())
+        p3 = CachedManifestProvider(c3, chain)
+        assert p3('rolling', rel, 'pkg', 'README.md') is None and p3.last_fetch_info == {'fetch_type': 'unsupported', 'status': 'not_found', 'provider': None}
+        assert not p3._failed_tags and not c3.failed_release_packages and 'pkg' not in c3.release_resources
+        assert '<name>pkg</name>' in p3('rolling', rel, 'pkg', 'package.xml')
+    for bad_xml in ('<!DOCTYPE p><p/>', '<a>' * 129 + '</a>' * 129):
+        cs, bad_rc = DistributionCache('rolling', distribution_file_data=dist), SourceRepositoryCache.from_ref('a' * 40)
+        bad_rc.add('pkg', '', bad_xml, 'package.xml')
+        assert CachedSourceManifestProvider(cs, [lambda _r: bad_rc])(src) is None and 'r' not in cs.source_repo_resources and 'r' in cs.failed_source_repos
+        cs.source_repo_resources['r'], cs.release_resources['pkg'] = bad_rc, {'package.xml': bad_xml}
+        assert CachedSourceManifestProvider(cs, None)(src) is None and 'r' not in cs.source_repo_resources
+        assert CachedManifestProvider(cs, None)('rolling', rel, 'pkg') is None and 'pkg' not in cs.release_resources
+        leg = type('L', (), {'release_package_xmls': {'pkg': bad_xml}})()
+        assert CachedManifestProvider(leg, None)('rolling', rel, 'pkg') is None and 'pkg' not in leg.release_package_xmls
+    raw_rc = SourceRepositoryCache.from_ref('a' * 40)
+    raw_rc.add('pkg', '', '<a> <!-- c --> </a>', 'package.xml')
+    mc = type('M', (), {'source_repo_resources': {'r': raw_rc}})()
+    out_rc = CachedSourceManifestProvider(mc, None)(src)
+    assert out_rc is not raw_rc and '<!--' in raw_rc['pkg'][1] and '<!--' not in out_rc['pkg'][1] and CachedSourceManifestProvider(mc, None)(src) is out_rc
+    monkeypatch.setenv('GITHUB_TOKEN', 'tok')
+    for err, expect_rec in ((HTTPError(src.url, 429, 'Too Many', {}, None), False), (HTTPError(src.url, 403, 'Forbidden', {'X-RateLimit-Remaining': '0'}, None), False), (HTTPError(src.url, 403, 'Forbidden', {}, io.BytesIO(b'denied')), True)):
+        cr = DistributionCache('rolling', distribution_file_data=dist)
+        def github_manifest_provider(*_a, _e=err): raise RuntimeError('wrap') from _e
+        CachedManifestProvider(cr, [github_manifest_provider])('rolling', rel, 'pkg')
+        assert ('pkg' in cr.failed_release_packages) is expect_rec
+    c_priv = DistributionCache('rolling', distribution_file_data=dist)
+    def github_source_manifest_provider(*_a, **_kw): raise RuntimeError('500')
+    def git_source_manifest_provider(*_a, **_kw): raise PermanentManifestError('terminal prompts disabled', repo_level=True)
+    ps = CachedSourceManifestProvider(c_priv, [github_source_manifest_provider, git_source_manifest_provider])
+    assert ps(src) is None and c_priv.failed_source_repos['r']['permanent'] is False and not ps._failed_source_repos
