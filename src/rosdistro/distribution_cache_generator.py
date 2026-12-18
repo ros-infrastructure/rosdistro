@@ -656,6 +656,20 @@ def _cleanup_failed_release_pkg(cache, has_release_cache_dict, pkg_name, drop_ke
                 del cache.release_resources[pkg_name]
 
 
+def _has_github_release_provider(dist):
+    from .manifest_provider.engine import provider_for
+    from .manifest_provider.github import GitHubProvider
+    providers = getattr(dist, '_manifest_providers', None)
+    if not isinstance(providers, (list, tuple)):
+        return False
+    for mp in providers:
+        inner = getattr(mp, '_manifest_providers', None)
+        candidates = inner if isinstance(inner, (list, tuple)) else (mp,)
+        for cand in candidates:
+            if isinstance(provider_for(cand), GitHubProvider):
+                return True
+    return False
+
 
 def _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name):
     if not has_release_cache_dict:
@@ -734,6 +748,125 @@ def _validate_release_package_xml(
         )
     return True
 
+
+def _fetch_release_package_resources(
+    dist, dist_name, cache, pkg_name, repo, all_release_resources,
+    cache_config, neighbor_pool, has_release_cache_dict, active_profiler,
+    rel_counts, rel_durations, errors, run_failures=None,
+):
+    """Fetch all enabled release resources for *pkg_name*, batching provider fetches when possible."""
+    def _record_rel(fetch_type, dur_s):
+        rel_counts[fetch_type] = rel_counts.get(fetch_type, 0) + 1
+        rel_durations[fetch_type] = rel_durations.get(fetch_type, 0.0) + dur_s
+
+    def _run_single(resource_name, use_neighbor=True, pre_neighbor=None):
+        content, fetch_type, _, dur_s = _fetch_release_resource(
+            dist, dist_name, cache, pkg_name, repo, resource_name,
+            cache_config, neighbor_pool if use_neighbor else None,
+            has_release_cache_dict, active_profiler,
+            pre_neighbor=pre_neighbor, run_failures=run_failures,
+        )
+        _record_rel(fetch_type, dur_s)
+        if resource_name == 'package.xml':
+            return _validate_release_package_xml(
+                dist_name, pkg_name, repo, content, cache, has_release_cache_dict, errors
+            )
+        return True
+
+    supports_batch = (
+        len(all_release_resources) > 1
+        and hasattr(dist, '_supports_batched_release_fetch')
+        and dist._supports_batched_release_fetch()
+    )
+    if not supports_batch:
+        for resource_name in all_release_resources:
+            if not _run_single(resource_name, use_neighbor=True):
+                break
+        return
+
+    # 1. Resolve cache hits and neighbor copies first so only truly missing files hit providers.
+    pending = []
+    is_known_failed = _is_release_pkg_failed(cache, pkg_name, repo)
+    if not is_known_failed and run_failures is not None:
+        shared_rel_failure = run_failures.get_release_repo_failure(getattr(repo, 'url', None))
+        if shared_rel_failure is not None:
+            has_missing_resource = any(
+                not _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, res_name)
+                for res_name in all_release_resources
+            )
+            if has_missing_resource:
+                if hasattr(cache, 'record_release_package_failure'):
+                    cache.record_release_package_failure(
+                        pkg_name,
+                        getattr(repo, 'url', ''),
+                        getattr(repo, 'version', None),
+                        tag=_get_release_tag_safe(repo, pkg_name),
+                        error=shared_rel_failure.get('error'),
+                        permanent=True,
+                        failed_at=shared_rel_failure.get('failed_at'),
+                    )
+                is_known_failed = True
+    for resource_name in all_release_resources:
+        if _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name):
+            if not _run_single(resource_name, use_neighbor=False):
+                return
+            continue
+        if not is_known_failed and neighbor_pool is not None and has_release_cache_dict:
+            found, copied_val, neighbor_dist, copied_trunc = neighbor_pool.find_release_resource(
+                dist_name, pkg_name, repo, resource_name, cache_config
+            )
+            if found:
+                if not _run_single(
+                    resource_name, use_neighbor=False,
+                    pre_neighbor=(copied_val, neighbor_dist, copied_trunc),
+                ):
+                    return
+                continue
+        pending.append(resource_name)
+
+    if not pending:
+        return
+    if len(pending) == 1:
+        _run_single(pending[0], use_neighbor=False)
+        return
+
+    # 2. Fetch all pending release resources in one provider query, attributed to pending[0]'s span.
+    first_res = pending[0]
+    first_type = 'release:%s' % first_res
+    with active_profiler.span(
+        first_type, kind='fetch', resource_type=first_type, target=pkg_name,
+        dist_name=dist_name, deferred_label=True, report=True,
+    ) as first_span:
+        fetched = dist.get_release_resources(pkg_name, pending)
+        infos = _get_last_provider_fetch_infos(dist, '_manifest_providers') or {}
+        first_content = fetched.get(first_res)
+        first_fetch_type, first_status = _resolve_fetch_status(
+            infos.get(first_res), first_content, first_res
+        )
+        first_span.fetch_type = first_fetch_type
+        first_span.status = first_status
+        first_span.detail = (
+            'version=%s' % repo.version
+            if first_res == 'package.xml' and getattr(repo, 'version', None)
+            else None
+        )
+    _record_rel(first_fetch_type, first_span.duration_s)
+
+    if first_res == 'package.xml':
+        if not _validate_release_package_xml(
+            dist_name, pkg_name, repo, first_content, cache, has_release_cache_dict, errors,
+            drop_keys=pending[1:],
+        ):
+            return
+
+    for resource_name in pending[1:]:
+        content = fetched.get(resource_name)
+        fetch_type, status = _resolve_fetch_status(infos.get(resource_name), content, resource_name)
+        active_profiler.record_instant_fetch(
+            'release:%s' % resource_name, pkg_name, fetch_type, status=status,
+            dist_name=dist_name, detail='batched', kind='fetch', emit_console=True,
+        )
+        _record_rel(fetch_type, 0.0)
 
 
 def _fetch_release_resource(
@@ -1067,6 +1200,68 @@ def _sync_distribution_metadata(cache, index, dist_name):
         )
 
 
+def _prefetch_github_release_batch(
+    dist, dist_name, cache, release_work_items, all_release_resources,
+    has_release_cache_dict, effective_workers, run_failures=None,
+):
+    prefetched_repos = []
+    if not release_work_items or not _has_github_release_provider(dist):
+        return prefetched_repos
+    from .manifest_provider import github as github_mp
+    gh_requests = []
+    repos_by_url_tag = {}
+    for _, pkg_name, repo in release_work_items:
+        if getattr(repo, 'type', 'git') != 'git' or _is_release_pkg_failed(cache, pkg_name, repo):
+            continue
+        if run_failures is not None and run_failures.get_release_repo_failure(repo.url) is not None:
+            continue
+        missing_fps = [
+            fp for fp in all_release_resources
+            if not _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, fp)
+        ]
+        if not missing_fps:
+            continue
+        try:
+            release_tag = repo.get_release_tag(pkg_name)
+        except KeyError:
+            continue
+        if not release_tag:
+            continue
+        gh_requests.append((repo.url, release_tag, missing_fps))
+        repos_by_url_tag.setdefault((repo.url, release_tag), []).append(repo)
+
+    if not gh_requests:
+        return prefetched_repos
+
+    with trace_operation(
+        'cache:github_graphql_release_batch',
+        fetch_type='github_graphql',
+        target=dist_name,
+    ) as gql_span:
+        verified_tags, prefetched_files = github_mp.prefetch_github_release_resources(
+            gh_requests, max_workers=effective_workers
+        )
+        gql_span.detail = 'requested=%d, tags=%d, files=%d' % (
+            len(gh_requests), len(verified_tags), len(prefetched_files)
+        )
+    for (url, tag) in verified_tags:
+        for repo in repos_by_url_tag.get((url, tag), ()):
+            if hasattr(repo, 'record_verified_remote_tag'):
+                repo.record_verified_remote_tag(tag)
+    if prefetched_files:
+        touched_ids = set()
+        for (url, tag, norm_fp), content in prefetched_files.items():
+            for repo in repos_by_url_tag.get((url, tag), ()):
+                if id(repo) not in touched_ids:
+                    touched_ids.add(id(repo))
+                    prefetched_repos.append(repo)
+                tag_map = getattr(repo, '_prefetched_tag_files', None)
+                if tag_map is None:
+                    tag_map = {}
+                    repo._prefetched_tag_files = tag_map
+                tag_map[(tag, norm_fp)] = content
+    return prefetched_repos
+
 
 def _run_release_fetch_phase(
     dist, dist_name, cache, cache_config, neighbor_pool,
@@ -1118,24 +1313,19 @@ def _run_release_fetch_phase(
                     cache.release_resources.setdefault(pkg_name, {})['version'] = repo.version
             release_work_items.append((idx, pkg_name, repo))
 
-        prefetched_repos = []
+        prefetched_repos = _prefetch_github_release_batch(
+            dist, dist_name, cache, release_work_items, all_release_resources,
+            has_release_cache_dict, effective_workers, run_failures=run_failures,
+        )
 
         def _fetch_rel_item(item):
             idx, pkg_name, repo = item
             local_counts, local_durations, local_errors = {}, {}, []
-            for resource_name in all_release_resources:
-                content, fetch_type, _, dur_s = _fetch_release_resource(
-                    dist, dist_name, cache, pkg_name, repo, resource_name,
-                    cache_config, neighbor_pool, has_release_cache_dict, active_profiler,
-                    run_failures=run_failures,
-                )
-                local_counts[fetch_type] = local_counts.get(fetch_type, 0) + 1
-                local_durations[fetch_type] = local_durations.get(fetch_type, 0.0) + dur_s
-                if resource_name == 'package.xml':
-                    if not _validate_release_package_xml(
-                        dist_name, pkg_name, repo, content, cache, has_release_cache_dict, local_errors
-                    ):
-                        break
+            _fetch_release_package_resources(
+                dist, dist_name, cache, pkg_name, repo, all_release_resources,
+                cache_config, neighbor_pool, has_release_cache_dict, active_profiler,
+                local_counts, local_durations, local_errors, run_failures=run_failures,
+            )
             return idx, local_counts, local_durations, local_errors
 
         indexed_errors = []
