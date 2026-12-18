@@ -159,6 +159,34 @@ def _ensure_str_keys(obj):
     return obj
 
 
+def _resolve_git_remote_ref_details(url, version):
+    clone_url = normalize_git_url(url)
+    try:
+        result = run_git_with_backoff(
+            lambda: Git().command('ls-remote', clone_url, version),
+            url,
+            sleep_fn=time.sleep,
+        )
+    except HostRateLimitError as e:
+        return None, str(e), {'returncode': 1, 'output': '', 'error': str(e), 'rate_limited': True}
+    output = result.get('output') or ''
+    if result['returncode'] != 0 or not output.strip():
+        error_msg = result.get('error') if result['returncode'] != 0 else None
+        return None, error_msg, result
+    # Split by line first and take the last line, to squelch any preamble output, for example
+    # a known host key validation notice.
+    return output.rstrip().split('\n')[-1].split('\t')[0], None, result
+
+
+def resolve_git_remote_ref(url, version):
+    """Resolve a git remote branch or tag reference to its commit hash via ``git ls-remote``.
+
+    Returns ``(remote_hash, error_msg)`` where ``remote_hash`` is a non-empty string on success,
+    or ``None`` on failure.
+    """
+    remote_hash, error_msg, _ = _resolve_git_remote_ref_details(url, version)
+    return remote_hash, error_msg
+
 
 def _utc_now():
     """Return the current timezone-aware UTC datetime."""
@@ -192,6 +220,81 @@ def _age_seconds(timestamp, now=None):
     else:
         current = now.astimezone().replace(tzinfo=None)
     return (current - timestamp).total_seconds()
+
+
+def _effective_source_repo(dist_file, repo_name, fallback_src_to_doc):
+    repo_entry = dist_file.repositories.get(repo_name)
+    if repo_entry is None:
+        return None
+    if repo_entry.source_repository is not None or not fallback_src_to_doc:
+        return repo_entry.source_repository
+    return repo_entry.doc_repository
+
+
+def _is_source_entry_complete(repo_cache, target_config):
+    return get_resource_registry().is_source_entry_complete(repo_cache, target_config)
+
+
+def _build_source_url_index(cache_obj, require_nonempty=False, key_by_type=True):
+    """Index cached source repositories in *cache_obj* by ``(type, url)`` or ``url``."""
+    idx = {}
+    fallback = cache_obj.config.fallback_src_to_doc
+    for r_name, rc in (cache_obj.source_repo_resources or {}).items():
+        if not isinstance(rc, SourceRepositoryCache) or (require_nonempty and len(rc) == 0):
+            continue
+        old_repo = _effective_source_repo(cache_obj.distribution_file, r_name, fallback)
+        if old_repo is None or not old_repo.url:
+            continue
+        key = (old_repo.type, old_repo.url) if key_by_type else old_repo.url
+        idx.setdefault(key, []).append((r_name, old_repo, rc))
+    return idx
+
+
+def _find_source_candidates_in_cache(
+    cache_obj, label, priority, repo_name, target_repo, target_config,
+    url_indexes, allow_unmatched_direct=False,
+):
+    """Find matching :class:`_SourceCandidate` entries for *repo_name* inside *cache_obj*."""
+    direct = (cache_obj.source_repo_resources or {}).get(repo_name)
+    if isinstance(direct, SourceRepositoryCache):
+        old_repo = _effective_source_repo(
+            cache_obj.distribution_file, repo_name, cache_obj.config.fallback_src_to_doc
+        )
+        if old_repo is not None:
+            if old_repo.type == target_repo.type and old_repo.url == target_repo.url:
+                return [
+                    _SourceCandidate(
+                        label, priority, direct,
+                        branch_matches=(old_repo.version == target_repo.version),
+                        complete=_is_source_entry_complete(direct, target_config),
+                    )
+                ]
+        elif allow_unmatched_direct:
+            return [
+                _SourceCandidate(
+                    label, priority, direct,
+                    branch_matches=False,
+                    complete=_is_source_entry_complete(direct, target_config),
+                )
+            ]
+
+    if target_repo.url:
+        cid = id(cache_obj)
+        idx = url_indexes.get(cid)
+        if idx is None:
+            idx = _build_source_url_index(cache_obj)
+            url_indexes[cid] = idx
+        matches = idx.get((target_repo.type, target_repo.url), ())
+        if matches:
+            return [
+                _SourceCandidate(
+                    label, priority, rc,
+                    branch_matches=(old_repo.version == target_repo.version),
+                    complete=_is_source_entry_complete(rc, target_config),
+                )
+                for _, old_repo, rc in matches
+            ]
+    return []
 
 
 def _make_failure_entry(url, version, error=None, permanent=False, failed_at=None, tag=None):
@@ -244,6 +347,21 @@ def _select_newest_failure(failure_maps, name, url, version, tag=None, max_age=N
     return copy.deepcopy(best_entry) if best_entry is not None else None
 
 
+def _pick_release_resource(res_key, labeled_pkgs, allow_none=True):
+    """Select the best ``(label, pkg_dict)`` holding *res_key* from ordered candidate packages."""
+    fallback = (None, None)
+    for label, pkg_data in labeled_pkgs:
+        if res_key == 'package.xml':
+            if isinstance(pkg_data.get('package.xml'), str) and pkg_data['package.xml']:
+                return label, pkg_data
+        elif res_key in pkg_data:
+            if pkg_data[res_key] is not None:
+                return label, pkg_data
+            if allow_none and fallback[1] is None:
+                fallback = (label, pkg_data)
+    return fallback
+
+
 def _is_release_entry_complete(rel_entry, target_config):
     if not isinstance(rel_entry, dict):
         return False
@@ -254,6 +372,15 @@ def _is_release_entry_complete(rel_entry, target_config):
         elif res_key not in rel_entry:
             return False
     return True
+class _SourceCandidate(object):
+    __slots__ = ('source', 'priority', 'repo_cache', 'branch_matches', 'complete')
+
+    def __init__(self, source, priority, repo_cache, branch_matches, complete=True):
+        self.source = source
+        self.priority = priority
+        self.repo_cache = repo_cache
+        self.branch_matches = branch_matches
+        self.complete = complete
 
 
 def _max_lines_decreased(old_max, new_max):
@@ -816,7 +943,6 @@ def _export_rosdep_resources(rosdep_resources):
     if isinstance(ts, str) and parse_iso_timestamp(ts) is not None:
         out['last_update_time'] = format_utc_timestamp(ts, strip_microseconds=True)
     return out
-
 
 
 class DistributionCache(object):
@@ -1451,6 +1577,341 @@ class DistributionCache(object):
             data['rosdep_resources'] = _export_rosdep_resources(self.rosdep_resources)
         return data
 
+    @staticmethod
+    def _get_release_identity(dist_file, pkg_name):
+        pkg = dist_file.release_packages.get(pkg_name)
+        if pkg is None:
+            return None
+        repo_entry = dist_file.repositories.get(pkg.repository_name)
+        if repo_entry is None or repo_entry.release_repository is None:
+            return None
+        repo = repo_entry.release_repository
+        try:
+            tag = repo.get_release_tag(pkg_name) if repo.version is not None else None
+        except KeyError:
+            tag = None
+        return (repo.type, repo.url, repo.version, tag)
+
+    @staticmethod
+    def _candidate_sort_key(cand):
+        ts = _to_utc_datetime(cand.repo_cache.last_update_time())
+        has_ts = 1 if ts is not None else 0
+        ts_val = ts.timestamp() if ts is not None else float('-inf')
+        return (1 if cand.complete else 0, has_ts, ts_val, -cand.priority)
+
+    def _prepare_secondary_caches(self, secondary_caches):
+        prepared = []
+        if not secondary_caches:
+            return prepared
+        raw_items = list(secondary_caches)
+        for idx, item in enumerate(raw_items):
+            if isinstance(item, tuple) and len(item) == 2:
+                label, sec_cache = item
+            else:
+                label = 'remote' if len(raw_items) == 1 else ('remote_%d' % (idx + 1))
+                sec_cache = item
+            if not isinstance(sec_cache, DistributionCache) or sec_cache is self:
+                continue
+            if sec_cache.config != self.config:
+                sec_copy = copy.deepcopy(sec_cache)
+                sec_copy.apply_config(self.config)
+                sec_cache = sec_copy
+            prepared.append((str(label), sec_cache))
+        return prepared
+
+    @classmethod
+    def _valid_release_entry(cls, cand_cache, pkg_name, target_identity):
+        """Return *cand_cache*'s release resource dict if it matches *target_identity*, else None."""
+        pkg_data = cand_cache.release_resources.get(pkg_name)
+        if not isinstance(pkg_data, dict) or pkg_name not in cand_cache.distribution_file.release_packages:
+            return None
+        if cls._get_release_identity(cand_cache.distribution_file, pkg_name) != target_identity:
+            return None
+        target_version = target_identity[2]
+        cached_version = pkg_data.get('version')
+        if cached_version is not None and target_version is not None and cached_version != target_version:
+            return None
+        return pkg_data
+
+    def _validate_and_merge_release_resources(self, dist_file, prepared_secondaries):
+        dist_name = self.distribution_file.name
+        rel_start = time.perf_counter()
+        total_release_pkgs = len(dist_file.release_packages.keys())
+        dropped_count = new_count = kept_count = merged_count = 0
+        source_counts = {}
+        has_secondary = bool(prepared_secondaries)
+        enabled_rel = self.config.enabled_release_resources()
+
+        with trace_operation('cache:validate_release', target=dist_name):
+            for pkg_name in sorted(dist_file.release_packages.keys()):
+                target_identity = self._get_release_identity(dist_file, pkg_name)
+                target_version = target_identity[2] if target_identity is not None else None
+                in_old_dist = pkg_name in self.distribution_file.release_packages
+                self_pkg = (
+                    self._valid_release_entry(self, pkg_name, target_identity)
+                    if target_identity is not None else None
+                )
+
+                if not has_secondary:
+                    if not in_old_dist:
+                        logger.debug("Skipping %s because not in the distro." % pkg_name)
+                        self.release_resources.pop(pkg_name, None)
+                        new_count += 1
+                    elif pkg_name in self.release_resources and self_pkg is None:
+                        logger.debug("Dropping release resources package cache for %s" % pkg_name)
+                        dropped_count += 1
+                        del self.release_resources[pkg_name]
+                    elif pkg_name in self.release_resources:
+                        kept_count += 1
+                    continue
+
+                valid_secs = []
+                if target_identity is not None and target_version is not None:
+                    for label, sec_cache in prepared_secondaries:
+                        sec_pkg = self._valid_release_entry(sec_cache, pkg_name, target_identity)
+                        if sec_pkg is not None:
+                            valid_secs.append((label, sec_pkg))
+
+                if self_pkg is None:
+                    had_local_stale = pkg_name in self.release_resources
+                    if had_local_stale:
+                        logger.debug("Dropping release resources package cache for %s" % pkg_name)
+                        del self.release_resources[pkg_name]
+                    merged_pkg = {'version': target_version}
+                    winning_labels = set()
+                    for res_key in enabled_rel:
+                        chosen_label, chosen_pkg = _pick_release_resource(res_key, valid_secs)
+                        if chosen_pkg is not None:
+                            merged_pkg[res_key] = copy.deepcopy(chosen_pkg[res_key])
+                            set_truncation_entry(
+                                merged_pkg, res_key, get_truncation_entry(chosen_pkg, res_key)
+                            )
+                            winning_labels.add(chosen_label)
+                    if winning_labels:
+                        self.release_resources[pkg_name] = merged_pkg
+                        kept_count += 1
+                        if len(winning_labels) == 1:
+                            only_label = next(iter(winning_labels))
+                            source_counts[only_label] = source_counts.get(only_label, 0) + 1
+                        else:
+                            merged_count += 1
+                    elif had_local_stale or any(pkg_name in sc.release_resources for _, sc in prepared_secondaries):
+                        dropped_count += 1
+                    else:
+                        new_count += 1
+                else:
+                    filled_from_sec = False
+                    if valid_secs:
+                        for res_key in enabled_rel:
+                            if res_key == 'package.xml':
+                                self_has = isinstance(self_pkg.get('package.xml'), str) and bool(self_pkg['package.xml'])
+                                self_is_none = False
+                            else:
+                                self_has = res_key in self_pkg
+                                self_is_none = self_has and self_pkg[res_key] is None
+                            if not self_has or self_is_none:
+                                _, chosen_pkg = _pick_release_resource(
+                                    res_key, valid_secs, allow_none=not self_has
+                                )
+                                if chosen_pkg is not None:
+                                    self_pkg[res_key] = copy.deepcopy(chosen_pkg[res_key])
+                                    set_truncation_entry(
+                                        self_pkg, res_key, get_truncation_entry(chosen_pkg, res_key)
+                                    )
+                                    filled_from_sec = True
+                    if target_version is not None and 'version' not in self_pkg:
+                        self_pkg['version'] = target_version
+                    kept_count += 1
+                    if filled_from_sec:
+                        merged_count += 1
+                    else:
+                        source_counts['local'] = source_counts.get('local', 0) + 1
+
+        rel_dur = time.perf_counter() - rel_start
+        extra = ''
+        if has_secondary:
+            parts = [
+                '%s=%d' % (lbl, source_counts.get(lbl, 0))
+                for lbl in (['local'] + [lbl for lbl, _ in prepared_secondaries])
+            ] + ['merged=%d' % merged_count]
+            extra = ', ' + ', '.join(parts)
+        print(
+            '- validated %d release package cache entries (kept=%d, dropped=%d, new=%d%s, %.2fs)'
+            % (total_release_pkgs, kept_count, dropped_count, new_count, extra, rel_dur),
+            flush=True,
+        )
+
+    def _collect_source_candidates(self, dist_file, prepared_secondaries):
+        """Collect per-repo source cache candidates across ``self`` and *prepared_secondaries*."""
+        url_indexes = {}
+        all_sources = [('local', 0, self)] + [
+            (label, idx + 1, sec_cache) for idx, (label, sec_cache) in enumerate(prepared_secondaries)
+        ]
+        # Include all existing local entries so obsolete/URL-changed entries are validated & dropped cleanly
+        candidates_by_repo = {repo_name: [] for repo_name in self.source_repo_resources.keys()}
+        for repo_name in dist_file.repositories.keys():
+            target_repo = _effective_source_repo(dist_file, repo_name, self.config.fallback_src_to_doc)
+            if target_repo is None:
+                continue
+            cands = []
+            for label, priority, cache_obj in all_sources:
+                cands.extend(
+                    _find_source_candidates_in_cache(
+                        cache_obj, label, priority, repo_name, target_repo, self.config,
+                        url_indexes, allow_unmatched_direct=(cache_obj is self and not prepared_secondaries),
+                    )
+                )
+            if cands:
+                candidates_by_repo[repo_name] = cands
+        return candidates_by_repo
+
+    def _store_winning_source_candidate(self, repo, winner, refresh_time=False):
+        with self._lock:
+            existing = self.source_repo_resources.get(repo)
+            if winner.source == 'local' and winner.repo_cache is existing:
+                entry = existing
+            else:
+                entry = copy.deepcopy(winner.repo_cache)
+                self.source_repo_resources[repo] = entry
+            if refresh_time:
+                entry.set_last_update_time(_utc_now())
+
+    def _validate_source_repo_candidates(
+        self, dist_file, repo, candidates, min_update_delta, known_remote_refs,
+        ref_locks=None, graphql_resolved_keys=None,
+    ):
+        """Validate candidate cached source repo entries for *repo*.
+
+        Returns ``(fetch_type, status, winner_source)``.
+        """
+        source_repository = _effective_source_repo(dist_file, repo, self.config.fallback_src_to_doc)
+        if not source_repository or not candidates:
+            logger.debug('Unable to find valid source repository info for repo "%s".' % repo)
+            with self._lock:
+                self.source_repo_resources.pop(repo, None)
+            return 'obsolete', 'dropped', None
+
+        ref_key = (source_repository.url, source_repository.version)
+        with self._lock:
+            can_use_known = (
+                known_remote_refs is not None
+                and source_repository.type == 'git'
+                and source_repository.version is not None
+            )
+            has_known_key = can_use_known and ref_key in known_remote_refs
+            known_hash = known_remote_refs.get(ref_key) if can_use_known else None
+
+        if source_repository.version and ref_is_hash(source_repository.version):
+            target_sha = source_repository.version
+            matching = [c for c in candidates if c.repo_cache.ref() == target_sha]
+            if matching:
+                winner = max(matching, key=self._candidate_sort_key)
+                self._store_winning_source_candidate(repo, winner, refresh_time=False)
+                return 'pinned_hash', 'kept', winner.source
+            with self._lock:
+                self.source_repo_resources.pop(repo, None)
+            return 'pinned_hash', 'dropped', None
+
+        if known_hash is not None:
+            fetch_type = (
+                'github_graphql'
+                if graphql_resolved_keys and ref_key in graphql_resolved_keys
+                else 'known_remote_ref'
+            )
+            matching = [c for c in candidates if c.repo_cache.ref() == known_hash]
+            if matching:
+                winner = max(matching, key=self._candidate_sort_key)
+                self._store_winning_source_candidate(repo, winner, refresh_time=True)
+                return fetch_type, 'kept', winner.source
+            logger.debug('Repo "%s" has moved to %s, dropping cache.' % (repo, known_hash))
+            with self._lock:
+                self.source_repo_resources.pop(repo, None)
+            return fetch_type, 'dropped', None
+
+        if min_update_delta > 0:
+            now = _utc_now()
+            fresh = [
+                c for c in candidates
+                if c.branch_matches
+                and c.repo_cache.last_update_time() is not None
+                and _age_seconds(c.repo_cache.last_update_time(), now=now) < min_update_delta
+            ]
+            if fresh:
+                winner = max(fresh, key=self._candidate_sort_key)
+                self._store_winning_source_candidate(repo, winner, refresh_time=False)
+                return 'ttl_skip', 'kept', winner.source
+
+        if source_repository.type != 'git' or not source_repository.version:
+            logger.debug(
+                'Unable to check hash for non-git or unversioned repo "%s", dropping cache entry.' % repo
+            )
+            with self._lock:
+                self.source_repo_resources.pop(repo, None)
+            return 'non_git_or_unversioned', 'dropped', None
+
+        if has_known_key:
+            logger.warning(
+                "Unable to check hash for branch %s of %s, dropping cache entry." %
+                (source_repository.version, source_repository.url))
+            with self._lock:
+                self.source_repo_resources.pop(repo, None)
+            if self._should_record_ls_remote_failure(source_repository, {'returncode': 1}):
+                self.record_source_repo_failure(
+                    repo,
+                    source_repository.url,
+                    source_repository.version,
+                    error='Remote reference "%s" unavailable in %s' % (
+                        source_repository.version, source_repository.url
+                    ),
+                    permanent=False,
+                )
+            return 'known_remote_ref_failed', 'failed', None
+
+        ref_lock = None
+        if ref_locks is not None:
+            with self._lock:
+                ref_lock = ref_locks.setdefault(ref_key, threading.Lock())
+        fetch_type, source_hash, error_msg, result = self._resolve_source_ref(
+            source_repository, ref_key, known_remote_refs, ref_lock,
+        )
+        if source_hash is None:
+            if error_msg:
+                logger.warning(
+                    "Unable to check hash for branch %s of %s (%s), dropping cache entry." %
+                    (source_repository.version, source_repository.url, error_msg))
+            else:
+                logger.warning(
+                    "Unable to check hash for branch %s of %s, dropping cache entry." %
+                    (source_repository.version, source_repository.url))
+            with self._lock:
+                self.source_repo_resources.pop(repo, None)
+            if result is not None and self._should_record_ls_remote_failure(source_repository, result):
+                is_missing_ref = (
+                    result.get('returncode') == 0 and not (result.get('output') or '').strip()
+                )
+                is_permanent = is_missing_ref or is_permanent_git_error(error_msg)
+                failure_err = error_msg or (
+                    'Remote reference "%s" not found in %s' % (
+                        source_repository.version, source_repository.url
+                    )
+                )
+                self.record_source_repo_failure(
+                    repo, source_repository.url, source_repository.version,
+                    error=failure_err, permanent=is_permanent,
+                )
+            return fetch_type, 'failed', None
+
+        matching = [c for c in candidates if c.repo_cache.ref() == source_hash]
+        if matching:
+            winner = max(matching, key=self._candidate_sort_key)
+            self._store_winning_source_candidate(repo, winner, refresh_time=True)
+            return fetch_type, 'kept', winner.source
+
+        logger.debug('Repo "%s" has moved to %s, dropping cache.' % (repo, source_hash))
+        with self._lock:
+            self.source_repo_resources.pop(repo, None)
+        return fetch_type, 'dropped', None
+
     def _merge_and_prune_failed_release_packages(
         self, dist_file, existing_local_failures, prepared_secondaries
     ):
@@ -1524,19 +1985,197 @@ class DistributionCache(object):
                 if best is not None:
                     self.failed_source_repos[repo] = best
 
-    def update_distribution(self, distribution_file_data):
+    def _resolve_source_ref(self, source_repository, ref_key, known_remote_refs, ref_lock):
+        """Resolve *ref_key* via git ls-remote, deduplicating concurrent checks on the same ref."""
+        def _do():
+            if known_remote_refs is not None:
+                with self._lock:
+                    if ref_key in known_remote_refs:
+                        existing = known_remote_refs[ref_key]
+                        if existing is not None:
+                            return 'known_remote_ref', existing, None, None
+                        return 'known_remote_ref_failed', None, None, {'returncode': 1}
+            resolved_hash, err_msg, res = _resolve_git_remote_ref_details(
+                source_repository.url, source_repository.version
+            )
+            if known_remote_refs is not None and not (res and res.get('rate_limited')):
+                with self._lock:
+                    known_remote_refs[ref_key] = resolved_hash
+            return 'git_ls_remote', resolved_hash, err_msg, res
+
+        if ref_lock is not None:
+            with ref_lock:
+                return _do()
+        return _do()
+
+    def update_distribution(
+        self, distribution_file_data, known_remote_refs=None, max_workers=None, secondary_caches=None
+    ):
+        dist_name = self.distribution_file.name
+        prepared_secondaries = self._prepare_secondary_caches(secondary_caches)
+        has_secondary = bool(prepared_secondaries)
+
+        # remove packages which are not in the old distribution file
         self._remove_obsolete_entries()
+
+        # determine differences in doc and source entries
+        old_dist_file_data = self._distribution_file_data if isinstance(self._distribution_file_data, list) else [self._distribution_file_data]
+        new_dist_file_data = distribution_file_data if isinstance(distribution_file_data, list) else [distribution_file_data]
+        if len(new_dist_file_data) == len(old_dist_file_data):
+            for old_data, new_data in zip(old_dist_file_data, new_dist_file_data):
+                if not new_data['repositories']:
+                    continue
+                for repo_name in sorted(new_data['repositories'].keys()):
+                    repo = new_data['repositories'][repo_name]
+                    for section in ['doc', 'source']:
+                        if section not in repo:
+                            continue
+                        if repo_name in (old_data['repositories'] or []) and \
+                                section in old_data['repositories'][repo_name] and \
+                                old_data['repositories'][repo_name][section] == repo[section]:
+                            continue
+                        # section is either different or doesn't exist before
+                        logger.debug("Updated '%s' entry for repository '%s'" % (section, repo_name))
+
         self._distribution_file_data = distribution_file_data
-        dist_file = create_distribution_file(self.distribution_file.name, self._distribution_file_data)
-        for pkg_name in sorted(dist_file.release_packages.keys()):
-            if pkg_name not in self.distribution_file.release_packages:
-                self.release_resources.pop(pkg_name, None)
-                continue
-            if pkg_name in self.release_resources and self._get_repo_info(dist_file, pkg_name) != self._get_repo_info(self.distribution_file, pkg_name):
-                del self.release_resources[pkg_name]
+        dist_file = create_distribution_file(dist_name, self._distribution_file_data)
+
+        # Snapshot historical local release failures; merge/prune after release validation.
+        existing_local_release_failures = dict(self.failed_release_packages)
+        self.failed_release_packages = {}
+
+        # Validate and merge release package caches against target distribution_file
+        self._validate_and_merge_release_resources(dist_file, prepared_secondaries)
+        self._merge_and_prune_failed_release_packages(
+            dist_file, existing_local_release_failures, prepared_secondaries
+        )
+
+        # Snapshot historical local failures; validation may record brand-new failures into
+        # self.failed_source_repos, and historical failures are merged/pruned afterwards.
+        existing_local_failures = dict(self.failed_source_repos)
+        self.failed_source_repos = {}
+
+        shared_refs = known_remote_refs
+        candidates_by_repo = self._collect_source_candidates(dist_file, prepared_secondaries)
+        if candidates_by_repo:
+            start_time = time.perf_counter()
+            repos_to_validate = sorted(candidates_by_repo.keys())
+            total_source_repos = len(repos_to_validate)
+            dropped_count = 0
+            kept_count = 0
+            method_counts = {}
+            source_counts = {}
+            min_update_delta = self.config.min_update_delta
+            effective_workers = int(max_workers) if max_workers is not None else 1
+            if effective_workers < 1:
+                raise ValueError('max_workers must be >= 1, got %r' % (max_workers,))
+            ref_locks = {} if effective_workers > 1 else None
+            if shared_refs is None and (effective_workers > 1 or has_secondary):
+                shared_refs = {}
+            graphql_resolved_keys = None
+
+            github_ref_pairs = []
+            now_prescan = _utc_now()
+            for repo_name in repos_to_validate:
+                cands = candidates_by_repo[repo_name]
+                if not cands:
+                    continue
+                source_repository = _effective_source_repo(dist_file, repo_name, self.config.fallback_src_to_doc)
+                if (
+                    not source_repository
+                    or source_repository.type != 'git'
+                    or not source_repository.version
+                    or ref_is_hash(source_repository.version)
+                ):
+                    continue
+                ref_key = (source_repository.url, source_repository.version)
+                if shared_refs is not None and ref_key in shared_refs:
+                    continue
+                if min_update_delta > 0 and any(
+                    c.branch_matches
+                    and c.repo_cache.last_update_time() is not None
+                    and _age_seconds(c.repo_cache.last_update_time(), now=now_prescan) < min_update_delta
+                    for c in cands
+                ):
+                    continue
+                if extract_host(source_repository.url) != 'github.com':
+                    continue
+                github_ref_pairs.append(ref_key)
+
+            def _validate_one(repo_name):
+                with trace_fetch('cache:validate_source_ref', repo_name, dist_name=dist_name) as vspan:
+                    fetch_type, status, winner_source = self._validate_source_repo_candidates(
+                        dist_file, repo_name, candidates_by_repo[repo_name],
+                        min_update_delta, shared_refs,
+                        ref_locks=ref_locks, graphql_resolved_keys=graphql_resolved_keys,
+                    )
+                    detail = ('source=%s' % winner_source) if (has_secondary and winner_source) else None
+                    vspan.fetch_type = fetch_type
+                    vspan.status = status
+                    vspan.detail = detail
+                return fetch_type, status, winner_source
+
+            with trace_operation('cache:validate_source', target=dist_name):
+                if github_ref_pairs:
+                    from .manifest_provider import github as github_mp
+                    with trace_operation(
+                        'cache:github_graphql_batch', fetch_type='github_graphql', target=dist_name
+                    ) as gql_span:
+                        graphql_resolved = github_mp.resolve_github_remote_refs(
+                            github_ref_pairs, max_workers=effective_workers
+                        )
+                        gql_span.detail = 'requested=%d, resolved=%d' % (
+                            len(github_ref_pairs), len(graphql_resolved)
+                        )
+                    if graphql_resolved:
+                        if shared_refs is None:
+                            shared_refs = {}
+                        with self._lock:
+                            for ref_key, sha in graphql_resolved.items():
+                                if ref_key not in shared_refs:
+                                    shared_refs[ref_key] = sha
+                        graphql_resolved_keys = set(graphql_resolved.keys())
+
+                for fetch_type, status, winner_source in _run_parallel(
+                    repos_to_validate, _validate_one, effective_workers, 'rosdistro-val'
+                ):
+                    method_counts[fetch_type] = method_counts.get(fetch_type, 0) + 1
+                    if status == 'kept':
+                        kept_count += 1
+                        if winner_source:
+                            source_counts[winner_source] = source_counts.get(winner_source, 0) + 1
+                    else:
+                        dropped_count += 1
+            end_time = time.perf_counter()
+            summary_parts = []
+            if has_secondary:
+                for lbl in (['local'] + [lbl for lbl, _ in prepared_secondaries]):
+                    summary_parts.append('%s=%d' % (lbl, source_counts.get(lbl, 0)))
+            for k, v in sorted(method_counts.items()):
+                summary_parts.append('%s=%d' % (k, v))
+            print(
+                '- validated %d source repository cache entries (kept=%d, dropped=%d%s, %.2fs)'
+                % (
+                    total_source_repos,
+                    kept_count,
+                    dropped_count,
+                    (', ' + ', '.join(summary_parts)) if summary_parts else '',
+                    end_time - start_time,
+                ),
+                flush=True,
+            )
+
+        # Merge and prune historical negative-cache entries after source validation
+        self._merge_and_prune_failed_source_repos(
+            dist_file, existing_local_failures, prepared_secondaries, shared_refs
+        )
+
         self.distribution_file = dist_file
         self.distribution_file.source_packages = self.get_source_packages()
+
+        # remove packages which are not in the new distribution file
         self._remove_obsolete_entries()
+
 
     def get_source_packages(self):
         """ Returns dictionary mapping source package names to Package() objects. """
