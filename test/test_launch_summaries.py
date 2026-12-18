@@ -1,12 +1,152 @@
+import copy
+import gzip
+import io
 import json
 
+from jsonschema import Draft202012Validator, ValidationError
+import pytest
+
+from rosdistro import (
+    CachedManifestProvider,
+    CachedSourceManifestProvider,
+    Distribution,
+    DistributionCache,
+    ResourceNotCrawledError,
+    get_cached_distribution,
+    get_index,
+    load_cache_data,
+    load_cache_yaml,
+)
+from rosdistro.distribution_cache import CacheConfig
+from rosdistro.distribution_cache_generator import generate_distribution_caches
+from rosdistro.fetch_reporter import FetchReporter, use_reporter
+from rosdistro.manifest_provider.engine import ManifestQuery, fetch_source_cache
+from rosdistro.rate_limiter import HostRateLimitError
+from rosdistro.release_repository_specification import ReleaseRepositorySpecification
+from rosdistro.resource_scanners import get_resource_registry
 from rosdistro.resource_scanners.launch_parser import (
     MAX_DESCRIPTION_LENGTH,
     MAX_EXPR_LENGTH,
     parse_launch_file,
 )
+from rosdistro.source_repository_cache import SourceRepositoryCache
 
-from .helpers import assert_all_dict_keys_str
+from . import path_to_url
+from .helpers import (
+    MemoryProvider,
+    assert_all_dict_keys_str,
+    init_git_repo,
+    load_schema,
+    load_validator,
+    pkg_xml,
+    sample_dist_file_data,
+    src_repo,
+    validate_cache_data,
+    write_index_and_distros,
+)
+
+
+def test_launch_summaries_config_and_no_max_lines():
+    registry = get_resource_registry()
+    assert not registry.resource_supports_max_lines('launch_summaries')
+    assert 'launch_summaries' in registry.default_source_package_resources()
+
+    minimal = CacheConfig.minimal()
+    extended = CacheConfig.extended()
+    assert minimal.is_source_resource_enabled('launch_summaries') is False
+    assert minimal.to_dict()['source_package_resources']['launch_summaries'] == {'enabled': False}
+    assert extended.is_source_resource_enabled('launch_summaries') is True
+    assert extended.to_dict()['source_package_resources']['launch_summaries'] == {'enabled': True}
+    assert extended.get_source_resource_max_lines('launch_summaries') is None
+
+    cfg = CacheConfig({'source_package_resources': {'launch_summaries': 20}})
+    assert cfg.to_dict()['source_package_resources']['launch_summaries'] == {'enabled': True}
+    assert cfg.get_source_resource_max_lines('launch_summaries') is None
+
+
+def test_launch_summaries_schema_validation_rejections_v2_isolation_and_json_roundtrip():
+    schema = load_schema()
+    Draft202012Validator.check_schema(schema)
+    validator = load_validator()
+
+    cache = DistributionCache(
+        'rolling',
+        distribution_file_data=sample_dist_file_data(),
+        config=CacheConfig.extended(),
+    )
+    rc = SourceRepositoryCache.from_ref('deadbeef')
+    rc.add('my_pkg', 'src/my_pkg', pkg_xml('my_pkg'), 'package.xml')
+    rc.add('my_pkg', 'src/my_pkg', ['launch/nav.launch.py'], 'launch_files')
+    rc.add(
+        'my_pkg',
+        'src/my_pkg',
+        {
+            r'launch\nav.launch.py': {
+                'format': 'python',
+                'description': 'Launch navigation',
+                'args': [
+                    {
+                        'name': 'use_sim_time',
+                        'default': 'false',
+                        'description': 'Use Gazebo clock',
+                        'choices': ['true', 'false'],
+                    },
+                    {'name': 'params_file', 'default': None, 'description': None},
+                ],
+                'nodes': [{
+                    'package': 'nav2_planner',
+                    'executable': 'planner_server',
+                    'plugin': None,
+                    'name': 'planner_server',
+                }],
+                'includes': ['$(find-pkg-share nav2_bringup)/launch/loc.launch.py'],
+            },
+        },
+        'launch_summaries',
+    )
+    cache.source_repo_resources['my_repo'] = rc
+
+    assert list(rc['my_pkg']['launch_summaries'].keys()) == ['launch/nav.launch.py']
+
+    v3_data = cache.get_data(version=3)
+    validator.validate(v3_data)
+    reloaded = json.loads(json.dumps(v3_data, allow_nan=False))
+    validator.validate(reloaded)
+    assert_all_dict_keys_str(reloaded)
+
+    for empty_val in ({}, None):
+        variant = copy.deepcopy(reloaded)
+        variant['repositories']['my_repo']['packages']['my_pkg']['source']['launch_summaries'] = empty_val
+        validator.validate(variant)
+
+    # V2 legacy cache MUST NOT emit launch_summaries
+    v2_data = cache.get_legacy_data(include_source=True)
+    assert v2_data['source_repo_package_xmls']['my_repo'] == {
+        '_ref': 'deadbeef',
+        'my_pkg': ['src/my_pkg', pkg_xml('my_pkg')],
+    }
+    assert cache.get_data(version=2, include_source=True) == v2_data
+
+    bad_summaries = [
+        'not-a-dict',
+        ['launch/a.py'],
+        {'launch/a.py': None},
+        {'launch/a.py': {'format': 'bash', 'args': [], 'nodes': [], 'includes': []}},
+        {'launch/a.py': {'format': 'python', 'nodes': [], 'includes': []}},
+        {'launch/a.py': {'format': 'python', 'args': [], 'nodes': [], 'includes': [], 'extra': 1}},
+        {'launch/a.py': {'format': 'python', 'args': [{'default': '1'}], 'nodes': [], 'includes': []}},
+        {'launch/a.py': {'format': 'python', 'args': [{'name': 'a', 'default': False}], 'nodes': [], 'includes': []}},
+        {'launch/a.py': {'format': 'python', 'args': [{'name': 'a', 'choices': [1, 2]}], 'nodes': [], 'includes': []}},
+        {'launch/a.py': {'format': 'python', 'args': [{'name': 'a', 'unknown': 'x'}], 'nodes': [], 'includes': []}},
+        {'launch/a.py': {'format': 'python', 'args': [], 'nodes': [{'package': 123}], 'includes': []}},
+        {'launch/a.py': {'format': 'python', 'args': [], 'nodes': [{'extra': 'x'}], 'includes': []}},
+        {'launch/a.py': {'format': 'python', 'args': [], 'nodes': [], 'includes': [123]}},
+    ]
+    for bad_summary in bad_summaries:
+        broken = copy.deepcopy(reloaded)
+        broken['repositories']['my_repo']['packages']['my_pkg']['source']['launch_summaries'] = bad_summary
+        with pytest.raises(ValidationError):
+            validator.validate(broken)
 
 
 def test_parse_python_launch_file_comprehensive_and_never_executes(tmp_path):
@@ -240,3 +380,127 @@ launch:
     assert parse_launch_file('launch/broken.yaml', 'launch:\n  - [unclosed\n') is None
     assert parse_launch_file('launch/readme.txt', 'hello') is None
     assert parse_launch_file('launch/x.py', None) is None
+
+
+def test_engine_launch_summaries_prefetch_errors_and_release_query():
+    files = {
+        'pkg_a/package.xml': pkg_xml('pkg_a'),
+        'pkg_a/launch/good.launch.py': '"""Good launch."""\nDeclareLaunchArgument("a", default_value="1")\n',
+        'pkg_a/launch/broken.launch.py': 'def oops(:\n',
+        'pkg_a/launch/bad_utf8.launch.xml': '<launch/>',
+        'pkg_a/launch/flaky.launch.yaml': 'launch: []\n',
+        'pkg_a/launch/missing.launch': None,
+        'pkg_b/package.xml': pkg_xml('pkg_b'),
+    }
+    provider = MemoryProvider(
+        files=files,
+        read_errors={
+            'pkg_a/launch/bad_utf8.launch.xml': UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'bad'),
+            'pkg_a/launch/flaky.launch.yaml': RuntimeError('timeout'),
+        },
+    )
+    stream = io.StringIO()
+    with use_reporter(FetchReporter(debug=True, console_stream=stream)):
+        cache = fetch_source_cache(provider, src_repo(), filepaths=('launch_summaries',), metadata=())
+
+    assert 'launch_files' not in cache['pkg_a']
+    assert list(cache['pkg_a']['launch_summaries'].keys()) == ['launch/good.launch.py']
+    assert cache['pkg_a']['launch_summaries']['launch/good.launch.py']['args'] == [
+        {'name': 'a', 'default': '1', 'description': None},
+    ]
+    assert cache['pkg_b']['launch_summaries'] == {}
+    assert any('pkg_a/launch/good.launch.py' in batch for batch in provider.prefetched)
+    assert 'source:launch_summaries' in stream.getvalue()
+
+    quiet_provider = MemoryProvider({
+        'pkg_a/package.xml': pkg_xml('pkg_a'),
+        'pkg_a/launch/good.launch.py': 'DeclareLaunchArgument("a")\n',
+    })
+    fetch_source_cache(quiet_provider, src_repo(), filepaths=('launch_files',), metadata=())
+    assert quiet_provider.read_paths == ['pkg_a/package.xml']
+
+    rl_provider = MemoryProvider(
+        files={'pkg_a/package.xml': pkg_xml('pkg_a'), 'pkg_a/launch/good.launch.py': 'DeclareLaunchArgument("a")\n'},
+        read_errors={'pkg_a/launch/good.launch.py': HostRateLimitError('example.com', 5.0, reason='429')},
+    )
+    with pytest.raises(HostRateLimitError):
+        fetch_source_cache(rl_provider, src_repo(), filepaths=('launch_summaries',), metadata=())
+
+    rel_repo = ReleaseRepositorySpecification('my_repo', {
+        'url': 'https://example.com/my_repo-release.git',
+        'version': '1.0.0-1',
+        'tags': {'release': 'release/rolling/{package}/{version}'},
+    })
+    assert ManifestQuery.for_release(rel_repo, 'pkg_a', filepaths=('launch_summaries',)).needs_tree is True
+
+
+def test_launch_summaries_local_git_e2e_and_require_crawled(tmp_path, monkeypatch):
+    repo_dir = init_git_repo(tmp_path / 'launch_e2e_repo', {
+        'nav_demo/package.xml': pkg_xml('nav_demo'),
+        'nav_demo/launch/bringup.launch.py': (
+            '"""Bring up nav_demo."""\n'
+            'DeclareLaunchArgument("use_sim_time", default_value="false", choices=["true", "false"])\n'
+            'Node(package="nav_demo", executable="planner_node", name="planner")\n'
+        ),
+        'nav_demo/launch/broken.launch.py': 'def broken(:\n',
+    })
+    e2e_index = write_index_and_distros(tmp_path / 'e2e', {
+        'rolling': {
+            'nav_demo_repo': {'source': {'type': 'git', 'url': path_to_url(str(repo_dir)), 'version': 'main'}},
+        },
+    })
+    out_dir = tmp_path / 'e2e_out'
+    out_dir.mkdir()
+    monkeypatch.chdir(out_dir)
+
+    caches = generate_distribution_caches(
+        e2e_index, dist_names=['rolling'], preclean=True, config='extended', output_dir=str(out_dir),
+    )
+    raw = load_cache_data(
+        (out_dir / 'rolling-extended-cache.json.gz').read_bytes(),
+        filename='rolling-extended-cache.json.gz',
+    )
+    validate_cache_data(raw)
+    assert_all_dict_keys_str(raw)
+    json.dumps(raw, allow_nan=False)
+
+    with gzip.open(out_dir / 'rolling-cache.yaml.gz', 'rb') as f:
+        legacy = load_cache_yaml(f.read().decode('utf-8'))
+    assert legacy['version'] == 2
+    assert 'source_repo_resources' not in legacy
+    legacy_with_src = caches['rolling'].get_legacy_data(include_source=True)
+    assert set(legacy_with_src['source_repo_package_xmls']['nav_demo_repo'].keys()) == {'_ref', 'nav_demo'}
+
+    dist_e2e = get_cached_distribution(
+        get_index(path_to_url(e2e_index)), 'rolling', cache=caches['rolling'], allow_lazy_load=False,
+    )
+    assert dist_e2e.get_source_resource('nav_demo', 'launch_files', require_crawled=True) == [
+        'launch/bringup.launch.py',
+        'launch/broken.launch.py',
+    ]
+    assert dist_e2e.get_source_resource('nav_demo', 'launch_summaries', require_crawled=True) == {
+        'launch/bringup.launch.py': {
+            'format': 'python',
+            'description': 'Bring up nav_demo.',
+            'args': [{
+                'name': 'use_sim_time', 'default': 'false', 'description': None, 'choices': ['true', 'false'],
+            }],
+            'nodes': [{
+                'package': 'nav_demo', 'executable': 'planner_node', 'plugin': None, 'name': 'planner',
+            }],
+            'includes': [],
+        },
+    }
+
+    # Uncrawled minimal cache raises ResourceNotCrawledError
+    min_cache = DistributionCache(
+        'rolling', distribution_file_data=sample_dist_file_data(), config=CacheConfig.minimal(),
+    )
+    min_dist = Distribution(
+        min_cache.distribution_file,
+        [CachedManifestProvider(min_cache, None)],
+        [CachedSourceManifestProvider(min_cache, None)],
+    )
+    assert min_dist.get_source_resource('my_pkg', 'launch_summaries') is None
+    with pytest.raises(ResourceNotCrawledError):
+        min_dist.get_source_resource('my_pkg', 'launch_summaries', require_crawled=True)
