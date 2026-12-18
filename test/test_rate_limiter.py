@@ -1,18 +1,25 @@
+import json
 import threading
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+from urllib.error import URLError
 from urllib.request import Request
 
 import pytest
 
+from rosdistro.manifest_provider import gitlab as gitlab_mp
 from rosdistro.rate_limiter import (
     HostRateLimitError,
     RateLimiter,
     extract_host,
     is_git_rate_limit_error,
+    open_url_with_backoff,
     parse_rate_limit_reset,
     parse_retry_after,
+    use_rate_limiter,
 )
+
+from .helpers import mock_http_response as _mock_http_response
 
 
 def test_rate_limiter_url_and_header_helpers():
@@ -188,3 +195,106 @@ def test_rate_limiter_coordinated_backoff_aimd_and_proactive_headers():
             pass
     assert exc_info2.value.status_code == 403
     assert exc_info2.value.retry_after >= 599.0
+
+
+def test_http_timeout_brief_retry_and_host_circuit_breaker():
+    url = 'https://gitlab.com/api/v4/projects/org%2Frepo/repository/tree'
+    sleeps = []
+
+    def _call(fn, target=url, retry_max=30.0, **kwargs):
+        resp, slot_cm = open_url_with_backoff(
+            Request(target), urlopen_fn=fn, fetch_type='gitlab', timeout=30.0,
+            retry_max=retry_max, is_retryable_fn=lambda _e, _ra: False,
+            sleep_fn=sleeps.append, **kwargs,
+        )
+        if slot_cm is not None:
+            slot_cm.__exit__(None, None, None)
+        return resp
+
+    # 1. Transient TimeoutError and URLError(TimeoutError) each retry once after a brief delay and recover
+    for err in (TimeoutError('The read operation timed out'), URLError(TimeoutError('connect timed out'))):
+        attempts = [0]
+        sleeps.clear()
+
+        def flaky(req, timeout=None, _err=err, _a=attempts):
+            _a[0] += 1
+            if _a[0] == 1:
+                raise _err
+            return _mock_http_response('[{"path": "pkg/package.xml"}]')
+
+        with patch.object(gitlab_mp, 'ROSDISTRO_RETRY_MAX', 30), \
+                patch('rosdistro.manifest_provider.gitlab.urlopen', side_effect=flaky), \
+                patch('rosdistro.manifest_provider.gitlab.time.sleep', side_effect=sleeps.append):
+            with gitlab_mp._gitlab_urlopen(url) as res:
+                assert json.loads(res.read().decode('utf-8')) == [{'path': 'pkg/package.xml'}]
+        assert attempts[0] == 2 and sleeps == [1.0]
+
+    # 2. Persistent TimeoutError retries at most once (2 attempts total), and retry_max=0 disables retry
+    for retry_max, expected_calls, expected_sleeps in ((30, 2, [1.0]), (0, 1, [])):
+        calls = [0]
+        sleeps.clear()
+
+        def always_timeout(req, timeout=None, _c=calls):
+            _c[0] += 1
+            raise TimeoutError('The read operation timed out')
+
+        with pytest.raises(TimeoutError):
+            _call(always_timeout, retry_max=retry_max)
+        assert calls[0] == expected_calls and sleeps == expected_sleeps
+
+    # 3. Tight deadline prevents sleeping past deadline and caps retry socket timeout
+    seen_timeouts = []
+    sleeps.clear()
+
+    def timeout_once_deadline(req, timeout=None):
+        seen_timeouts.append(timeout)
+        if len(seen_timeouts) == 1:
+            raise TimeoutError('read timed out')
+        return _mock_http_response('ok')
+
+    assert _call(timeout_once_deadline, deadline=time.monotonic() + 5.0).read() == b'ok'
+    assert sleeps == [1.0] and seen_timeouts[0] == 30.0 and 0 < seen_timeouts[1] <= 5.0
+
+    sleeps.clear()
+    with pytest.raises(TimeoutError):
+        _call(
+            lambda req, timeout=None: (_ for _ in ()).throw(TimeoutError('late')),
+            deadline=time.monotonic() + 0.2,
+        )
+    assert sleeps == []
+
+    # 4. Host-level circuit breaker stops retrying once consecutive timeouts exceed limit,
+    # without affecting other hosts, and resets automatically on a successful response.
+    limiter = RateLimiter(http_host_intervals={'gitlab.com': 0.0, 'api.github.com': 0.0})
+    sleeps.clear()
+    with use_rate_limiter(limiter):
+        per_req_calls = []
+        for _ in range(4):
+            calls = [0]
+
+            def dead_host(req, timeout=None, _c=calls):
+                _c[0] += 1
+                raise TimeoutError('host down')
+
+            with pytest.raises(TimeoutError):
+                _call(dead_host)
+            per_req_calls.append(calls[0])
+        assert per_req_calls == [2, 2, 1, 1]
+
+        # Another host is unaffected and still gets its brief retry
+        gh_calls = [0]
+
+        def flaky_once(req, timeout=None, _c=gh_calls):
+            _c[0] += 1
+            if _c[0] == 1:
+                raise TimeoutError('brief blip')
+            return _mock_http_response('{}')
+
+        _call(flaky_once, target='https://api.github.com/repos/ros/genmsg')
+        assert gh_calls[0] == 2
+
+        # A successful response on gitlab.com resets consecutive_timeouts and re-enables brief retry
+        _call(lambda req, timeout=None: _mock_http_response('[]'))
+        rec_calls = [0]
+        _call(lambda req, timeout=None: flaky_once(req, timeout, _c=rec_calls))
+        assert rec_calls[0] == 2

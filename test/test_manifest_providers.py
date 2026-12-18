@@ -131,14 +131,15 @@ def test_github_source():
 
 @pytest.mark.network
 def test_gitlab_source():
-    repo_cache = gitlab_source_manifest_provider(_tracetools_analysis_source_repo())
-
-    # This hash corresponds to the 1.0.3 tag.
+    repo_cache = gitlab_source_manifest_provider(
+        _tracetools_analysis_source_repo(),
+        filepaths=('package.xml',),
+        metadata=('stars',),
+    )
     assert repo_cache.ref() == 'cd30853005ef3a591cb8594b4aa49f9ef400d30f'
-
-    package_path, package_xml = repo_cache['ros2trace_analysis']
-    assert 'ros2trace_analysis' == package_path
-    assert '<version>1.0.3</version>' in package_xml
+    assert repo_cache['ros2trace_analysis']['package_path'] == 'ros2trace_analysis'
+    assert '<version>1.0.3</version>' in repo_cache['ros2trace_analysis']['package.xml']
+    assert type(repo_cache.get_metadata('stars')) is int
 
 
 def test_git_source_multi(tmp_path):
