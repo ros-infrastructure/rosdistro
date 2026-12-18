@@ -32,8 +32,9 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 import re
+import threading
 
-from .vcs import Git
+from .vcs import Git, is_permanent_git_error, normalize_git_url
 
 
 class RepositorySpecification(object):
@@ -47,10 +48,26 @@ class RepositorySpecification(object):
         self.url = data['url']
         self.version = data.get('version', None)
         self._remote_refs = None
+        self._remote_refs_error = None
+        self._verified_remote_tags = set()
+        self._lock = threading.RLock()
 
         # for backward compatibility only
         self.status = None
         self.status_description = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop('_lock', None)
+        state.pop('_prefetched_tag_files', None)
+        state.pop('_remote_refs_error', None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault('_verified_remote_tags', set())
+        self.__dict__.setdefault('_remote_refs_error', None)
+        self._lock = threading.RLock()
 
     def get_data(self):
         return self._get_data()
@@ -62,20 +79,38 @@ class RepositorySpecification(object):
             raise RuntimeError('VCS url "%s" does not match expected format.' % self.url)
         return match.groups()
 
+    def record_verified_remote_tag(self, tag):
+        """Record *tag* as verified on the remote repository (e.g. via batched GraphQL)."""
+        if tag:
+            with self._lock:
+                self._verified_remote_tags.add(tag)
+
     def has_remote_tag(self, tag):
+        with self._lock:
+            if tag in self._verified_remote_tags:
+                return True
         return tag in self.remote_tags
 
     @property
     def remote_refs(self):
-        if not self._remote_refs:
-            result = Git().command('ls-remote', self.url)
-            if result['returncode'] != 0:
-                raise RuntimeError('Could not git ls-remote repository "%s"' % self.url)
-            self._remote_refs = {}
-            for row in result['output'].strip().splitlines():
-                sha, name = row.split('\t')
-                self._remote_refs[name] = sha
-        return self._remote_refs
+        with self._lock:
+            if not self._remote_refs:
+                if self._remote_refs_error is not None:
+                    raise RuntimeError(self._remote_refs_error)
+                result = Git().command('ls-remote', normalize_git_url(self.url))
+                if result['returncode'] != 0:
+                    error_msg = 'Could not git ls-remote repository "%s"' % self.url
+                    if result.get('error'):
+                        error_msg += ': %s' % result['error']
+                    if is_permanent_git_error(result.get('error')):
+                        self._remote_refs_error = error_msg
+                    raise RuntimeError(error_msg)
+                refs = {}
+                for row in result['output'].strip().splitlines():
+                    sha, name = row.split('\t')
+                    refs[name] = sha
+                self._remote_refs = refs
+            return self._remote_refs
 
     @property
     def remote_tags(self):
