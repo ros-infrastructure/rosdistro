@@ -47,6 +47,11 @@ from rosdistro.resource_scanners.base import (
 )
 from rosdistro.resource_scanners.interfaces import InterfaceResourceScanner
 from rosdistro.resource_scanners.package_docs import PackageDocResourceScanner
+from rosdistro.resource_scanners.plugins import (
+    PluginResourceScanner,
+    discover_plugin_xml_paths,
+    find_package_cmake_plugin_candidates,
+)
 from rosdistro.resource_scanners.repo_docs import (
     ROOT_DOC_CANDIDATES,
     ROOT_DOC_FILENAME_MAP,
@@ -59,6 +64,7 @@ __all__ = (
     'PackageDocResourceScanner',
     'PatternGroup',
     'PatternPackageResourceScanner',
+    'PluginResourceScanner',
     'ROOT_DOC_CANDIDATES',
     'ROOT_DOC_FILENAME_MAP',
     'RepoDocResourceScanner',
@@ -69,4 +75,6 @@ __all__ = (
     'TreeScanContext',
     'VALID_RESOURCE_SCOPES',
     'VALID_VALUE_KINDS',
+    'discover_plugin_xml_paths',
+    'find_package_cmake_plugin_candidates',
 )
