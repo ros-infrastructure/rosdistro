@@ -117,9 +117,8 @@ def test_github_source():
     # This hash corresponds to the 0.5.7 tag.
     assert repo_cache.ref() == '81b66fe5eb00043c43894ddeee07e738d9b9712f'
 
-    package_path, package_xml = repo_cache['genmsg']
-    assert '' == package_path
-    assert '<version>0.5.11</version>' in package_xml
+    assert repo_cache['genmsg']['package_path'] == ''
+    assert '<version>0.5.11</version>' in repo_cache['genmsg']['package.xml']
 
 
 @pytest.mark.network

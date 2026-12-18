@@ -31,24 +31,165 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+from datetime import datetime, timezone
+import posixpath
+import re
+
+import yaml
+
+from .common import format_utc_timestamp, parse_iso_timestamp
+from .manifest_provider.sanitize import (
+    TRUNCATION_KEY,
+    get_truncation_entry,
+    set_truncation_entry,
+)
+from .resource_scanners import get_resource_registry
+
+
+PACKAGE_NAME_PATTERN = r'^[a-zA-Z0-9][a-zA-Z0-9._-]*$'
+_PACKAGE_NAME_RE = re.compile(PACKAGE_NAME_PATTERN)
+
+
+def _normalize_posix_path(path):
+    if isinstance(path, str):
+        return path.replace('\\', '/')
+    return path
+
+
+def _normalize_package_path(path):
+    if not isinstance(path, str):
+        raise TypeError('package_path must be a str, got %s' % type(path).__name__)
+    normalized = path.replace('\\', '/').strip('/')
+    if not normalized or normalized == '.':
+        return ''
+    normalized = posixpath.normpath(normalized)
+    return '' if normalized == '.' else normalized
+
+
+def _normalize_resource_value(key, value):
+    if key == 'package_path':
+        return _normalize_package_path(value)
+    registry = get_resource_registry()
+    if key in registry.path_list_resources() and isinstance(value, (list, tuple)):
+        return [_normalize_posix_path(p) for p in value]
+    if key in registry.path_map_resources() and isinstance(value, dict):
+        items = [(_normalize_posix_path(k if isinstance(k, str) else str(k)), v) for k, v in value.items()]
+        items.sort(key=lambda kv: kv[0])
+        return dict(items)
+    return value
+
+
+class _PackageResourceDict(dict):
+    """Dictionary of package resources that stores ``package_path`` and relative asset
+    paths normalized with POSIX forward slashes and supports legacy v2 tuple indexing:
+    pkg_data[0] -> package_path, pkg_data[1] -> package.xml.
+    """
+
+    def _normalize_existing(self):
+        registry = get_resource_registry()
+        path_list_keys = registry.path_list_resources()
+        path_map_keys = registry.path_map_resources()
+        for key in list(self.keys()):
+            if key == 'package_path' or key in path_list_keys or key in path_map_keys:
+                super(_PackageResourceDict, self).__setitem__(
+                    key,
+                    _normalize_resource_value(key, super(_PackageResourceDict, self).__getitem__(key)),
+                )
+
+    def __init__(self, *args, **kwargs):
+        super(_PackageResourceDict, self).__init__(*args, **kwargs)
+        self._normalize_existing()
+
+    def __setitem__(self, key, value):
+        super(_PackageResourceDict, self).__setitem__(key, _normalize_resource_value(key, value))
+
+    def update(self, *args, **kwargs):
+        super(_PackageResourceDict, self).update(*args, **kwargs)
+        self._normalize_existing()
+
+    def setdefault(self, key, default=None):
+        return super(_PackageResourceDict, self).setdefault(
+            key, _normalize_resource_value(key, default)
+        )
+
+    def __getitem__(self, key):
+        if key == 0:
+            return self.get('package_path', '')
+        if key == 1:
+            return self.get('package.xml')
+        return super(_PackageResourceDict, self).__getitem__(key)
+
+
+yaml.SafeDumper.add_representer(_PackageResourceDict, yaml.SafeDumper.represent_dict)
+
 
 class SourceRepositoryCache(object):
     """
-    This class represents a cache of the package XML strings for all packages in a single
+    This class represents a cache of the resource strings for all packages in a single
     repo at a particular moment in time. A dictionary of many of these (one for each repo)
-    keyed to the repo name represents the totality of the source package xml cache.
+    keyed to the repo name represents the totality of the source package resources cache.
     """
 
     def __init__(self, data):
         assert data
         self._ref = data['_ref']
-        self._package_names = set([name for name in data.keys() if name != '_ref'])
         self._data = data
+        self._last_update_time = data.get('_last_update_time')
 
-    def get_data(self):
+        self._package_names = set([name for name in data.keys() if not name.startswith('_')])
+        for pkg_name in self._package_names:
+            if isinstance(self._data[pkg_name], (list, tuple)) and len(self._data[pkg_name]) == 2:
+                package_path, package_xml = self._data[pkg_name]
+                self._data[pkg_name] = _PackageResourceDict({
+                    'package_path': package_path or '',
+                    'package.xml': package_xml,
+                })
+            elif isinstance(self._data[pkg_name], dict):
+                if not isinstance(self._data[pkg_name], _PackageResourceDict):
+                    self._data[pkg_name] = _PackageResourceDict(self._data[pkg_name])
+
+    @property
+    def _last_update_time(self):
+        val = self._data.get('_last_update_time')
+        if val is None:
+            return None
+        if isinstance(val, datetime):
+            return val
+        parsed = parse_iso_timestamp(val)
+        if parsed is None:
+            raise ValueError('Invalid ISO-8601 timestamp: %r' % (val,))
+        return parsed
+
+    @_last_update_time.setter
+    def _last_update_time(self, value):
+        if value is None:
+            self._data.pop('_last_update_time', None)
+        elif isinstance(value, (datetime, str)):
+            self._data['_last_update_time'] = format_utc_timestamp(value)
+        else:
+            raise TypeError("Expected datetime, ISO-8601 str, or None for _last_update_time")
+
+    def get_data(self, version=3):
         """
         Return the bare data dict, suitable for serializing into yaml.
         """
+        if version == 2:
+            data = {'_ref': self._ref}
+            for pkg_name in sorted(self._package_names):
+                pkg_data = self._data[pkg_name]
+                data[pkg_name] = [
+                    _normalize_package_path(pkg_data.get('package_path') or ''),
+                    pkg_data.get('package.xml'),
+                ]
+            return data
+        if self._data.get('_last_update_time') is not None:
+            self._data['_last_update_time'] = format_utc_timestamp(self._data['_last_update_time'])
+        if isinstance(self._data.get(TRUNCATION_KEY), dict) and not self._data[TRUNCATION_KEY]:
+            del self._data[TRUNCATION_KEY]
+        for pkg_name in self._package_names:
+            pkg_data = self._data.get(pkg_name)
+            if isinstance(pkg_data, dict) and isinstance(pkg_data.get(TRUNCATION_KEY), dict) and not pkg_data[TRUNCATION_KEY]:
+                del pkg_data[TRUNCATION_KEY]
         return self._data
 
     @classmethod
@@ -58,12 +199,88 @@ class SourceRepositoryCache(object):
         """
         return cls({'_ref': ref})
 
-    def add(self, package_name, package_path, package_xml_string):
+    def get_metadata(self, key, default=None):
         """
-        Add a package to the cache.
+        Return the value of a repository metadata field (e.g., 'stars', 'description', 'tags').
         """
-        self._data[package_name] = (package_path, package_xml_string)
+        meta_key = key if key.startswith('_') else '_' + key
+        return self._data.get(meta_key, default)
+
+    def set_metadata(self, key, value):
+        """
+        Set the value of a repository metadata field (e.g., 'stars', 'description', 'tags').
+        """
+        meta_key = key if key.startswith('_') else '_' + key
+        self._data[meta_key] = value
+
+    def get_all_metadata(self):
+        """
+        Return a dictionary of all repository metadata fields (excluding internal '_ref', '_last_update_time', and '_truncation').
+        """
+        return {
+            k[1:]: v for k, v in self._data.items()
+            if k.startswith('_') and k not in ('_ref', '_last_update_time', TRUNCATION_KEY)
+        }
+
+    def get_metadata_truncation(self, key):
+        """
+        Return ``{'kept_lines': int, 'total_lines': int}`` if repository metadata *key* was truncated, else None.
+        """
+        meta_key = key if key.startswith('_') else '_' + key
+        return get_truncation_entry(self._data, meta_key)
+
+    def set_metadata_truncation(self, key, entry):
+        """
+        Set or clear structured truncation metadata for repository metadata *key*.
+        """
+        meta_key = key if key.startswith('_') else '_' + key
+        set_truncation_entry(self._data, meta_key, entry)
+
+    def get_resource_truncation(self, package_name, filepath):
+        """
+        Return ``{'kept_lines': int, 'total_lines': int}`` if package resource *filepath* was truncated, else None.
+        """
+        if package_name not in self._package_names:
+            return None
+        return get_truncation_entry(self._data[package_name], filepath)
+
+    def set_resource_truncation(self, package_name, filepath, entry):
+        """
+        Set or clear structured truncation metadata for package resource *filepath*.
+        """
+        if package_name in self._package_names:
+            set_truncation_entry(self._data[package_name], filepath, entry)
+
+    def set_last_update_time(self, update_time):
+        """
+        Set the repository last update time.
+        """
+        self._last_update_time = update_time
+
+    def last_update_time(self):
+        """
+        Return the last update time as a datetime object, or None.
+        """
+        return self._last_update_time
+
+    def add(self, package_name, package_path, payload_string, payload_type='package.xml', increment_update_time=True):
+        """
+        Add a package resource to the cache.
+        """
+        if not isinstance(package_name, str) or not _PACKAGE_NAME_RE.match(package_name):
+            raise ValueError(
+                'Invalid package name %r: expected match for %s' % (package_name, PACKAGE_NAME_PATTERN)
+            )
+        normalized_path = _normalize_package_path(package_path)
+        if package_name not in self._data or not isinstance(self._data[package_name], _PackageResourceDict):
+            existing = self._data.get(package_name)
+            self._data[package_name] = _PackageResourceDict(existing if isinstance(existing, dict) else {})
+
+        self._data[package_name]['package_path'] = normalized_path
+        self._data[package_name][payload_type] = payload_string
         self._package_names.add(package_name)
+        if increment_update_time:
+            self._last_update_time = datetime.now(timezone.utc)
 
     def __iter__(self):
         """
@@ -73,21 +290,20 @@ class SourceRepositoryCache(object):
 
     def __getitem__(self, package_name):
         """
-        Access the cached information about a specific package. Returns a (str, str) of
-        path to package relative to repo root, and string of package xml.
-        """ 
+        Access the cached information about a specific package. Returns a dict of
+        path to package relative paths to repo root, and string of the file contents (potentially truncated).
+        """
         if package_name not in self._package_names:
             raise KeyError("Package '%s' not present in SourceRepositoryCache." % package_name)
         return self._data[package_name]
 
     def items(self):
         """
-        Generator of (str, str, str) containing the package name, path relative
-        to repo root, and package xml string.
+        Generator of (str, dict) containing the package name, and a dict of
+        paths to file contents (potentially truncated).
         """
         for package_name in self._package_names:
-            package_path, package_xml_string = self._data[package_name]
-            yield package_name, package_path, package_xml_string
+            yield package_name, self._data[package_name]
 
     def __len__(self):
         """
