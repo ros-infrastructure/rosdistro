@@ -81,6 +81,12 @@ from .external.appdirs import site_config_dir, user_config_dir  # noqa
 from .index import Index  # noqa
 from .loader import load_url  # noqa
 from .manifest_provider.cache import CachedManifestProvider, CachedSourceManifestProvider  # noqa
+from .rate_limiter import (  # noqa
+    HostRateLimitError,
+    RateLimiter,
+    get_active_rate_limiter,
+    use_rate_limiter,
+)
 
 
 # same version as in:

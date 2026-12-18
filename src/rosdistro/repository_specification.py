@@ -33,7 +33,10 @@
 
 import re
 import threading
+import time
 
+from .common import sanitize_url_for_trace
+from .rate_limiter import HostRateLimitError, extract_host, run_git_with_backoff
 from .vcs import Git, is_permanent_git_error, normalize_git_url
 
 
@@ -94,20 +97,30 @@ class RepositorySpecification(object):
     @property
     def remote_refs(self):
         with self._lock:
-            if not self._remote_refs:
+            if self._remote_refs is None:
                 if self._remote_refs_error is not None:
                     raise RuntimeError(self._remote_refs_error)
-                result = Git().command('ls-remote', normalize_git_url(self.url))
+                clone_url = normalize_git_url(self.url)
+                result = run_git_with_backoff(
+                    lambda: Git().command('ls-remote', clone_url),
+                    self.url,
+                    sleep_fn=time.sleep,
+                )
                 if result['returncode'] != 0:
-                    error_msg = 'Could not git ls-remote repository "%s"' % self.url
+                    safe_url = sanitize_url_for_trace(self.url)
+                    error_msg = 'Could not git ls-remote repository "%s"' % safe_url
                     if result.get('error'):
                         error_msg += ': %s' % result['error']
+                    if result.get('rate_limited'):
+                        raise HostRateLimitError(extract_host(self.url) or safe_url, 0.0, reason=error_msg)
                     if is_permanent_git_error(result.get('error')):
                         self._remote_refs_error = error_msg
                     raise RuntimeError(error_msg)
                 refs = {}
                 for row in result['output'].strip().splitlines():
-                    sha, name = row.split('\t')
+                    if '\t' not in row:
+                        continue
+                    sha, name = row.split('\t', 1)
                     refs[name] = sha
                 self._remote_refs = refs
             return self._remote_refs
