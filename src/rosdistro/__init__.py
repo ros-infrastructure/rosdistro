@@ -60,6 +60,21 @@ class FormatVersionError(Exception):
         super(FormatVersionError, self).__init__(msg)
 
 
+from .resource_scanners import (  # noqa
+    ExactPackageFileScanner,
+    PatternGroup,
+    PatternPackageResourceScanner,
+    RESOURCE_SCANNER_ENTRY_POINT_GROUP,
+    ResourceRegistry,
+    ResourceSpec,
+    ScanPlan,
+    ScannedPackage,
+    SourceResourceScanner,
+    TreeScanContext,
+    get_resource_registry,
+    reset_resource_registry,
+    use_resource_registry,
+)
 from .cache_profiler import (  # noqa
     CacheProfiler,
     RosdistroSpanProcessor,

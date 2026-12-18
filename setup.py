@@ -13,8 +13,8 @@ kwargs = {
     'install_requires': ['packaging>=16.8.0', 'PyYAML', 'setuptools', 'jsonschema'],
     'python_requires': '>=3.6',
     'packages': find_packages('src'),
-    'package_data': {'rosdistro': ['rosdistro_cache_3.schema.json']},
     'package_dir': {'': 'src'},
+    'package_data': {'rosdistro': ['rosdistro_cache_3.schema.json']},
     'entry_points': {
         'console_scripts': [
             # 'rosdistro = rosdistro.cli.rosdistro:main',
@@ -25,6 +25,13 @@ kwargs = {
             'rosdistro_migrate_to_rep_141 = rosdistro.cli.rosdistro_migrate_to_rep_141:main',
             'rosdistro_migrate_to_rep_143 = rosdistro.cli.rosdistro_migrate_to_rep_143:main',
             'rosdistro_reformat = rosdistro.cli.rosdistro_reformat:main'
+        ],
+        'rosdistro.resource_scanners': [
+            'package_docs = rosdistro.resource_scanners.package_docs:PackageDocResourceScanner',
+            'launch = rosdistro.resource_scanners.launch:LaunchResourceScanner',
+            'interfaces = rosdistro.resource_scanners.interfaces:InterfaceResourceScanner',
+            'plugins = rosdistro.resource_scanners.plugins:PluginResourceScanner',
+            'repo_docs = rosdistro.resource_scanners.repo_docs:RepoDocResourceScanner',
         ]},
     'extras_require': {
         'profile': [
@@ -57,9 +64,10 @@ kwargs = {
 if 'SKIP_PYTHON_MODULES' in os.environ:
     kwargs['packages'] = []
     kwargs['package_dir'] = {}
+    kwargs['entry_points'].pop('rosdistro.resource_scanners', None)
 elif 'SKIP_PYTHON_SCRIPTS' in os.environ:
     kwargs['name'] += '_modules'
-    kwargs['entry_points'] = {}
+    kwargs['entry_points'].pop('console_scripts', None)
 else:
     kwargs['install_requires'] += ['catkin_pkg', 'rospkg']
 

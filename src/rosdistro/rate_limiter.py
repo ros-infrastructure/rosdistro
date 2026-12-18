@@ -462,11 +462,15 @@ def _run_parallel(items, fn, max_workers, thread_name_prefix='rosdistro'):
         else None
     )
     active_limiter = get_active_rate_limiter()
+    from .resource_scanners.registry import get_active_resource_registry_override, use_resource_registry
+    active_registry = get_active_resource_registry_override()
 
     def _wrapped(item):
         with ExitStack() as stack:
             if active_limiter is not None:
                 stack.enter_context(use_rate_limiter(active_limiter))
+            if active_registry is not None:
+                stack.enter_context(use_resource_registry(active_registry))
             if ctx_owner is not None and captured is not None:
                 stack.enter_context(ctx_owner.attach_thread_context(captured))
             return fn(item)
