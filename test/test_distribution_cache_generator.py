@@ -1277,6 +1277,18 @@ def test_write_distribution_cache_and_warm_crawl_generated_at_skip_unchanged(tmp
     assert json.loads(e2e_json.read_text(encoding='utf-8'))['generated_at'] == c_warm.generated_at
 
 
+def test_build_cache_workflow_defaults():
+    workflow_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.github', 'workflows', 'build_cache.yaml')
+    raw = open(workflow_path, 'r', encoding='utf-8').read()
+    parsed = yaml.safe_load(raw)
+    inputs = (parsed.get('on') or parsed.get(True))['workflow_call']['inputs']
+    assert inputs['min-update-delta']['default'] == '21600'
+    assert inputs['failure-retry-delta']['default'] == ''
+    assert inputs['permanent-failure-retry-delta']['default'] == ''
+    assert '--failure-retry-delta' in raw
+    assert '--permanent-failure-retry-delta' in raw
+
+
 @patch('rosdistro.distribution_cache.Git')
 def test_update_distribution_short_and_uppercase_commit_shas(mock_git):
     sha, expired = 'abcdef0123456789' * 2 + 'abcdef01', datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=5)
