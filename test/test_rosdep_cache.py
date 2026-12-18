@@ -1,3 +1,4 @@
+import copy
 import datetime
 import gzip
 import io
@@ -5,18 +6,29 @@ import json
 import logging
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
+from urllib.request import urlopen as real_urlopen
+
+import pytest
+import yaml
 
 from rosdistro import (
+    CacheConfig,
     CacheProfiler,
+    DistributionCache,
     FetchReporter,
     Index,
+    ResourceNotCrawledError,
+    get_cached_distribution,
+    load_cache_data,
     use_profiler,
     use_reporter,
 )
 import rosdistro.cache_profiler as cache_profiler_mod
+from rosdistro.distribution_cache_generator import generate_distribution_caches, write_distribution_cache
 from rosdistro.distribution_file import DistributionFile
 import rosdistro.rosdep_cache as rosdep_cache_mod
 from rosdistro.rosdep_cache import (
+    _stringify_dict_keys,
     build_rosdep_cache,
     deep_merge_rosdep,
     parse_apt_allpackages,
@@ -25,28 +37,27 @@ from rosdistro.rosdep_cache import (
     resolve_source_url,
 )
 
-from .helpers import mock_http_response
+from .helpers import assert_all_dict_keys_str, validate_cache_data
 
-_NOW = datetime.datetime(2026, 11, 25, 12, 0, 0, tzinfo=datetime.timezone.utc)
-
-
-def _resp(body):
-    return mock_http_response(body)
+_NOW = datetime.datetime(2026, 11, 24, 12, 0, tzinfo=datetime.timezone.utc)
 
 
-def _err(url, code, msg='err'):
-    return HTTPError(url, code, msg, {}, io.BytesIO(b''))
+def _resp(d):
+    return io.BytesIO(d if isinstance(d, bytes) else d.encode('utf-8'))
 
 
-def _idx(base='https://example.org/rosdistro', query=''):
-    return Index({'type': 'index', 'version': 4, 'distributions': {}}, base_url=base, url_query=query)
+def _err(u, c):
+    return HTTPError(u, c, 'err', {}, io.BytesIO(b''))
 
 
-def _dist(plats=None):
+def _idx(base='https://example.org/rosdistro', q=''):
+    return Index({'type': 'index', 'version': 4, 'distributions': {}}, base, url_query=q)
+
+
+def _dist(p=None):
     return {
-        'type': 'distribution', 'version': 2,
-        'release_platforms': plats if plats is not None else {'ubuntu': ['noble'], 'debian': ['bookworm']},
-        'repositories': {},
+        'type': 'distribution', 'version': 2, 'repositories': {},
+        'release_platforms': {'debian': ['bookworm'], 'ubuntu': ['noble']} if p is None else p,
     }
 
 
@@ -152,6 +163,156 @@ def test_build_cache_fallback_ttl_and_transient_errors(caplog):
         assert r3['keys']['base-pip']['resolved']['debian']['*']['pip']['packages']['pkg-from-base']['description'] == 'Base pip tool'
         assert any('HTTP 503' in rec.message for rec in caplog.records)
 
+
+def test_session_cache_deduplicates_across_distros(tmp_path):
+    (tmp_path / 'rosdep').mkdir()
+    (tmp_path / 'rosdep' / 'base.yaml').write_text('ace:\n  debian: [libace-dev]\n  ubuntu: [libace-dev]\nmytool:\n  "*":\n    pip: [dm-env]\n')
+    for d in ('a', 'b'):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / 'distribution.yaml').write_text(yaml.safe_dump(_dist()))
+    idx_path = tmp_path / 'index.yaml'
+    idx_path.write_text(yaml.safe_dump({'type': 'index', 'version': 4, 'distributions': {d: {'distribution': ['%s/distribution.yaml' % d]} for d in ('a', 'b')}}))
+    seen = []
+
+    def mock_open(url, timeout=30):
+        seen.append(url)
+        if url.startswith('file://'):
+            return real_urlopen(url, timeout=timeout)
+        if 'allpackages' in url:
+            return _resp(gzip.compress(b'libace-dev (7.0-1) Shared apt description text\n'))
+        if url.endswith('/dm-env/json'):
+            return _resp(json.dumps({'info': {'summary': 'Shared pip description text', 'version': '1.6'}}))
+        raise _err(url, 404)
+
+    with patch('rosdistro.rosdep_cache.urlopen', side_effect=mock_open):
+        caches = generate_distribution_caches(str(idx_path), ['a', 'b'], preclean=True, config={'rosdep': {'sources': ['rosdep/base.yaml'], 'platforms': 'release_platforms'}})
+    for pat in ('base.yaml', 'packages.debian.org', 'packages.ubuntu.com', 'pypi.org'):
+        assert len([u for u in seen if pat in u]) == 1
+    assert 'ace' in caches['a'].rosdep_resources['keys'] and 'ace' in caches['b'].rosdep_resources['keys']
+
+
+def test_aliases_schema_config_limit_and_distribution_helpers(tmp_path):
+    meta = {'description': 'Shared description longer than twenty', 'version': '1.0-1', 'url': 'https://packages.debian.org/bookworm/libfoo-dev'}
+    rosdep = {
+        'last_update_time': '2026-11-24T12:00:00Z', 'sources': ['https://example.org/rosdep/base.yaml'],
+        'provider_state': {'apt:debian:bookworm': {'last_update_time': '2026-11-24T12:00:00Z', 'status': 'ok'}, 'pip': {'dm-env': {'last_update_time': '2026-11-24T12:00:00Z', 'status': 'ok'}}},
+        'keys': {
+            'foo': {'raw': {'debian': ['libfoo-dev'], 'ubuntu': ['libfoo-dev']}, 'resolved': {
+                'debian': {'*': {'apt': {'packages': {'libfoo-dev': copy.deepcopy(meta)}}}},
+                'ubuntu': {'*': {'apt': {'packages': {'libfoo-dev': dict(meta, description='Ubuntu specific long description')}}}, 'focal': None},
+            }},
+            'bar': {'raw': {'debian': ['libfoo-dev']}, 'resolved': {'debian': {'*': {'apt': {'packages': {'libfoo-dev': copy.deepcopy(meta)}}}}}},
+            'src': {'raw': {'ubuntu': {'source': {'uri': 'https://example.org/p.tgz', 'md5sum': 'abc'}}}, 'resolved': {'ubuntu': {'*': {'source': {'uri': 'https://example.org/p.tgz', 'md5sum': 'abc'}}}}},
+            'py': {'raw': {'*': {'pip': ['dm-env']}}, 'resolved': {'*': {'*': {'pip': {'packages': {'dm-env': {'description': 'PyPI env pkg', 'version': '1.6', 'url': 'https://pypi.org/project/dm-env/'}}}}}}},
+        },
+    }
+    snap = copy.deepcopy(rosdep)
+
+    assert CacheConfig.minimal()['rosdep']['enabled'] is False and CacheConfig.extended()['rosdep']['enabled'] is True
+    cfg = CacheConfig.from_input({'limit': 2, 'rosdep': {'limit': 1}})
+    assert cfg.limit == 2 and cfg['rosdep']['limit'] == 1
+    assert CacheConfig.from_input('extended', limit=3)['rosdep']['limit'] is None
+
+    cache = DistributionCache('rolling', distribution_file_data=_dist(), config=CacheConfig.extended())
+    cache.rosdep_resources = copy.deepcopy(rosdep)
+    assert 'rosdep_resources' not in cache.get_legacy_data()
+    validate_cache_data(cache.get_data(version=3))
+    write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(tmp_path))
+    assert json.loads((tmp_path / 'rolling-extended-cache.json').read_text(encoding='utf-8'))['rosdep_resources'] == snap
+    assert 'rosdep_resources' not in yaml.safe_load((tmp_path / 'rolling-cache.yaml').read_text(encoding='utf-8'))
+
+    dist = get_cached_distribution(_idx(), 'rolling', cache=cache)
+    assert dist.get_rosdep_raw('foo') == {'debian': ['libfoo-dev'], 'ubuntu': ['libfoo-dev']}
+    assert dist.get_rosdep_resolved('foo', 'ubuntu', 'focal') is None
+    assert 'libfoo-dev' in dist.get_rosdep_resolved('foo', 'ubuntu', 'noble')['apt']['packages']
+    assert dist.get_rosdep_description('foo') == 'Shared description longer than twenty'
+    assert dist.get_rosdep_description('foo', preferred_platforms=('ubuntu', 'debian')) == 'Ubuntu specific long description'
+    assert dist.get_rosdep_description('py') == 'PyPI env pkg'
+
+    cache.apply_config({'rosdep': False})
+    assert cache.rosdep_resources == {}
+    validate_cache_data(cache.get_data(version=3))
+    for fn in (dist.get_rosdep_raw, dist.get_rosdep_resolved, dist.get_rosdep_description):
+        with pytest.raises(ResourceNotCrawledError):
+            fn('foo', require_crawled=True)
+    cache.rosdep_resources = copy.deepcopy(rosdep)
+    cache.apply_config({'rosdep': {'sources': ['other.yaml']}})
+    assert cache.rosdep_resources == {}
+
+    with patch('rosdistro.rosdep_cache.urlopen', return_value=_resp('b:\n  arch: [b]\na:\n  arch: [a]\nc:\n  arch: [c]\n')):
+        assert list(build_rosdep_cache(_idx(), {'sources': ['rosdep/base.yaml'], 'limit': 2})['keys']) == ['a', 'b']
+
+
+def test_rosdep_numeric_bool_keys_and_overlay_collisions(tmp_path):
+    assert _stringify_dict_keys({True: ['a'], False: ['b'], 'keep': [{15.5: 'v'}]}) == {'true': ['a'], 'false': ['b'], 'keep': [{'15.5': 'v'}]}
+    assert _stringify_dict_keys({8: ['winner'], '8': ['loser']}) == {'8': ['winner']}
+    assert _stringify_dict_keys({8: {'dnf': ['winner']}, '8': {'dnf': ['loser'], 'pip': ['extra']}}) == {'8': {'dnf': ['winner'], 'pip': ['extra']}}
+
+    resolved_src = resolve_rosdep_rule({'ubuntu': {24.04: {'source': {'uri': 'https://example.org/p.tgz', 2: 'two', True: 'yes'}}}})
+    assert_all_dict_keys_str(resolved_src)
+    assert resolved_src['ubuntu']['24.04']['source'] == {'uri': 'https://example.org/p.tgz', '2': 'two', 'true': 'yes'}
+
+    rosdep_yaml = 'my-dep:\n  rhel:\n    8: [pkg-a]\n    9: [pkg-b]\n  fedora:\n    40: [pkg-c]\n  opensuse:\n    15.5: [pkg-d]\n'
+    with patch('rosdistro.rosdep_cache.urlopen', return_value=_resp(rosdep_yaml)):
+        rosdep_res = build_rosdep_cache(_idx(), {'sources': ['rosdep/base.yaml']}, now=_NOW)
+
+    dep_entry = rosdep_res['keys']['my-dep']
+    assert_all_dict_keys_str(dep_entry)
+    assert dep_entry['raw'] == {'rhel': {'8': ['pkg-a'], '9': ['pkg-b']}, 'fedora': {'40': ['pkg-c']}, 'opensuse': {'15.5': ['pkg-d']}}
+    assert dep_entry['resolved']['rhel']['8'] == {'dnf': {'packages': {'pkg-a': {}}}}
+    assert dep_entry['resolved']['rhel']['9'] == {'dnf': {'packages': {'pkg-b': {}}}}
+    assert dep_entry['resolved']['fedora']['40'] == {'dnf': {'packages': {'pkg-c': {}}}}
+    assert dep_entry['resolved']['opensuse']['15.5'] == {'opensuse': {'packages': {'pkg-d': {}}}}
+
+    cache = DistributionCache(
+        'rolling', distribution_file_data=_dist(), config=CacheConfig.extended(),
+        distribution_type='ros2', distribution_status='rolling', python_version=3,
+    )
+    cache.rosdep_resources = rosdep_res
+    write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(tmp_path))
+    disk_json = (tmp_path / 'rolling-extended-cache.json').read_text(encoding='utf-8')
+    disk_gz = (tmp_path / 'rolling-extended-cache.json.gz').read_bytes()
+    for quoted_key in ('"8":', '"9":', '"15.5":', '"40":'):
+        assert quoted_key in disk_json
+    for reloaded in (
+        json.loads(json.dumps(cache.get_data(version=3), allow_nan=False)),
+        load_cache_data(disk_json, filename='rolling-extended-cache.json'),
+        load_cache_data(disk_gz, filename='rolling-extended-cache.json.gz'),
+    ):
+        assert_all_dict_keys_str(reloaded)
+        validate_cache_data(reloaded)
+
+    # Overlay numeric vs quoted key collision & legacy previous_cache normalization
+    base = {'my-dep': {'rhel': {8: ['winner'], 9: {'dnf': ['winner-9']}}}}
+    overlay = {'my-dep': {'rhel': {'8': ['loser'], '9': {'dnf': ['loser-9'], 'pip': ['extra-9']}}}}
+    base_snap, overlay_snap = copy.deepcopy(base), copy.deepcopy(overlay)
+    merged = deep_merge_rosdep(base, overlay)
+    assert base == base_snap and overlay == overlay_snap
+    assert_all_dict_keys_str(merged)
+    assert merged == {'my-dep': {'rhel': {'8': ['winner'], '9': {'dnf': ['winner-9'], 'pip': ['extra-9']}}}}
+
+    def fake_overlay(url, timeout=30):
+        if url.endswith('first.yaml'):
+            return _resp('my-dep:\n  rhel:\n    8: [winner]\n')
+        if url.endswith('second.yaml'):
+            return _resp('my-dep:\n  rhel:\n    "8": [loser]\n')
+        raise _err(url, 404)
+
+    with patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_overlay):
+        built = build_rosdep_cache(_idx(), {'sources': ['rosdep/first.yaml', 'rosdep/second.yaml']}, now=_NOW)
+    assert_all_dict_keys_str(built)
+    assert built['keys']['my-dep']['raw'] == {'rhel': {'8': ['winner']}}
+    assert built['keys']['my-dep']['resolved']['rhel'] == {'8': {'dnf': {'packages': {'winner': {}}}}}
+
+    legacy_prev = {
+        'last_update_time': '2026-11-24T12:00:00Z', 'sources': ['https://example.org/rosdep/base.yaml'], 'provider_state': {},
+        'keys': {'my-dep': {'raw': {'rhel': {8: ['pkg-a']}, 'opensuse': {15.5: ['pkg-d']}}, 'resolved': {'rhel': {8: {'dnf': {'packages': {'pkg-a': {}}}}}}}},
+    }
+    with patch('rosdistro.rosdep_cache.urlopen', side_effect=URLError('offline')):
+        fallback = build_rosdep_cache(_idx(), {'sources': ['rosdep/base.yaml']}, previous_cache=legacy_prev, now=_NOW)
+    assert_all_dict_keys_str(fallback)
+    assert fallback['keys']['my-dep']['raw'] == {'rhel': {'8': ['pkg-a']}, 'opensuse': {'15.5': ['pkg-d']}}
+    assert fallback['keys']['my-dep']['resolved'] == {'rhel': {'8': {'dnf': {'packages': {'pkg-a': {}}}}}}
 
 
 def test_rosdep_progress_and_summary_reporting(monkeypatch, capsys):

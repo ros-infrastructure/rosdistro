@@ -1,20 +1,57 @@
+import copy
+import io
+import json
 import os
+import pkgutil
 import runpy
 from unittest.mock import patch
 
+from jsonschema import Draft202012Validator, ValidationError
 import pytest
+import yaml
 
 from rosdistro import (
+    CacheConfig,
+    CachedManifestProvider,
+    CachedSourceManifestProvider,
+    Distribution,
+    DistributionCache,
     PatternGroup,
     PatternPackageResourceScanner,
     RESOURCE_SCANNER_ENTRY_POINT_GROUP,
+    ResourceNotCrawledError,
     ResourceRegistry,
     ResourceSpec,
+    ScanPlan,
     SourceResourceScanner,
+    get_index,
     get_resource_registry,
     reset_resource_registry,
+    use_resource_registry,
 )
+from rosdistro.distribution_cache import _is_source_entry_complete
+from rosdistro.distribution_cache_generator import generate_distribution_cache
+from rosdistro.fetch_reporter import FetchReporter, use_reporter
+from rosdistro.manifest_provider.engine import (
+    ManifestProvider,
+    ManifestQuery,
+    ManifestSession,
+    fetch_source_cache,
+)
+from rosdistro.manifest_provider.tree import partition_package_tree
 from rosdistro.resource_scanners.registry import discover_resource_scanners
+from rosdistro.source_repository_cache import SourceRepositoryCache
+
+from . import path_to_url
+from .helpers import (
+    MemoryProvider,
+    MemorySession,
+    pkg_xml,
+    sample_dist_file_data,
+    src_repo,
+    validate_cache_data,
+    write_index_and_distros,
+)
 
 
 class _FakeEntryPoint(object):
@@ -261,3 +298,388 @@ def test_entry_point_discovery_targets_priority_and_fault_isolation():
     # reset_resource_registry() cleanly forces re-discovery
     reset_resource_registry()
     assert get_resource_registry().get_package_resource('msg_files') is not None
+
+
+def test_custom_package_resource_scanner_end_to_end():
+    base_scanners = list(get_resource_registry().scanners)
+    custom_reg = ResourceRegistry(base_scanners + [_UrdfResourceScanner()])
+
+    with use_resource_registry(custom_reg):
+        # 1. CacheConfig minimal & extended respect in_extended=True default and in_extended=False opt-in
+        minimal = CacheConfig.minimal()
+        extended = CacheConfig.extended()
+        assert minimal.to_dict()['source_package_resources']['urdf_files'] == {'enabled': False}
+        assert minimal.to_dict()['source_package_resources']['urdf_definitions'] == {'enabled': False}
+        assert minimal.to_dict()['source_package_resources']['urdf_optin'] == {'enabled': False}
+        assert extended.to_dict()['source_package_resources']['urdf_files'] == {'enabled': True}
+        assert extended.to_dict()['source_package_resources']['urdf_definitions'] == {'enabled': True}
+        assert extended.to_dict()['source_package_resources']['urdf_optin'] == {'enabled': False}
+        assert extended.get_source_resource_max_lines('urdf_files') is None
+        assert extended.get_source_resource_max_lines('urdf_definitions') is None
+
+        # 2. ManifestQuery.needs_tree recognizes custom tree-scanned resources
+        q_custom = ManifestQuery(
+            repo=src_repo(), ref='v1', ref_is_tag=True, package_name='bot',
+            subpath='', filepaths=('urdf_files',), metadata=(), label='release',
+        )
+        assert q_custom.needs_tree is True
+
+        # 3. Tree scan batches custom prefetch paths together with built-ins in Wave 1
+        files = {
+            'bot/package.xml': pkg_xml('bot'),
+            'bot/msg/State.msg': 'float64 x\n',
+            'bot/urdf/arm.urdf': '  <robot name="arm"/>  \n',
+            'bot/urdf/base.xacro': '<robot name="base"/>\n',
+            'bot/LICENSE': 'Line 1\nLine 2\nLine 3\n',
+        }
+        provider = MemoryProvider(files)
+        stream = io.StringIO()
+        with use_reporter(FetchReporter(debug=True, console_stream=stream)):
+            raw_cache = fetch_source_cache(
+                provider,
+                src_repo(),
+                filepaths=('msg_definitions', 'urdf_files', 'urdf_definitions', 'urdf_optin', 'LICENSE'),
+                metadata=(),
+            )
+
+        assert len(provider.prefetched) == 1
+        assert set(provider.prefetched[0]) == {
+            'bot/msg/State.msg',
+            'bot/urdf/arm.urdf',
+            'bot/urdf/base.xacro',
+        }
+        assert raw_cache['bot']['urdf_files'] == ['urdf/arm.urdf', 'urdf/base.xacro']
+        assert raw_cache['bot']['urdf_definitions'] == {
+            'urdf/arm.urdf': '  <robot name="arm"/>  \n',
+            'urdf/base.xacro': '<robot name="base"/>\n',
+        }
+        assert raw_cache['bot']['urdf_optin'] == {'count': 2}
+        assert raw_cache['bot']['LICENSE'] == 'Line 1\nLine 2\nLine 3\n'
+        assert 'source:urdf_files' in stream.getvalue()
+        assert 'source:urdf_definitions' in stream.getvalue()
+
+        # 4. Tree partitioning stays resource-agnostic and isolates owned package files
+        pkg_paths, _, owned_files = partition_package_tree(list(files.keys()))
+        assert pkg_paths == ['bot']
+        assert 'urdf/arm.urdf' in owned_files['bot']
+        assert 'msg/State.msg' in owned_files['bot']
+
+        # 5. SourceRepositoryCache normalizes Windows paths on custom path_list & path_map
+        norm_rc = SourceRepositoryCache.from_ref('deadbeef')
+        norm_rc.add('bot', 'bot', pkg_xml('bot'), 'package.xml')
+        norm_rc.add('bot', 'bot', [r'urdf\z.urdf', r'urdf\a.urdf'], 'urdf_files')
+        norm_rc.add('bot', 'bot', {r'urdf\z.urdf': '<z/>', r'urdf\a.urdf': '<a/>'}, 'urdf_definitions')
+        assert norm_rc['bot']['urdf_files'] == ['urdf/z.urdf', 'urdf/a.urdf']
+        assert list(norm_rc['bot']['urdf_definitions'].keys()) == ['urdf/a.urdf', 'urdf/z.urdf']
+
+        # 6. CachedSourceManifestProvider delegates sanitize() + truncation for unregistered LICENSE
+        dist_data = sample_dist_file_data(url='https://example.com/my_repo.git')
+        cfg = CacheConfig({
+            'source_package_resources': {
+                'package.xml': True,
+                'urdf_files': True,
+                'urdf_definitions': True,
+                'LICENSE': {'enabled': True, 'max_lines': 2},
+            },
+        })
+        dist_cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
+        cached_src = CachedSourceManifestProvider(dist_cache, [MemoryProvider(files)])
+        repo_spec = dist_cache.distribution_file.repositories['my_repo'].source_repository
+        cached_rc = cached_src(repo_spec)
+        assert cached_rc['bot']['urdf_definitions']['urdf/arm.urdf'] == '<robot name="arm"/>'
+        assert cached_rc['bot']['LICENSE'] == 'Line 1\nLine 2'
+        assert cached_rc.get_resource_truncation('bot', 'LICENSE') == {
+            'kept_lines': 2, 'total_lines': 3,
+        }
+
+        # 7. Completeness checks validate custom always_present resources
+        assert _is_source_entry_complete(cached_rc, cfg) is True
+        incomplete_rc = copy.deepcopy(cached_rc)
+        del incomplete_rc['bot']['urdf_definitions']
+        assert _is_source_entry_complete(incomplete_rc, cfg) is False
+
+        # 8. Distribution API + require_crawled + Format 3 & composed schema validation + Format 2 isolation
+        dist_cache.distribution_file.source_packages = dist_cache.get_source_packages()
+        dist = Distribution(
+            dist_cache.distribution_file,
+            [CachedManifestProvider(dist_cache, None)],
+            [CachedSourceManifestProvider(dist_cache, None)],
+        )
+        assert dist.get_source_resource('bot', 'urdf_files', require_crawled=True) == [
+            'urdf/arm.urdf', 'urdf/base.xacro',
+        ]
+        assert dist.get_source_resource('bot', 'urdf_definitions', require_crawled=True) == {
+            'urdf/arm.urdf': '<robot name="arm"/>',
+            'urdf/base.xacro': '<robot name="base"/>',
+        }
+        with pytest.raises(ResourceNotCrawledError):
+            dist.get_source_resource('bot', 'urdf_optin', require_crawled=True)
+
+        v3_data = dist_cache.get_data(version=3)
+        base_schema = json.loads(
+            pkgutil.get_data('rosdistro', 'rosdistro_cache_3.schema.json').decode('utf-8')
+        )
+        Draft202012Validator(base_schema).validate(v3_data)
+        composed_schema = custom_reg.build_json_schema(base_schema)
+        Draft202012Validator.check_schema(composed_schema)
+        Draft202012Validator(composed_schema).validate(v3_data)
+
+        broken = copy.deepcopy(v3_data)
+        broken['repositories']['my_repo']['packages']['bot']['source']['urdf_files'] = 'not-a-list'
+        with pytest.raises(ValidationError):
+            Draft202012Validator(composed_schema).validate(broken)
+
+        v2_data = dist_cache.get_legacy_data(include_source=True)
+        assert v2_data['source_repo_package_xmls']['my_repo'] == {
+            '_ref': 'a' * 40,
+            'bot': ['bot', cached_rc['bot']['package.xml']],
+        }
+
+        # 9. apply_config strips disabled custom resources cleanly and invalidates on newly enabled
+        dist_cache.apply_config(CacheConfig({
+            'source_package_resources': {
+                'package.xml': True,
+                'urdf_files': True,
+                'urdf_definitions': False,
+            },
+        }))
+        assert 'my_repo' in dist_cache.source_repo_resources
+        assert 'urdf_files' in dist_cache.source_repo_resources['my_repo']['bot']
+        assert 'urdf_definitions' not in dist_cache.source_repo_resources['my_repo']['bot']
+
+        dist_cache.apply_config(CacheConfig({
+            'source_package_resources': {
+                'package.xml': True,
+                'urdf_files': True,
+                'urdf_definitions': True,
+            },
+        }))
+        assert dist_cache.source_repo_resources == {}
+
+
+def test_custom_multi_wave_prepare_scanner():
+    class _TwoStageIndexScanner(SourceResourceScanner):
+        name = 'two_stage'
+        resources = (
+            ResourceSpec(name='indexed_blobs', scope='package', value_kind='path_map'),
+        )
+
+        def plan(self, ctx, requested_resources):
+            if 'indexed_blobs' not in requested_resources:
+                return ScanPlan()
+            wave1 = []
+            index_by_pkg = {}
+            for pkg in ctx.packages:
+                if 'assets.index' in pkg.owned_files:
+                    index_by_pkg[pkg.package_path] = 'assets.index'
+                    wave1.append(ctx.repo_rel_path(pkg.package_path, 'assets.index'))
+            return ScanPlan(
+                prefetch_paths=tuple(wave1),
+                state={'index_by_pkg': index_by_pkg, 'targets': {}, 'done': False},
+            )
+
+        def prepare(self, ctx, requested_resources, state):
+            if not state or state['done']:
+                return ()
+            state['done'] = True
+            wave2 = []
+            for pkg in ctx.packages:
+                idx_rel = state['index_by_pkg'].get(pkg.package_path)
+                if not idx_rel:
+                    continue
+                content = ctx.session.read_file(ctx.repo_rel_path(pkg.package_path, idx_rel)) or ''
+                refs = [line.strip() for line in content.splitlines() if line.strip()]
+                state['targets'][pkg.package_path] = refs
+                for ref in refs:
+                    wave2.append(ctx.repo_rel_path(pkg.package_path, ref))
+            return tuple(wave2)
+
+        def extract_package(self, ctx, pkg, requested_resources, state):
+            if 'indexed_blobs' not in requested_resources:
+                return {}
+            out = {}
+            for ref in state['targets'].get(pkg.package_path, ()):
+                out[ref] = ctx.session.read_file(ctx.repo_rel_path(pkg.package_path, ref))
+            return {'indexed_blobs': out}
+
+    reg = ResourceRegistry(list(get_resource_registry().scanners) + [_TwoStageIndexScanner()])
+    provider = MemoryProvider({
+        'pkg_a/package.xml': pkg_xml('pkg_a'),
+        'pkg_a/assets.index': 'data/a.txt\ndata/b.txt\n',
+        'pkg_a/data/a.txt': 'alpha',
+        'pkg_a/data/b.txt': 'beta',
+    })
+    with use_resource_registry(reg):
+        rc = fetch_source_cache(provider, src_repo(), filepaths=('indexed_blobs',), metadata=())
+
+    assert provider.prefetched == [
+        ['pkg_a/assets.index'],
+        ['pkg_a/data/a.txt', 'pkg_a/data/b.txt'],
+    ]
+    assert rc['pkg_a']['indexed_blobs'] == {'data/a.txt': 'alpha', 'data/b.txt': 'beta'}
+
+
+def test_custom_repository_metadata_scanner_truncation_and_companions():
+    custom_reg = ResourceRegistry(list(get_resource_registry().scanners) + [_RepoLicenseScanner()])
+    files = {
+        'LICENSE.txt': 'BSD Line 1\nBSD Line 2\nBSD Line 3\nBSD Line 4\n',
+        'pkg_a/package.xml': pkg_xml('pkg_a'),
+    }
+    dist_data = sample_dist_file_data(url='https://example.com/my_repo.git')
+
+    with use_resource_registry(custom_reg):
+        extended = CacheConfig.extended()
+        assert extended.is_source_metadata_enabled('license') is True
+        assert extended.is_source_metadata_enabled('license_filename') is True
+
+        cfg = CacheConfig({
+            'source_package_resources': {'package.xml': True},
+            'source_repo_metadata': {
+                'stars': True,
+                'license': {'enabled': True, 'max_lines': 3},
+            },
+        })
+        cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
+        provider = MemoryProvider(files, metadata={'stars': 7})
+        repo_spec = cache.distribution_file.repositories['my_repo'].source_repository
+        rc = CachedSourceManifestProvider(cache, [provider])(repo_spec)
+
+        # 'license' is scanned from the tree, NOT requested from provider fetch_metadata()
+        assert provider.metadata_queries == [('stars',)]
+        assert rc.get_metadata('stars') == 7
+        assert rc.get_metadata('license') == 'BSD Line 1\nBSD Line 2\nBSD Line 3'
+        assert rc.get_metadata('license_filename') == 'LICENSE.txt'
+        assert rc.get_metadata_truncation('license') == {'kept_lines': 3, 'total_lines': 4}
+
+        dist = Distribution(
+            cache.distribution_file,
+            [CachedManifestProvider(cache, None)],
+            [CachedSourceManifestProvider(cache, None)],
+        )
+        val, trunc = dist.get_source_repo_metadata(
+            'my_repo', 'license', require_crawled=True, include_truncation=True
+        )
+        assert val == 'BSD Line 1\nBSD Line 2\nBSD Line 3'
+        assert trunc == {'kept_lines': 3, 'total_lines': 4}
+
+        # Downsizing max_lines truncates in-place without invalidating cache
+        cache.apply_config(CacheConfig({
+            'source_package_resources': {'package.xml': True},
+            'source_repo_metadata': {
+                'stars': True,
+                'license': {'enabled': True, 'max_lines': 2},
+            },
+        }))
+        assert 'my_repo' in cache.source_repo_resources
+        assert cache.source_repo_resources['my_repo'].get_metadata('license') == 'BSD Line 1\nBSD Line 2'
+        assert cache.source_repo_resources['my_repo'].get_metadata_truncation('license') == {
+            'kept_lines': 2, 'total_lines': 4,
+        }
+
+        # Disabling license strips BOTH _license and companion _license_filename
+        cache.apply_config(CacheConfig({
+            'source_package_resources': {'package.xml': True},
+            'source_repo_metadata': {'stars': True, 'license': False},
+        }))
+        assert 'my_repo' in cache.source_repo_resources
+        assert cache.source_repo_resources['my_repo'].get_metadata('license') is None
+        assert cache.source_repo_resources['my_repo'].get_metadata('license_filename') is None
+
+        # Increasing max_lines on a truncated entry invalidates for recrawl
+        cache2 = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
+        CachedSourceManifestProvider(cache2, [MemoryProvider(files, metadata={'stars': 7})])(repo_spec)
+        cache2.apply_config(CacheConfig({
+            'source_package_resources': {'package.xml': True},
+            'source_repo_metadata': {
+                'stars': True,
+                'license': {'enabled': True, 'max_lines': 10},
+            },
+        }))
+        assert cache2.source_repo_resources == {}
+
+
+def test_custom_structured_package_resources_pass_format3_schema():
+    class _MetricsScanner(SourceResourceScanner):
+        name = 'metrics'
+        resources = (
+            ResourceSpec(name='package_metrics', scope='package', value_kind='mapping'),
+            ResourceSpec(name='test_files', scope='package', value_kind='path_list'),
+        )
+
+        def extract_package(self, ctx, pkg, requested_resources, state):
+            out = {}
+            tests = sorted(p for p in pkg.owned_files if p.startswith('test/'))
+            if 'package_metrics' in requested_resources:
+                out['package_metrics'] = {
+                    'file_count': len(pkg.owned_files),
+                    'has_tests': bool(tests),
+                }
+            if 'test_files' in requested_resources:
+                out['test_files'] = tests
+            return out
+
+    reg = ResourceRegistry(list(get_resource_registry().scanners) + [_MetricsScanner()])
+    dist_data = sample_dist_file_data(url='https://example.com/my_repo.git')
+    provider = MemoryProvider({
+        'pkg_a/package.xml': pkg_xml('pkg_a'),
+        'pkg_a/test/test_a.py': 'pass\n',
+    })
+    with use_resource_registry(reg):
+        cfg = CacheConfig({
+            'source_package_resources': {
+                'package.xml': True,
+                'package_metrics': True,
+                'test_files': True,
+            },
+        })
+        cache = DistributionCache('rolling', distribution_file_data=dist_data, config=cfg)
+        repo_spec = cache.distribution_file.repositories['my_repo'].source_repository
+        rc = CachedSourceManifestProvider(cache, [provider])(repo_spec)
+        assert rc['pkg_a']['package_metrics'] == {'file_count': 2, 'has_tests': True}
+        assert rc['pkg_a']['test_files'] == ['test/test_a.py']
+        validate_cache_data(cache.get_data(version=3))
+
+
+def test_parallel_workers_propagate_use_resource_registry(tmp_path):
+    custom_reg = ResourceRegistry(list(get_resource_registry().scanners) + [_UrdfResourceScanner()])
+    index_path = write_index_and_distros(tmp_path, {
+        'rolling': {
+            'repo_one': {'source': {'type': 'git', 'url': 'https://example.com/one.git', 'version': 'main'}},
+            'repo_two': {'source': {'type': 'git', 'url': 'https://example.com/two.git', 'version': 'main'}},
+        },
+    })
+    index = get_index(path_to_url(index_path))
+
+    class _PerRepoProvider(ManifestProvider):
+        name = 'per_repo'
+
+        def accepts(self, repo):
+            return True
+
+        def open(self, query):
+            pkg = 'pkg_one' if query.repo.name == 'repo_one' else 'pkg_two'
+            p = MemoryProvider({
+                f'{pkg}/package.xml': pkg_xml(pkg),
+                f'{pkg}/urdf/{pkg}.urdf': f'<robot name="{pkg}"/>\n',
+            })
+            return MemorySession(p)
+
+    with use_resource_registry(custom_reg):
+        cfg = CacheConfig({
+            'source_package_resources': {
+                'package.xml': True,
+                'urdf_files': True,
+                'urdf_definitions': True,
+            },
+        })
+        with patch('rosdistro.Distribution.default_source_manifest_providers', [_PerRepoProvider()]):
+            cache = generate_distribution_cache(
+                index, 'rolling', preclean=True, ignore_local=True,
+                config=cfg, max_workers=2,
+            )
+
+    assert cache.source_repo_resources['repo_one']['pkg_one']['urdf_files'] == ['urdf/pkg_one.urdf']
+    assert cache.source_repo_resources['repo_two']['pkg_two']['urdf_files'] == ['urdf/pkg_two.urdf']
+    assert cache.source_repo_resources['repo_one']['pkg_one']['urdf_definitions'] == {
+        'urdf/pkg_one.urdf': '<robot name="pkg_one"/>',
+    }
