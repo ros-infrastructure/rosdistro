@@ -38,7 +38,6 @@ import gzip
 import json
 import os
 import re
-import sys
 import threading
 import time
 from urllib.error import HTTPError
@@ -203,6 +202,324 @@ def _load_remote_cache(index, dist_name, local_path=None):
 
 
 
+def _get_last_provider_fetch_info(dist, attr_name):
+    providers = getattr(dist, attr_name, None)
+    if not isinstance(providers, (list, tuple)):
+        return None
+    for mp in providers:
+        info = getattr(mp, 'last_fetch_info', None)
+        if isinstance(info, dict):
+            return info
+    return None
+
+
+def _get_last_provider_fetch_infos(dist, attr_name):
+    providers = getattr(dist, attr_name, None)
+    if not isinstance(providers, (list, tuple)):
+        return None
+    for mp in providers:
+        infos = getattr(mp, 'last_fetch_infos', None)
+        if isinstance(infos, dict):
+            return infos
+    return None
+
+
+def _resolve_fetch_status(info, content, resource_name):
+    if info is not None:
+        fetch_type = info.get('fetch_type') or 'unknown'
+        status = info.get('status') or ('ok' if content is not None else 'not_found')
+        return fetch_type, status
+    if content is not None:
+        return 'provider', 'ok'
+    if resource_name == 'package.xml':
+        return 'failed', 'failed'
+    return 'provider', 'not_found'
+
+
+def _get_cache_lock(cache):
+    lock = getattr(cache, '_lock', None)
+    if lock is not None and hasattr(lock, '__enter__') and hasattr(lock, '__exit__'):
+        return lock
+    return _noop_context()
+
+
+def _cleanup_failed_release_pkg(cache, has_release_cache_dict, pkg_name, drop_keys):
+    if not has_release_cache_dict:
+        return
+    with _get_cache_lock(cache):
+        if pkg_name in cache.release_resources:
+            pkg_data = cache.release_resources[pkg_name]
+            pkg_data.pop('package.xml', None)
+            set_truncation_entry(pkg_data, 'package.xml', None)
+            for k in (drop_keys or ()):
+                pkg_data.pop(k, None)
+                set_truncation_entry(pkg_data, k, None)
+            if set(pkg_data.keys()) <= {'version'}:
+                del cache.release_resources[pkg_name]
+
+
+
+def _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name):
+    if not has_release_cache_dict:
+        return False
+    with _get_cache_lock(cache):
+        pkg_data = cache.release_resources.get(pkg_name)
+        if not isinstance(pkg_data, dict):
+            return False
+        if resource_name == 'package.xml':
+            return bool(pkg_data.get('package.xml'))
+        return resource_name in pkg_data
+
+
+def _get_release_tag_safe(repo, pkg_name):
+    try:
+        return repo.get_release_tag(pkg_name)
+    except Exception:
+        return None
+
+
+def _is_release_pkg_failed(cache, pkg_name, repo):
+    if not isinstance(getattr(cache, 'failed_release_packages', None), dict):
+        return False
+    if not hasattr(cache, 'is_release_package_failed'):
+        return False
+    tag = _get_release_tag_safe(repo, pkg_name)
+    return bool(
+        cache.is_release_package_failed(
+            pkg_name, getattr(repo, 'url', None), getattr(repo, 'version', None), tag=tag,
+        )
+    )
+
+
+def _clear_release_pkg_failure(cache, pkg_name, repo):
+    if (
+        isinstance(getattr(cache, 'failed_release_packages', None), dict)
+        and hasattr(cache, 'clear_release_package_failure')
+    ):
+        tag = _get_release_tag_safe(repo, pkg_name)
+        cache.clear_release_package_failure(
+            pkg_name, url=getattr(repo, 'url', None), version=getattr(repo, 'version', None), tag=tag,
+        )
+
+
+def _validate_release_package_xml(
+    dist_name, pkg_name, repo, content, cache, has_release_cache_dict, errors, drop_keys=None,
+):
+    """Validate fetched package.xml; return False if missing/invalid so callers can stop."""
+    if not content:
+        errors.append('%s: missing package.xml file for package "%s"' % (dist_name, pkg_name))
+        _cleanup_failed_release_pkg(cache, has_release_cache_dict, pkg_name, drop_keys)
+        return False
+    try:
+        pkg = parse_package_string(content)
+    except InvalidPackage as e:
+        errors.append('%s: invalid package.xml file for package "%s": %s' % (dist_name, pkg_name, e))
+        _cleanup_failed_release_pkg(cache, has_release_cache_dict, pkg_name, drop_keys)
+        if (
+            isinstance(getattr(cache, 'failed_release_packages', None), dict)
+            and hasattr(cache, 'record_release_package_failure')
+        ):
+            cache.record_release_package_failure(
+                pkg_name,
+                getattr(repo, 'url', ''),
+                getattr(repo, 'version', None),
+                tag=_get_release_tag_safe(repo, pkg_name),
+                error='invalid package.xml: %s' % e,
+                permanent=True,
+            )
+        return False
+    if not re.match(r'^%s(-[\dA-z~\+\.]+)?$' % re.escape(pkg.version), repo.version):
+        errors.append(
+            '%s: different version in package.xml (%s) for package "%s" than for the repository (%s) '
+            '(after removing the debian increment)'
+            % (dist_name, pkg.version, pkg_name, repo.version)
+        )
+    return True
+
+
+
+def _fetch_release_resource(
+    dist, dist_name, cache, pkg_name, repo, resource_name,
+    cache_config, neighbor_pool, has_release_cache_dict, active_profiler,
+    pre_neighbor=None, run_failures=None,
+):
+    """Fetch a single release resource via cache, local neighbor, or manifest providers,
+    recording timing and emitting standardized framework output."""
+    cache_lock = _get_cache_lock(cache)
+    was_cached = _is_release_resource_cached(cache, has_release_cache_dict, pkg_name, resource_name)
+    is_known_failed = (not was_cached) and _is_release_pkg_failed(cache, pkg_name, repo)
+    if not was_cached and not is_known_failed and run_failures is not None:
+        shared_rel_failure = run_failures.get_release_repo_failure(getattr(repo, 'url', None))
+        if shared_rel_failure is not None:
+            if hasattr(cache, 'record_release_package_failure'):
+                cache.record_release_package_failure(
+                    pkg_name,
+                    getattr(repo, 'url', ''),
+                    getattr(repo, 'version', None),
+                    tag=_get_release_tag_safe(repo, pkg_name),
+                    error=shared_rel_failure.get('error'),
+                    permanent=True,
+                    failed_at=shared_rel_failure.get('failed_at'),
+                )
+            is_known_failed = True
+
+    copied_from_neighbor = False
+    neighbor_dist = None
+    resource_type = 'release:%s' % resource_name
+
+    with active_profiler.span(
+        resource_type, kind='fetch', resource_type=resource_type, target=pkg_name,
+        dist_name=dist_name, deferred_label=True, report=True,
+    ) as fetch_span:
+        neighbor_hit = pre_neighbor
+        if (
+            neighbor_hit is None
+            and not was_cached
+            and not is_known_failed
+            and neighbor_pool is not None
+            and has_release_cache_dict
+        ):
+            found, copied_val, n_dist, copied_trunc = neighbor_pool.find_release_resource(
+                dist_name, pkg_name, repo, resource_name, cache_config
+            )
+            if found:
+                neighbor_hit = (copied_val, n_dist, copied_trunc)
+        if neighbor_hit is not None:
+            copied_val, neighbor_dist, copied_trunc = neighbor_hit
+            with cache_lock:
+                pkg_entry = cache.release_resources.setdefault(pkg_name, {})
+                pkg_entry[resource_name] = copied_val
+                set_truncation_entry(pkg_entry, resource_name, copied_trunc)
+                entry_complete = _is_release_entry_complete(pkg_entry, cache_config)
+            if (resource_name == 'package.xml' and copied_val) or entry_complete:
+                _clear_release_pkg_failure(cache, pkg_name, repo)
+            copied_from_neighbor = True
+
+        if resource_name == 'package.xml':
+            content = dist.get_release_package_xml(pkg_name)
+        else:
+            content = dist.get_release_resource(pkg_name, resource_name)
+
+        detail_parts = []
+        if copied_from_neighbor:
+            fetch_type = 'local_neighbor'
+            status = 'ok' if content is not None else 'not_found'
+            detail_parts.append('neighbor=%s' % neighbor_dist)
+        elif was_cached:
+            fetch_type = 'cache'
+            status = 'ok' if content is not None else 'not_found'
+        elif is_known_failed:
+            fetch_type = 'cached_failure'
+            status = 'skipped'
+        else:
+            info = _get_last_provider_fetch_info(dist, '_manifest_providers')
+            fetch_type, status = _resolve_fetch_status(info, content, resource_name)
+
+        if resource_name == 'package.xml' and getattr(repo, 'version', None):
+            detail_parts.append('version=%s' % repo.version)
+
+        fetch_span.fetch_type = fetch_type
+        fetch_span.status = status
+        fetch_span.detail = ', '.join(detail_parts) if detail_parts else None
+
+    return content, fetch_type, status, fetch_span.duration_s
+
+
+@contextmanager
+def _noop_context():
+    yield
+
+
+def _fetch_source_repo(
+    dist, dist_name, cache, repo_name, source_repo,
+    cache_config, neighbor_pool, has_source_cache_dict, active_profiler,
+    run_failures=None,
+):
+    """Fetch a single source repository via cache, local neighbor, or manifest providers."""
+    cache_lock = _get_cache_lock(cache)
+    with cache_lock:
+        was_cached = bool(
+            has_source_cache_dict and cache.source_repo_resources.get(repo_name) is not None
+        )
+        is_known_failed = bool(
+            not was_cached
+            and hasattr(cache, 'is_source_repo_failed')
+            and cache.is_source_repo_failed(repo_name, source_repo.url, source_repo.version)
+        )
+        if not was_cached and not is_known_failed and run_failures is not None:
+            shared_failure = run_failures.get_source_failure(source_repo.url, source_repo.version)
+            if shared_failure is not None:
+                if hasattr(cache, 'record_source_repo_failure'):
+                    cache.record_source_repo_failure(
+                        repo_name,
+                        source_repo.url,
+                        source_repo.version,
+                        error=shared_failure.get('error'),
+                        permanent=shared_failure.get('permanent', False),
+                        failed_at=shared_failure.get('failed_at'),
+                    )
+                is_known_failed = True
+    copied_from_neighbor = False
+    neighbor_dist = None
+
+    with active_profiler.span(
+        'source:repo', kind='fetch', resource_type='source:repo', target=repo_name,
+        dist_name=dist_name, deferred_label=True, report=True,
+    ) as fetch_span:
+        if not was_cached and not is_known_failed and neighbor_pool is not None and has_source_cache_dict:
+            copied_repo_cache, neighbor_dist = neighbor_pool.find_source_repo_cache(
+                dist_name, source_repo, cache_config
+            )
+            if copied_repo_cache is not None:
+                with cache_lock:
+                    cache.source_repo_resources[repo_name] = copied_repo_cache
+                    if hasattr(cache, 'clear_source_repo_failure'):
+                        cache.clear_source_repo_failure(
+                            repo_name, source_repo.url, source_repo.version
+                        )
+                copied_from_neighbor = True
+
+        repo_cache = dist.get_source_repo_resources(repo_name)
+        if (
+            not was_cached
+            and not copied_from_neighbor
+            and neighbor_pool is not None
+            and isinstance(repo_cache, SourceRepositoryCache)
+            and getattr(source_repo, 'type', 'git') == 'git'
+            and getattr(source_repo, 'version', None)
+            and repo_cache.ref()
+        ):
+            neighbor_pool.record_remote_ref(
+                source_repo.url, source_repo.version, repo_cache.ref()
+            )
+
+        detail_parts = []
+        if copied_from_neighbor:
+            fetch_type, status = 'local_neighbor', 'ok'
+            detail_parts.append('neighbor=%s' % neighbor_dist)
+        elif was_cached:
+            fetch_type, status = 'cache', 'ok'
+        elif is_known_failed:
+            fetch_type, status = 'cached_failure', 'skipped'
+        else:
+            info = _get_last_provider_fetch_info(dist, '_source_manifest_providers')
+            if info is not None:
+                fetch_type = info.get('fetch_type') or 'unknown'
+                status = info.get('status') or ('ok' if repo_cache is not None else 'failed')
+            elif repo_cache is not None:
+                fetch_type, status = 'provider', 'ok'
+            else:
+                fetch_type, status = 'failed', 'failed'
+
+        if isinstance(repo_cache, SourceRepositoryCache):
+            detail_parts.append('packages=%d' % len(repo_cache))
+        fetch_span.fetch_type = fetch_type
+        fetch_span.status = status
+        fetch_span.detail = ', '.join(detail_parts) if detail_parts else None
+
+    return fetch_type, status, fetch_span.duration_s
+
+
 def _validate_cache_mode_flags(preclean, ignore_local, ignore_remote, cache_only):
     if preclean and cache_only:
         raise ValueError('Cannot combine preclean and cache_only')
@@ -223,6 +540,114 @@ def _resolve_runtime_context(profiler, rate_limiter, debug, max_workers):
     return effective_workers, active_profiler, active_limiter
 
 
+def generate_distribution_caches(
+    index, dist_names=None, preclean=False,
+    ignore_local=False, include_source=False, debug=False, limit=None, config=None,
+    output_dir=None, profiler=None, strict=False, min_update_delta=None,
+    max_workers=None, rate_limiter=None, ignore_remote=False, cache_only=False,
+    failure_retry_delta=None, permanent_failure_retry_delta=None,
+):
+    _validate_cache_mode_flags(preclean, ignore_local, ignore_remote, cache_only)
+    effective_workers, active_profiler, active_limiter = _resolve_runtime_context(
+        profiler, rate_limiter, debug, max_workers
+    )
+
+    with use_profiler(active_profiler), use_rate_limiter(active_limiter):
+        needs_root = not active_profiler.has_active_span()
+        root_ctx = (
+            active_profiler.span('build_cache', kind='root')
+            if needs_root else _noop_context()
+        )
+        with root_ctx:
+            if os.path.isfile(index):
+                index = path_to_url(index)
+            index = get_index(index)
+
+            if not dist_names:
+                dist_names = sorted(index.distributions.keys())
+
+            neighbor_pool = None
+
+            errors = []
+            caches = {}
+            session_cache = {}
+            for dist_name in dist_names:
+                with active_profiler.span('distro:%s' % dist_name, kind='distro', dist_name=dist_name):
+                    try:
+                        gen_kwargs = {}
+                        if ignore_remote:
+                            gen_kwargs['ignore_remote'] = True
+                        if cache_only:
+                            gen_kwargs['cache_only'] = True
+                        cache = generate_distribution_cache(
+                            index, dist_name, preclean=preclean,
+                            ignore_local=ignore_local, include_source=include_source,
+                            debug=debug, limit=limit, config=config,
+                            neighbor_caches=neighbor_pool, cache_dir=output_dir,
+                            profiler=active_profiler, strict=strict,
+                            min_update_delta=min_update_delta, max_workers=effective_workers,
+                            rate_limiter=active_limiter, session_cache=session_cache,
+                            failure_retry_delta=failure_retry_delta,
+                            permanent_failure_retry_delta=permanent_failure_retry_delta,
+                            **gen_kwargs)
+                    except RuntimeError as e:
+                        errors.append(str(e))
+                        continue
+                    caches[dist_name] = cache
+                    if neighbor_pool is not None and cache is not None:
+                        neighbor_pool.add_cache(dist_name, cache)
+                    if output_dir is not None and cache is not None:
+                        write_extended = (config is not None) or (
+                            cache_only and (
+                                cache.config != CacheConfig.minimal()
+                                or bool(getattr(cache, 'source_repo_resources', None))
+                                or bool(getattr(cache, 'rosdep_resources', None))
+                            )
+                        )
+                        write_distribution_cache(
+                            dist_name,
+                            cache,
+                            include_source=include_source,
+                            write_extended=write_extended,
+                            output_dir=output_dir,
+                            refresh_generated_at=not cache_only,
+                        )
+            if errors:
+                raise RuntimeError('\n'.join(errors))
+            return caches
+
+
+def generate_distribution_cache(
+    index, dist_name, preclean=False, ignore_local=False,
+    include_source=False, debug=False, limit=None, config=None,
+    neighbor_caches=None, cache_dir=None, profiler=None, strict=False,
+    min_update_delta=None, max_workers=None, rate_limiter=None,
+    session_cache=None, ignore_remote=False, cache_only=False,
+    failure_retry_delta=None, permanent_failure_retry_delta=None,
+):
+    _validate_cache_mode_flags(preclean, ignore_local, ignore_remote, cache_only)
+    effective_workers, active_profiler, active_limiter = _resolve_runtime_context(
+        profiler, rate_limiter, debug, max_workers
+    )
+
+    with use_profiler(active_profiler), use_rate_limiter(active_limiter):
+        needs_distro = active_profiler.current_dist_name() != dist_name
+        distro_ctx = (
+            active_profiler.span('distro:%s' % dist_name, kind='distro', dist_name=dist_name)
+            if needs_distro else _noop_context()
+        )
+        with distro_ctx:
+            return _generate_distribution_cache_impl(
+                index, dist_name, preclean=preclean, ignore_local=ignore_local,
+                include_source=include_source, debug=debug, limit=limit, config=config,
+                neighbor_caches=neighbor_caches, cache_dir=cache_dir, active_profiler=active_profiler,
+                strict=strict, min_update_delta=min_update_delta, max_workers=effective_workers,
+                session_cache=session_cache, ignore_remote=ignore_remote, cache_only=cache_only,
+                failure_retry_delta=failure_retry_delta,
+                permanent_failure_retry_delta=permanent_failure_retry_delta,
+            )
+
+
 def _sync_distribution_metadata(cache, index, dist_name):
     """Populate or refresh REP-153 distribution metadata on *cache* from *index*."""
     if cache is None:
@@ -241,99 +666,299 @@ def _sync_distribution_metadata(cache, index, dist_name):
         )
 
 
-def generate_distribution_caches(
-    index, dist_names=None, preclean=False,
-    ignore_local=False, include_source=False, debug=False
-):
-    if os.path.isfile(index):
-        index = 'file://' + os.path.abspath(index)
-    index = get_index(index)
 
-    if not dist_names:
-        dist_names = sorted(index.distributions.keys())
+def _run_release_fetch_phase(
+    dist, dist_name, cache, cache_config, neighbor_pool,
+    has_release_cache_dict, active_profiler, effective_workers,
+    run_failures=None,
+):
+    effective_limit = cache_config.limit
+    all_release_pkgs = sorted(dist.release_packages.keys())
+    release_pkgs = all_release_pkgs[:effective_limit] if effective_limit is not None else all_release_pkgs
+    all_release_resources = cache_config.enabled_release_resources()
+
+    limit_note = (
+        ' (limited to %d of %d)' % (len(release_pkgs), len(all_release_pkgs))
+        if effective_limit is not None and len(all_release_pkgs) > effective_limit else ''
+    )
+    rel_worker_note = (
+        ', %d workers' % min(effective_workers, len(release_pkgs))
+        if effective_workers > 1 and len(release_pkgs) > 1 else ''
+    )
+    print(
+        '- fetch release resources (%d packages%s%s: %s)'
+        % (len(release_pkgs), limit_note, rel_worker_note, ', '.join(all_release_resources)),
+        flush=True,
+    )
 
     errors = []
-    caches = {}
-    for dist_name in dist_names:
+    rel_counts = {}
+    rel_durations = {}
+    rel_phase_start = time.perf_counter()
+    with active_profiler.span('phase:release_fetch', kind='phase', dist_name=dist_name):
+        release_work_items = []
+        for idx, pkg_name in enumerate(release_pkgs):
+            repo = dist.repositories[dist.release_packages[pkg_name].repository_name].release_repository
+            if repo.version is None:
+                active_profiler.record_instant_fetch(
+                    'release:package.xml', pkg_name, 'skipped',
+                    status='skipped', dist_name=dist_name, detail='no version',
+                    kind='fetch', emit_console=True,
+                )
+                rel_counts['skipped'] = rel_counts.get('skipped', 0) + 1
+                continue
+            if cache:
+                if pkg_name in cache.release_resources:
+                    cached_ver = cache.release_resources[pkg_name].get('version')
+                    if cached_ver is not None and cached_ver != repo.version:
+                        logger.debug("Invalidating package '%s' due to version mismatch" % pkg_name)
+                        cache.release_resources[pkg_name] = {}
+                if not _is_release_pkg_failed(cache, pkg_name, repo):
+                    cache.release_resources.setdefault(pkg_name, {})['version'] = repo.version
+            release_work_items.append((idx, pkg_name, repo))
+
+        prefetched_repos = []
+
+        def _fetch_rel_item(item):
+            idx, pkg_name, repo = item
+            local_counts, local_durations, local_errors = {}, {}, []
+            for resource_name in all_release_resources:
+                content, fetch_type, _, dur_s = _fetch_release_resource(
+                    dist, dist_name, cache, pkg_name, repo, resource_name,
+                    cache_config, neighbor_pool, has_release_cache_dict, active_profiler,
+                    run_failures=run_failures,
+                )
+                local_counts[fetch_type] = local_counts.get(fetch_type, 0) + 1
+                local_durations[fetch_type] = local_durations.get(fetch_type, 0.0) + dur_s
+                if resource_name == 'package.xml':
+                    if not _validate_release_package_xml(
+                        dist_name, pkg_name, repo, content, cache, has_release_cache_dict, local_errors
+                    ):
+                        break
+            return idx, local_counts, local_durations, local_errors
+
+        indexed_errors = []
         try:
-            cache = generate_distribution_cache(
-                index, dist_name, preclean=preclean,
-                ignore_local=ignore_local, include_source=include_source, debug=debug)
-        except RuntimeError as e:
-            errors.append(str(e))
-            continue
-        caches[dist_name] = cache
-    if errors:
-        raise RuntimeError('\n'.join(errors))
-    return caches
+            for idx, local_counts, local_durations, local_errors in _run_parallel(
+                release_work_items, _fetch_rel_item, effective_workers, 'rosdistro-rel'
+            ):
+                for k, v in local_counts.items():
+                    rel_counts[k] = rel_counts.get(k, 0) + v
+                for k, v in local_durations.items():
+                    rel_durations[k] = rel_durations.get(k, 0.0) + v
+                if local_errors:
+                    indexed_errors.append((idx, local_errors))
+        finally:
+            for repo in prefetched_repos:
+                if hasattr(repo, '_prefetched_tag_files'):
+                    delattr(repo, '_prefetched_tag_files')
+
+        indexed_errors.sort(key=lambda item: item[0])
+        for _, local_errors in indexed_errors:
+            errors.extend(local_errors)
+
+    print(
+        format_phase_summary(
+            'release fetch', rel_counts, rel_durations,
+            time.perf_counter() - rel_phase_start, dist_name=dist_name,
+        ),
+        flush=True,
+    )
+    return errors
 
 
-def generate_distribution_cache(index, dist_name, preclean=False, ignore_local=False,
-                                include_source=False, debug=False):
+def _run_source_fetch_phase(
+    dist, dist_name, cache, cache_config, neighbor_pool,
+    has_source_cache_dict, active_profiler, effective_workers,
+    run_failures=None,
+):
+    effective_limit = cache_config.limit
+    all_repos = sorted(dist.repositories.keys())
+    repos_to_scan = all_repos[:effective_limit] if effective_limit is not None else all_repos
+    src_limit_note = (
+        ' (limited to %d of %d)' % (len(repos_to_scan), len(all_repos))
+        if effective_limit is not None and len(all_repos) > effective_limit else ''
+    )
+    worker_note = (
+        ', %d workers' % min(effective_workers, len(repos_to_scan))
+        if effective_workers > 1 and len(repos_to_scan) > 1 else ''
+    )
+    print(
+        '- fetch source repositories (%d repositories%s%s)'
+        % (len(repos_to_scan), src_limit_note, worker_note),
+        flush=True,
+    )
+
+    src_counts = {}
+    src_durations = {}
+    src_phase_start = time.perf_counter()
+    with active_profiler.span('phase:source_fetch', kind='phase', dist_name=dist_name):
+        repos_with_source = []
+        for repo_name in repos_to_scan:
+            repo_entry = dist.repositories[repo_name]
+            source_repo = (
+                repo_entry.source_repository
+                if repo_entry.source_repository is not None or not cache_config.fallback_src_to_doc
+                else repo_entry.doc_repository
+            )
+            if source_repo is None:
+                active_profiler.record_instant_fetch(
+                    'source:repo', repo_name, 'skipped',
+                    status='skipped', dist_name=dist_name, detail='no source or doc entry',
+                    kind='fetch', emit_console=True,
+                )
+                src_counts['skipped'] = src_counts.get('skipped', 0) + 1
+                continue
+            repos_with_source.append((repo_name, source_repo))
+
+        def _fetch_item(item):
+            repo_name, source_repo = item
+            return _fetch_source_repo(
+                dist, dist_name, cache, repo_name, source_repo,
+                cache_config, neighbor_pool, has_source_cache_dict, active_profiler,
+                run_failures=run_failures,
+            )
+
+        for fetch_type, _, dur_s in _run_parallel(
+            repos_with_source, _fetch_item, effective_workers, 'rosdistro-src'
+        ):
+            src_counts[fetch_type] = src_counts.get(fetch_type, 0) + 1
+            src_durations[fetch_type] = src_durations.get(fetch_type, 0.0) + dur_s
+
+    print(
+        format_phase_summary(
+            'source fetch', src_counts, src_durations,
+            time.perf_counter() - src_phase_start, dist_name=dist_name,
+        ),
+        flush=True,
+    )
+
+
+def _generate_distribution_cache_impl(
+    index, dist_name, preclean=False, ignore_local=False,
+    include_source=False, debug=False, limit=None, config=None,
+    neighbor_caches=None, cache_dir=None, active_profiler=None, strict=False,
+    min_update_delta=None, max_workers=None, session_cache=None,
+    ignore_remote=False, cache_only=False, failure_retry_delta=None,
+    permanent_failure_retry_delta=None,
+):
+    _validate_cache_mode_flags(preclean, ignore_local, ignore_remote, cache_only)
+    effective_workers = _resolve_max_workers(max_workers)
+    cache_config = CacheConfig.from_input(
+        config,
+        include_source=include_source,
+        limit=limit,
+        min_update_delta=min_update_delta,
+        failure_retry_delta=failure_retry_delta,
+        permanent_failure_retry_delta=permanent_failure_retry_delta,
+    )
+    neighbor_pool = None
+
+    get_cached_kwargs = {}
+    if cache_dir not in (None, '', '.'):
+        get_cached_kwargs['cache_dir'] = cache_dir
+    if neighbor_pool is not None:
+        get_cached_kwargs['known_remote_refs'] = neighbor_pool.known_remote_refs
+        preloaded = neighbor_pool.take_local_cache(dist_name)
+        if preloaded is not None:
+            get_cached_kwargs['preloaded_cache'] = preloaded
+    if effective_workers > 1:
+        get_cached_kwargs['max_workers'] = effective_workers
+    if ignore_remote:
+        get_cached_kwargs['ignore_remote'] = True
+    if cache_only:
+        get_cached_kwargs['cache_only'] = True
     dist, cache = _get_cached_distribution(
         index, dist_name, preclean=preclean, ignore_local=ignore_local,
-        include_source=include_source)
+        include_source=include_source, config=cache_config, **get_cached_kwargs)
+    if cache_only:
+        if cache is not None:
+            _sync_distribution_metadata(cache, index, dist_name)
+        return cache
+    if cache is not None:
+        cache.config = cache_config
+        _sync_distribution_metadata(cache, index, dist_name)
 
-    print('- fetch missing release manifests')
-    errors = []
-    for pkg_name in sorted(dist.release_packages.keys()):
-        repo = dist.repositories[dist.release_packages[pkg_name].repository_name].release_repository
-        if repo.version is None:
-            if debug:
-                print('  - skip "%s" since it has no version' % pkg_name)
-            continue
-        if debug:
-            print('  - fetch "%s"' % pkg_name)
-        else:
-            sys.stdout.write('.')
-            sys.stdout.flush()
-        # check that package.xml is fetchable
-        old_package_xml = None
-        if cache and pkg_name in cache.release_package_xmls:
-            old_package_xml = cache.release_package_xmls[pkg_name]
-        package_xml = dist.get_release_package_xml(pkg_name)
-        if not package_xml:
-            errors.append('%s: missing package.xml file for package "%s"' % (dist_name, pkg_name))
-            continue
-        # check that package.xml is parseable
-        try:
-            pkg = parse_package_string(package_xml)
-        except InvalidPackage as e:
-            errors.append('%s: invalid package.xml file for package "%s": %s' % (dist_name, pkg_name, e))
-            continue
-        # check that version numbers match (at least without deb inc)
-        if not re.match(r'^%s(-[\dA-z~\+\.]+)?$' % re.escape(pkg.version), repo.version):
-            errors.append('%s: different version in package.xml (%s) for package "%s" than for the repository (%s) (after removing the debian increment)' % (dist_name, pkg.version, pkg_name, repo.version))
+    run_failures = (
+        session_cache.setdefault('_run_failures', RunFailureRegistry())
+        if isinstance(session_cache, dict)
+        else None
+    )
+    if run_failures is not None:
+        for mp in getattr(dist, '_manifest_providers', None) or ():
+            if isinstance(mp, CachedManifestProvider):
+                mp._run_failures = run_failures
+        for mp in getattr(dist, '_source_manifest_providers', None) or ():
+            if isinstance(mp, CachedSourceManifestProvider):
+                mp._run_failures = run_failures
+        if cache is not None:
+            session_failed_src = getattr(cache, '_session_failed_source_repos', None) or ()
+            for fail_entry in (getattr(cache, 'failed_source_repos', None) or {}).values():
+                if not isinstance(fail_entry, dict):
+                    continue
+                key = (fail_entry.get('url'), fail_entry.get('version'))
+                if key in session_failed_src:
+                    err_text = fail_entry.get('error')
+                    is_perm = bool(fail_entry.get('permanent'))
+                    run_failures.record_source_failure(
+                        fail_entry.get('url'),
+                        fail_entry.get('version'),
+                        error=err_text,
+                        permanent=is_perm,
+                        repo_level=is_perm and is_permanent_git_error(err_text),
+                        failed_at=fail_entry.get('failed_at'),
+                    )
 
-        if package_xml != old_package_xml:
-            print("  - updated manifest of package '%s' to version '%s'" % (pkg_name, pkg.version))
+    has_release_cache_dict = isinstance(getattr(cache, 'release_resources', None), dict)
+    has_source_cache_dict = isinstance(getattr(cache, 'source_repo_resources', None), dict)
 
-    if not debug:
-        print('')
+    errors = _run_release_fetch_phase(
+        dist, dist_name, cache, cache_config, neighbor_pool,
+        has_release_cache_dict, active_profiler, effective_workers,
+        run_failures=run_failures,
+    )
 
-    if include_source:
-        print('- fetch source repository manifests')
-        for repo_name in sorted(dist.repositories.keys()):
-            if dist.repositories[repo_name].source_repository:
-                dist.get_source_repo_package_xmls(repo_name)
-                if debug:
-                    print('  - fetch "%s"' % repo_name)
-                else:
-                    sys.stdout.write('.')
-                    sys.stdout.flush()
+    if include_source or cache_config.has_any_source_enabled():
+        _run_source_fetch_phase(
+            dist, dist_name, cache, cache_config, neighbor_pool,
+            has_source_cache_dict, active_profiler, effective_workers,
+            run_failures=run_failures,
+        )
+
+    if cache is not None and cache_config['rosdep'].get('enabled'):
+        from .rosdep_cache import build_rosdep_cache
+        with active_profiler.span('phase:rosdep_fetch', kind='phase', dist_name=dist_name):
+            merge_candidates = None if preclean else getattr(cache, '_rosdep_merge_candidates', None)
+            if hasattr(cache, '_rosdep_merge_candidates'):
+                cache._rosdep_merge_candidates = None
+            prev_rosdep_attr = None if preclean else getattr(cache, 'rosdep_resources', None)
+            if isinstance(merge_candidates, (list, tuple)) and merge_candidates:
+                prev_rosdep = merge_candidates[0]
+                extra_rosdep = list(merge_candidates[1:])
+                if isinstance(prev_rosdep_attr, dict) and prev_rosdep_attr:
+                    extra_rosdep.append(prev_rosdep_attr)
             else:
-                if debug:
-                    print('  - skip "%s" since it has no source entry.' % repo_name)
-                continue
-
-    if not debug:
-        print('')
+                prev_rosdep = prev_rosdep_attr
+                extra_rosdep = None
+            cache.rosdep_resources = build_rosdep_cache(
+                index, cache_config['rosdep'], distribution_file=getattr(cache, 'distribution_file', None),
+                previous_cache=prev_rosdep, extra_previous_caches=extra_rosdep,
+                session_cache=session_cache, dist_name=dist_name)
+    elif cache is not None and hasattr(cache, '_rosdep_merge_candidates'):
+        cache._rosdep_merge_candidates = None
 
     if errors:
-        raise RuntimeError('\n'.join(errors))
+        if strict:
+            raise RuntimeError('\n'.join(errors))
+        logger.warning(
+            'Completed cache build for "%s" with %d release package error(s) '
+            '(continuing; pass --strict to treat as fatal):',
+            dist_name, len(errors),
+        )
+        for error in errors:
+            logger.error(error)
 
     return cache
-
 
 
 class CacheYamlDumper(yaml.SafeDumper):
