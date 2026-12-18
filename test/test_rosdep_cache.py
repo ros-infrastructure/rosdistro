@@ -1,8 +1,23 @@
+import datetime
 import gzip
+import io
 import json
+import logging
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
-from rosdistro import Index
+from rosdistro import (
+    CacheProfiler,
+    FetchReporter,
+    Index,
+    use_profiler,
+    use_reporter,
+)
+import rosdistro.cache_profiler as cache_profiler_mod
+from rosdistro.distribution_file import DistributionFile
+import rosdistro.rosdep_cache as rosdep_cache_mod
 from rosdistro.rosdep_cache import (
+    build_rosdep_cache,
     deep_merge_rosdep,
     parse_apt_allpackages,
     parse_pypi_metadata,
@@ -10,9 +25,29 @@ from rosdistro.rosdep_cache import (
     resolve_source_url,
 )
 
+from .helpers import mock_http_response
+
+_NOW = datetime.datetime(2026, 11, 25, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+
+def _resp(body):
+    return mock_http_response(body)
+
+
+def _err(url, code, msg='err'):
+    return HTTPError(url, code, msg, {}, io.BytesIO(b''))
+
 
 def _idx(base='https://example.org/rosdistro', query=''):
     return Index({'type': 'index', 'version': 4, 'distributions': {}}, base_url=base, url_query=query)
+
+
+def _dist(plats=None):
+    return {
+        'type': 'distribution', 'version': 2,
+        'release_platforms': plats if plats is not None else {'ubuntu': ['noble'], 'debian': ['bookworm']},
+        'repositories': {},
+    }
 
 
 def test_source_url_and_deep_merge_precedence():
@@ -65,3 +100,141 @@ def test_apt_and_pypi_parsers():
     assert parse_pypi_metadata(ok, 'dm-env') == {'description': 'DM env', 'version': '1.6', 'url': 'https://pypi.org/project/dm-env/', 'homepage': 'https://github.com/dm/env', 'license': 'Apache-2.0'}
     assert 'license' not in parse_pypi_metadata(json.dumps({'info': {'summary': 'S', 'version': '1', 'license': 'a\nb'}}).encode(), 'p')
     assert 'license' not in parse_pypi_metadata(json.dumps({'info': {'summary': 'S', 'version': '1', 'license': 'X' * 121}}).encode(), 'p')
+
+
+def test_build_cache_fallback_ttl_and_transient_errors(caplog):
+    base_yaml = 'ace:\n  debian:\n    bullseye: [libace-dev]\n    "*": [libace-dev]\n  ubuntu:\n    trusty: [libace-dev]\nbase-pip:\n  debian:\n    pip: [pkg-from-base, missing-py]\npython3-apt-only:\n  debian: [python3-apt-only]\n'
+    deb_all = gzip.compress(b'libace-dev (7.0-1) ACE dev package description\npython3-apt-only (3.1-1) Apt python pkg\n')
+    pypi_hit = json.dumps({'info': {'summary': 'Base pip tool', 'version': '2.0', 'home_page': 'https://example.org'}}).encode()
+    calls, fail_mode = [], [None]
+
+    def fake_open(url, timeout=30):
+        calls.append(url)
+        if url.endswith('osx-homebrew.yaml'):
+            return _resp('')
+        if url.endswith('base.yaml'):
+            return _resp(base_yaml)
+        if 'bullseye/allpackages' in url or 'trusty/allpackages' in url or url.endswith('/missing-py/json'):
+            raise _err(url, 404)
+        if fail_mode[0] == '503' and 'allpackages' in url:
+            raise _err(url, 503)
+        if fail_mode[0] == '503' and 'pypi.org' in url:
+            raise URLError('timeout')
+        if 'bookworm/allpackages' in url or 'stable/allpackages' in url:
+            return _resp(deb_all)
+        if url.endswith('/pkg-from-base/json'):
+            return _resp(pypi_hit)
+        raise AssertionError('unexpected URL: %s' % url)
+
+    cfg = {'sources': ['rosdep/osx-homebrew.yaml', 'rosdep/base.yaml'], 'min_update_delta': 86400}
+    df = DistributionFile('rolling', _dist({'debian': ['bookworm']}))
+    with patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        r1 = build_rosdep_cache(_idx(), cfg, distribution_file=df, now=_NOW)
+        assert not any('apt-only' in u for u in calls)
+        ace_deb = r1['keys']['ace']['resolved']['debian']
+        assert ace_deb['bullseye']['apt']['packages']['libace-dev']['url'].endswith('/stable/libace-dev')
+        assert 'last_update_time' not in ace_deb['*']['apt']['packages']['libace-dev']
+        assert r1['provider_state']['apt:ubuntu:trusty']['status'] == 'not_found'
+        assert r1['provider_state']['pip']['missing-py']['status'] == 'not_found'
+
+        r_nofb = build_rosdep_cache(_idx(), dict(cfg, debian_fallback_release=None), distribution_file=df, now=_NOW)
+        assert r_nofb['provider_state']['apt:debian:bullseye']['status'] == 'not_found'
+
+        calls.clear()
+        r2 = build_rosdep_cache(_idx(), cfg, distribution_file=df, previous_cache=r1, now=_NOW + datetime.timedelta(hours=1))
+        assert all(u.endswith('.yaml') for u in calls)
+        assert r2['keys']['ace']['resolved']['debian']['*']['apt']['packages']['libace-dev']['description'] == 'ACE dev package description'
+
+        fail_mode[0], calls[:] = '503', []
+        with caplog.at_level(logging.WARNING, logger='rosdistro'):
+            r3 = build_rosdep_cache(_idx(), cfg, distribution_file=df, previous_cache=r1, now=_NOW + datetime.timedelta(days=2))
+        assert r3['keys']['ace']['resolved']['debian']['*']['apt']['packages']['libace-dev']['description'] == 'ACE dev package description'
+        assert r3['keys']['base-pip']['resolved']['debian']['*']['pip']['packages']['pkg-from-base']['description'] == 'Base pip tool'
+        assert any('HTTP 503' in rec.message for rec in caplog.records)
+
+
+
+def test_rosdep_progress_and_summary_reporting(monkeypatch, capsys):
+    base_yaml = (
+        'ace:\n  debian:\n    bullseye: [libace-dev]\n    "*": [libace-dev]\n'
+        '  ubuntu:\n    trusty: [libace-dev]\npy-deps:\n  "*":\n    pip: [pkg-a, pkg-b, missing-py, bad-py]\n'
+    )
+    deb_all = gzip.compress(b'libace-dev (7.0-1) ACE dev package description\n')
+
+    def fake_open(url, timeout=30):
+        if url.endswith('base.yaml'):
+            return _resp(base_yaml)
+        if 'bullseye/allpackages' in url or 'trusty/allpackages' in url or url.endswith('/missing-py/json'):
+            raise _err(url, 404)
+        if url.endswith('/bad-py/json'):
+            raise _err(url, 503)
+        if 'bookworm/allpackages' in url or 'stable/allpackages' in url:
+            return _resp(deb_all)
+        if url.endswith('/pkg-a/json') or url.endswith('/pkg-b/json'):
+            return _resp(json.dumps({'info': {'summary': 'A pip tool', 'version': '1.0'}}))
+        raise AssertionError('unexpected URL: %s' % url)
+
+    cfg = {'sources': ['rosdep/base.yaml'], 'min_update_delta': 86400}
+    df = DistributionFile('rolling', _dist({'debian': ['bookworm']}))
+
+    # 1. Standalone stays quiet
+    with patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        build_rosdep_cache(_idx(), cfg, distribution_file=df, now=_NOW)
+    assert capsys.readouterr().out == ''
+
+    # 2. Cold run with reporter
+    monkeypatch.setattr(rosdep_cache_mod, 'DEFAULT_PIP_PROGRESS_STEP', 2)
+    with use_reporter(FetchReporter(debug=False)), patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        r1 = build_rosdep_cache(_idx(), cfg, distribution_file=df, now=_NOW, dist_name='rolling')
+    cold_out = capsys.readouterr().out
+    for expected in (
+        '- fetch rosdep resources (1 source, platforms=all)',
+        '[rolling] [rosdep:source] rosdep/base.yaml via=http (ok,', 'keys=2)',
+        '- rosdep resolved 2 keys (3 apt suites: 3 to fetch, 0 cached; 4 pip packages: 4 to fetch, 0 cached)',
+        '[rolling] [rosdep:apt] debian:bookworm via=apt (ok,', 'packages=1/1)',
+        '[rolling] [rosdep:apt] debian:bullseye via=apt (ok,', 'packages=1/1, fallback=stable)',
+        '[rolling] [rosdep:apt] ubuntu:trusty via=apt (not_found,',
+        '- fetch rosdep PyPI metadata (4 packages)',
+        '[rolling] [rosdep:pip] 2/4 (', 'remaining)',
+        '[rolling] [rosdep:pip] 4/4 (ok=2, not_found=1, failed=1,',
+        '- rosdep fetch summary [rolling]: 8 item(s) in ', 'pypi=4', 'apt=3', 'http=1',
+    ):
+        assert expected in cold_out
+    assert '[rosdep:pip] pkg-a via=pypi' not in cold_out
+
+    # 3. Warm rebuild within TTL (non-debug vs debug)
+    with use_reporter(FetchReporter(debug=False)), patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        build_rosdep_cache(_idx(), cfg, distribution_file=df, previous_cache=r1, now=_NOW + datetime.timedelta(hours=1), dist_name='rolling')
+    warm_out = capsys.readouterr().out
+    assert '- rosdep resolved 2 keys (3 apt suites: 0 to fetch, 3 cached; 4 pip packages: 1 to fetch, 3 cached)' in warm_out
+    assert '[rosdep:apt]' not in warm_out and '- fetch rosdep PyPI metadata (1 of 4 packages to fetch)' in warm_out
+    assert '[rolling] [rosdep:pip] 1/1 (ok=0, not_found=0, failed=1,' in warm_out and 'cache=6' in warm_out
+
+    with use_reporter(FetchReporter(debug=True)), patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        build_rosdep_cache(_idx(), cfg, distribution_file=df, previous_cache=r1, now=_NOW + datetime.timedelta(hours=1), dist_name='rolling')
+    debug_out = capsys.readouterr().out
+    for expected in ('[rolling] [rosdep:apt] debian:bookworm via=cache (ok,', '[rolling] [rosdep:pip] pkg-a via=cache (ok,', '[rolling] [rosdep:pip] bad-py via=pypi (failed,'):
+        assert expected in debug_out
+
+    # 4. Session cache reuse across distros
+    session = {}
+    with use_reporter(FetchReporter(debug=False)), patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+        build_rosdep_cache(_idx(), cfg, distribution_file=df, session_cache=session, now=_NOW, dist_name='distro_a')
+        capsys.readouterr()
+        build_rosdep_cache(_idx(), cfg, distribution_file=df, session_cache=session, now=_NOW, dist_name='distro_b')
+    sess_out = capsys.readouterr().out
+    assert '- rosdep resolved 2 keys (3 apt suites: 0 to fetch, 3 cached; 4 pip packages: 0 to fetch, 4 cached)' in sess_out
+    assert '[rosdep:source]' not in sess_out and '[rosdep:apt]' not in sess_out and '- fetch rosdep PyPI metadata' not in sess_out
+    assert '- rosdep fetch summary [distro_b]: 8 item(s) in ' in sess_out and 'session_cache=8' in sess_out
+
+    # 5. Profiler spans when OpenTelemetry is installed
+    if cache_profiler_mod.HAS_OTEL_API and cache_profiler_mod.HAS_OTEL_SDK:
+        profiler = CacheProfiler(enabled=True, record_spans=True, debug=False)
+        with use_profiler(profiler), patch('rosdistro.rosdep_cache.urlopen', side_effect=fake_open):
+            with profiler.span('phase:rosdep_fetch', kind='phase', dist_name='rolling'):
+                build_rosdep_cache(_idx(), cfg, distribution_file=df, now=_NOW, dist_name='rolling')
+        capsys.readouterr()
+        prof = profiler.to_dict(include_trace_events=False)['rosdistroProfile']
+        profiler.shutdown()
+        assert {'rosdep:source', 'rosdep:apt', 'rosdep:pip'} <= set(prof['by_resource_type'])
+        assert {'pypi', 'apt', 'http'} <= set(prof['by_fetch_type'])
