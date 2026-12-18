@@ -1,0 +1,277 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ros-infrastructure/rosdistro/rosdistro_cache_3.schema.json",
+  "title": "ROSDistro Cache Format 3 Schema",
+  "description": "Repository-centric colocated Cache Format 3 for rosdistro",
+  "type": "object",
+  "properties": {
+    "version": { "type": "integer", "minimum": 3, "maximum": 3 },
+    "type": { "type": "string" },
+    "name": { "type": "string" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "distribution_type": { "type": ["string", "null"], "enum": ["ros1", "ros2", null] },
+    "distribution_status": { "type": ["string", "null"], "enum": ["active", "end-of-life", "prerelease", "rolling", null] },
+    "python_version": { "$ref": "#/$defs/nullable_int" },
+    "release_platforms": {
+      "type": ["object", "null"],
+      "additionalProperties": { "type": "array", "items": { "type": "string" } }
+    },
+    "tags": { "$ref": "#/$defs/nullable_string_list" },
+    "config": { "$ref": "#/$defs/cache_config" },
+    "repositories": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/repository_entry" }
+    },
+    "rosdep_resources": {
+      "type": "object",
+      "properties": {
+        "last_update_time": { "type": "string", "format": "date-time" },
+        "sources": { "type": "array", "items": { "type": "string" } },
+        "provider_state": {
+          "type": "object",
+          "properties": {
+            "pip": { "type": "object", "additionalProperties": { "$ref": "#/$defs/rosdep_state" } }
+          },
+          "additionalProperties": { "$ref": "#/$defs/rosdep_state" }
+        },
+        "keys": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "raw": { "type": ["object", "null"] },
+              "resolved": { "type": "object" }
+            },
+            "required": ["raw", "resolved"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["last_update_time", "sources", "keys"],
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "required": ["type", "version", "name", "generated_at", "config", "repositories"],
+  "$defs": {
+    "nullable_string": { "type": ["string", "null"] },
+    "nullable_int": { "type": ["integer", "null"] },
+    "nullable_bool": { "type": ["boolean", "null"] },
+    "nullable_string_list": { "type": ["array", "null"], "items": { "type": "string" } },
+    "repo_status": {
+      "type": ["string", "null"],
+      "enum": ["developed", "end-of-life", "maintained", "unmaintained", null]
+    },
+    "resource_option": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "max_lines": { "$ref": "#/$defs/nullable_int" }
+      },
+      "required": ["enabled"],
+      "additionalProperties": false
+    },
+    "cache_config": {
+      "type": "object",
+      "properties": {
+        "release_package_resources": { "type": "object", "additionalProperties": { "$ref": "#/$defs/resource_option" } },
+        "source_package_resources": { "type": "object", "additionalProperties": { "$ref": "#/$defs/resource_option" } },
+        "source_repo_metadata": { "type": "object", "additionalProperties": { "$ref": "#/$defs/resource_option" } },
+        "fallback_src_to_doc": { "type": "boolean" },
+        "min_update_delta": { "type": "integer" },
+        "failure_retry_delta": { "$ref": "#/$defs/nullable_int" },
+        "permanent_failure_retry_delta": { "$ref": "#/$defs/nullable_int" },
+        "limit": { "$ref": "#/$defs/nullable_int" },
+        "rosdep": {
+          "type": ["boolean", "object"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "sources": { "type": "array", "items": { "type": "string" } },
+            "platforms": { "type": ["string", "object"] },
+            "limit": { "$ref": "#/$defs/nullable_int" },
+            "min_update_delta": { "type": "integer" },
+            "debian_base_url": { "type": "string" },
+            "ubuntu_base_url": { "type": "string" },
+            "pypi_base_url": { "type": "string" },
+            "debian_fallback_release": { "$ref": "#/$defs/nullable_string" }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "rosdep_state": {
+      "type": "object",
+      "properties": {
+        "last_update_time": { "type": "string", "format": "date-time" },
+        "status": { "type": "string" }
+      },
+      "required": ["last_update_time", "status"],
+      "additionalProperties": true
+    },
+    "repository_entry": {
+      "type": "object",
+      "properties": {
+        "distribution": { "anyOf": [{ "$ref": "#/$defs/distribution_repository" }, { "type": "null" }] },
+        "metadata": { "anyOf": [{ "$ref": "#/$defs/repository_metadata" }, { "type": "null" }] },
+        "packages": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" },
+          "additionalProperties": { "$ref": "#/$defs/package_entry" }
+        },
+        "source_failure": { "anyOf": [{ "$ref": "#/$defs/failed_repo_entry" }, { "type": "null" }] },
+        "release_failures": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$" },
+          "additionalProperties": { "$ref": "#/$defs/failed_release_entry" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "repository_metadata": {
+      "type": "object",
+      "properties": {
+        "ref": { "$ref": "#/$defs/nullable_string" },
+        "last_update_time": { "type": "string", "format": "date-time" },
+        "stars": { "$ref": "#/$defs/nullable_int" },
+        "description": { "$ref": "#/$defs/nullable_string" },
+        "tags": { "$ref": "#/$defs/nullable_string_list" },
+        "last_commit_time": { "$ref": "#/$defs/nullable_string" },
+        "truncation": { "$ref": "#/$defs/truncation_map" }
+      },
+      "required": ["ref"],
+      "additionalProperties": true
+    },
+    "package_entry": {
+      "type": "object",
+      "properties": {
+        "release": { "anyOf": [{ "$ref": "#/$defs/release_package_resources" }, { "type": "null" }] },
+        "source": { "anyOf": [{ "$ref": "#/$defs/source_package_resources" }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    },
+    "truncation_entry": {
+      "type": "object",
+      "properties": {
+        "kept_lines": { "type": "integer", "minimum": 0 },
+        "total_lines": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["kept_lines", "total_lines"],
+      "additionalProperties": false
+    },
+    "truncation_map": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/truncation_entry" }
+    },
+    "failed_repo_entry": {
+      "type": "object",
+      "properties": {
+        "url": { "type": "string" },
+        "version": { "$ref": "#/$defs/nullable_string" },
+        "failed_at": { "type": "string", "format": "date-time" },
+        "permanent": { "type": "boolean" },
+        "error": { "$ref": "#/$defs/nullable_string" }
+      },
+      "required": ["url", "failed_at"],
+      "additionalProperties": false
+    },
+    "failed_release_entry": {
+      "type": "object",
+      "properties": {
+        "url": { "type": "string" },
+        "version": { "$ref": "#/$defs/nullable_string" },
+        "tag": { "$ref": "#/$defs/nullable_string" },
+        "failed_at": { "type": "string", "format": "date-time" },
+        "permanent": { "type": "boolean" },
+        "error": { "$ref": "#/$defs/nullable_string" }
+      },
+      "required": ["url", "failed_at"],
+      "additionalProperties": false
+    },
+    "file_content_map": {
+      "type": ["object", "null"],
+      "additionalProperties": { "$ref": "#/$defs/nullable_string" }
+    },
+    "distribution_repository": {
+      "type": "object",
+      "properties": {
+        "doc": { "anyOf": [{ "$ref": "#/$defs/doc_repository_spec" }, { "type": "null" }] },
+        "release": { "anyOf": [{ "$ref": "#/$defs/release_repository_spec" }, { "type": "null" }] },
+        "source": { "anyOf": [{ "$ref": "#/$defs/source_repository_spec" }, { "type": "null" }] },
+        "status": { "$ref": "#/$defs/repo_status" },
+        "status_description": { "$ref": "#/$defs/nullable_string" },
+        "status_per_package": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "status": { "$ref": "#/$defs/repo_status" },
+              "status_description": { "$ref": "#/$defs/nullable_string" }
+            },
+            "additionalProperties": true
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "vcs_repository_base": {
+      "type": "object",
+      "properties": {
+        "url": { "type": "string", "minLength": 1 },
+        "version": { "$ref": "#/$defs/nullable_string" }
+      },
+      "required": ["url"]
+    },
+    "release_repository_spec": {
+      "allOf": [{ "$ref": "#/$defs/vcs_repository_base" }],
+      "properties": {
+        "type": { "type": "string", "enum": ["git", "tar"] },
+        "tags": { "type": "object", "additionalProperties": { "type": "string" } },
+        "packages": { "$ref": "#/$defs/nullable_string_list" }
+      },
+      "additionalProperties": true
+    },
+    "source_repository_spec": {
+      "allOf": [{ "$ref": "#/$defs/vcs_repository_base" }],
+      "properties": {
+        "type": { "type": "string", "minLength": 1 },
+        "test_commits": { "$ref": "#/$defs/nullable_bool" },
+        "test_pull_requests": { "$ref": "#/$defs/nullable_bool" },
+        "test_abi": { "$ref": "#/$defs/nullable_bool" }
+      },
+      "required": ["type"],
+      "additionalProperties": true
+    },
+    "doc_repository_spec": {
+      "allOf": [{ "$ref": "#/$defs/vcs_repository_base" }],
+      "properties": {
+        "type": { "type": "string", "minLength": 1 },
+        "blacklist_packages": { "$ref": "#/$defs/nullable_string_list" },
+        "depends": { "$ref": "#/$defs/nullable_string_list" }
+      },
+      "required": ["type"],
+      "additionalProperties": true
+    },
+    "release_package_resources": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "array", "object", "null"] },
+      "properties": {
+        "version": { "type": "string" },
+        "package.xml": { "$ref": "#/$defs/nullable_string" },
+        "README.md": { "$ref": "#/$defs/nullable_string" },
+        "CHANGELOG.rst": { "$ref": "#/$defs/nullable_string" },
+        "truncation": { "$ref": "#/$defs/truncation_map" }
+      }
+    },
+    "source_package_resources": {
+      "type": "object",
+      "required": ["package_path"],
+      "additionalProperties": { "type": ["string", "array", "object", "null"] },
+      "properties": {
+        "package_path": { "type": "string" },
+        "package.xml": { "$ref": "#/$defs/nullable_string" },
+        "truncation": { "$ref": "#/$defs/truncation_map" }
+      }
+    }
+  }
+}
