@@ -31,13 +31,497 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+from collections.abc import ItemsView, KeysView, Mapping, ValuesView
+import copy
+import datetime
+import gzip
+import json
+import re
+import threading
+import time
 import sys
 
+import yaml
+
 from . import logger
+from .cache_profiler import trace_fetch, trace_operation
+from .common import format_utc_timestamp, parse_iso_timestamp
 from .distribution_file import create_distribution_file
+from .manifest_provider.sanitize import (
+    TRUNCATION_KEY,
+    get_truncation_entry,
+    set_truncation_entry,
+    truncate_doc_with_metadata,
+)
 from .package import Package
-from .source_repository_cache import SourceRepositoryCache
-from .vcs import Git, ref_is_hash
+from .rate_limiter import (
+    HostRateLimitError,
+    _run_parallel,
+    extract_host,
+    run_git_with_backoff,
+)
+from .resource_scanners import get_resource_registry
+from .source_repository_cache import SourceRepositoryCache, _register_dict_representer
+from .vcs import Git, is_permanent_git_error, normalize_git_url
+
+_COMMIT_SHA_RE = re.compile(r'^[0-9a-fA-F]{7,40}$')
+
+
+# Backwards compatibility for legacy ROS 1 distribution caches (notably
+# http://repositories.ros.org/rosdistro_cache/hydro-cache.yaml.gz) generated
+# with Python 2 and older PyYAML, which emitted explicit ``!!python/str`` and
+# ``!!python/unicode`` tags on some ``package.xml`` strings. Plain
+# ``yaml.safe_load()`` rejects those tags, causing cache loading to fall back
+# to a from-scratch build that cannot recover manifests for deleted or moved
+# EOL release repositories.
+#
+# Only those two string scalar tags are mapped to ``construct_yaml_str`` on a
+# dedicated SafeLoader subclass, so all other Python object tags remain
+# rejected and PyYAML's global SafeLoader is left unmodified.
+#
+# Removal criteria: this backwards compatibility can be removed once all
+# hosted/archived EOL ROS 1 cache files (such as hydro-cache.yaml.gz) have been
+# regenerated with Python 3 / yaml.SafeDumper, or are no longer referenced or
+# supported in rosdistro indexes.
+_BaseSafeLoader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+
+
+class _LegacyCacheSafeLoader(_BaseSafeLoader):
+    pass
+
+
+_LegacyCacheSafeLoader.add_constructor(
+    'tag:yaml.org,2002:python/str',
+    _LegacyCacheSafeLoader.construct_yaml_str,
+)
+_LegacyCacheSafeLoader.add_constructor(
+    'tag:yaml.org,2002:python/unicode',
+    _LegacyCacheSafeLoader.construct_yaml_str,
+)
+
+
+def load_cache_yaml(yaml_str):
+    """Safely parse a distribution or release cache YAML payload, tolerating
+    legacy Python 2 ``!!python/str`` and ``!!python/unicode`` string tags."""
+    return yaml.load(yaml_str, Loader=_LegacyCacheSafeLoader)
+
+
+def compress_gzip(data, level=9):
+    """Compress *data* (bytes or UTF-8 str) into a standard gzip stream."""
+    if isinstance(data, str):
+        data = data.encode('utf-8')
+    return gzip.compress(data, compresslevel=level)
+
+
+def decompress_gzip(data):
+    """Decompress gzip *data* into bytes."""
+    return gzip.decompress(data)
+
+
+def load_cache_data(payload, filename=None):
+    """Load a distribution cache payload from JSON, gzip JSON, YAML, or gzip YAML."""
+    fname = filename.lower() if filename else ''
+    if isinstance(payload, bytes):
+        if fname.endswith('.gz') or (not fname and payload[:2] == b'\x1f\x8b'):
+            payload = decompress_gzip(payload)
+        payload = payload.decode('utf-8')
+    if fname.endswith('.json') or fname.endswith('.json.gz'):
+        return json.loads(payload)
+    if fname.endswith('.yaml') or fname.endswith('.yaml.gz'):
+        return load_cache_yaml(payload)
+    if payload.lstrip().startswith('{'):
+        return json.loads(payload)
+    return load_cache_yaml(payload)
+
+
+def _is_commit_sha(ref):
+    return isinstance(ref, str) and _COMMIT_SHA_RE.match(ref) is not None
+
+
+def _matches_sha(cached_ref, version):
+    return bool(cached_ref and version and cached_ref.lower().startswith(version.lower()))
+
+
+
+def _max_lines_decreased(old_max, new_max):
+    return new_max is not None and (old_max is None or new_max < old_max)
+
+
+def _max_lines_increased(old_max, new_max):
+    return old_max is not None and (new_max is None or new_max > old_max)
+
+
+def _prune_truncation_map(container):
+    if not isinstance(container, dict):
+        return
+    trunc_map = container.get(TRUNCATION_KEY)
+    if isinstance(trunc_map, dict):
+        for t_key in list(trunc_map.keys()):
+            if t_key not in container or container.get(t_key) is None:
+                del trunc_map[t_key]
+        if not trunc_map:
+            del container[TRUNCATION_KEY]
+    elif TRUNCATION_KEY in container:
+        del container[TRUNCATION_KEY]
+
+
+def _downsize_doc_entry(container, key, new_max):
+    val = container.get(key)
+    if isinstance(val, str):
+        new_val, new_trunc = truncate_doc_with_metadata(
+            val,
+            max_length=new_max,
+            existing_truncation=get_truncation_entry(container, key),
+        )
+        container[key] = new_val
+        set_truncation_entry(container, key, new_trunc)
+
+
+class ResourceNotCrawledError(KeyError):
+    """Raised when a caller requests a resource or metadata key with require_crawled=True
+    that was not enabled/crawled in the cache configuration.
+    """
+
+
+def _parse_non_negative_int(name, value, allow_none=False, strict=True):
+    if value is None and allow_none:
+        return None
+    if isinstance(value, bool):
+        raise ValueError('%s must be >= 0, got %r' % (name, value))
+    val = int(value)
+    if strict and val < 0:
+        raise ValueError('%s must be >= 0, got %r' % (name, value))
+    return val
+
+
+def _normalize_resource_entry(name, raw_value, default_max_lines=100, strict=True):
+    registry = get_resource_registry()
+    supports_default = registry.resource_supports_max_lines(name, default_for_unregistered=strict)
+    supports_explicit = registry.resource_supports_max_lines(name, default_for_unregistered=True)
+    if isinstance(raw_value, bool):
+        entry = {'enabled': raw_value}
+        if supports_default and default_max_lines is not None:
+            entry['max_lines'] = _parse_non_negative_int("max_lines for '%s'" % name, default_max_lines)
+        return entry
+    if isinstance(raw_value, int):
+        val = _parse_non_negative_int("max_lines for '%s'" % name, raw_value)
+        return {'enabled': True, 'max_lines': val} if supports_explicit else {'enabled': True}
+    if isinstance(raw_value, dict):
+        entry = {'enabled': bool(raw_value.get('enabled', True))}
+        if 'max_lines' in raw_value:
+            val = _parse_non_negative_int("max_lines for '%s'" % name, raw_value['max_lines'], allow_none=True)
+            if supports_explicit:
+                entry['max_lines'] = val
+        elif supports_default and default_max_lines is not None:
+            entry['max_lines'] = _parse_non_negative_int("max_lines for '%s'" % name, default_max_lines)
+        return entry
+    raise ValueError("Invalid resource configuration for '%s': %r" % (name, raw_value))
+
+
+def _normalize_metadata_entry(name, raw_value):
+    if isinstance(raw_value, bool):
+        return {'enabled': raw_value}
+    if isinstance(raw_value, int):
+        return {'enabled': True, 'max_lines': _parse_non_negative_int("max_lines for '%s'" % name, raw_value)}
+    if isinstance(raw_value, dict):
+        entry = {'enabled': bool(raw_value.get('enabled', True))}
+        if 'max_lines' in raw_value:
+            entry['max_lines'] = _parse_non_negative_int("max_lines for '%s'" % name, raw_value['max_lines'], allow_none=True)
+        return entry
+    raise ValueError("Invalid metadata configuration for '%s': %r" % (name, raw_value))
+
+
+def _normalize_rosdep_config(raw_value, strict=True):
+    from .rosdep_cache import DEFAULT_ROSDEP_CONFIG
+    cfg = copy.deepcopy(DEFAULT_ROSDEP_CONFIG)
+    if raw_value is None or isinstance(raw_value, bool):
+        cfg['enabled'] = bool(raw_value)
+        return cfg
+    if not isinstance(raw_value, dict):
+        raise ValueError('Invalid rosdep configuration: %r' % (raw_value,))
+    unknown = set(raw_value) - set(cfg)
+    if strict and unknown:
+        raise ValueError('Unknown rosdep configuration keys: %s' % ', '.join(sorted(unknown)))
+    cfg['enabled'] = bool(raw_value.get('enabled', True))
+    if raw_value.get('sources') is not None:
+        cfg['sources'] = list(raw_value['sources'])
+    if raw_value.get('platforms') is not None:
+        p = raw_value['platforms']
+        if isinstance(p, dict):
+            cfg['platforms'] = {str(k): [str(v) for v in (vs or [])] for k, vs in p.items()}
+        elif p in ('all', 'release_platforms'):
+            cfg['platforms'] = p
+        elif strict:
+            raise ValueError('Invalid rosdep platforms setting: %r' % (p,))
+    if 'limit' in raw_value:
+        cfg['limit'] = None if raw_value['limit'] is None else int(raw_value['limit'])
+    if raw_value.get('min_update_delta') is not None:
+        cfg['min_update_delta'] = _parse_non_negative_int('rosdep.min_update_delta', raw_value['min_update_delta'], strict=strict)
+    for k in ('debian_base_url', 'ubuntu_base_url', 'pypi_base_url', 'debian_fallback_release', 'ubuntu_fallback_release'):
+        if raw_value.get(k) is not None:
+            cfg[k] = str(raw_value[k])
+        elif k in ('debian_fallback_release', 'ubuntu_fallback_release') and k in raw_value:
+            cfg[k] = None
+    return cfg
+
+
+class CacheConfig(dict):
+    """Configuration for rosdistro cache generation and self-documenting Cache Format 3."""
+
+    DEFAULT_DOC_MAX_LINES = 100
+    DEFAULT_FALLBACK_SRC_TO_DOC = True
+    DEFAULT_MIN_UPDATE_DELTA = 3600
+    DEFAULT_PERMANENT_FAILURE_RETRY_DELTA = 7 * 24 * 3600
+    DEFAULT_PACKAGE_RESOURCES = ('package.xml', 'README.md', 'CHANGELOG.rst')
+    VALID_CONFIG_KEYS = {
+        'release_package_resources',
+        'source_package_resources',
+        'source_repo_metadata',
+        'fallback_src_to_doc',
+        'min_update_delta',
+        'failure_retry_delta',
+        'permanent_failure_retry_delta',
+        'limit',
+        'rosdep',
+    }
+
+    @classmethod
+    def _build_resource_map(cls, raw_map, force_package_xml=False, default_resources=None, strict=True):
+        defaults = default_resources if default_resources is not None else cls.DEFAULT_PACKAGE_RESOURCES
+        res = {
+            name: _normalize_resource_entry(name, False, cls.DEFAULT_DOC_MAX_LINES)
+            for name in defaults
+        }
+        if isinstance(raw_map, (list, tuple, set)):
+            raw_map = {k: True for k in raw_map}
+        for k, v in (raw_map or {}).items():
+            res[k] = _normalize_resource_entry(k, v, cls.DEFAULT_DOC_MAX_LINES, strict=strict)
+        if force_package_xml or (any(v.get('enabled') for v in res.values()) and 'package.xml' not in (raw_map or {})):
+            res['package.xml'] = {'enabled': True}
+        return res
+
+    def __init__(self, data=None, strict=True):
+        super(CacheConfig, self).__init__()
+        raw = copy.deepcopy(data) if data else {}
+        if strict:
+            unknown_keys = set(raw.keys()) - self.VALID_CONFIG_KEYS
+            if unknown_keys:
+                raise ValueError("Unknown cache configuration keys: %s" % ', '.join(sorted(unknown_keys)))
+
+        registry = get_resource_registry()
+        self['release_package_resources'] = self._build_resource_map(
+            raw.get('release_package_resources'), force_package_xml=True,
+            default_resources=self.DEFAULT_PACKAGE_RESOURCES, strict=strict,
+        )
+        self['source_package_resources'] = self._build_resource_map(
+            raw.get('source_package_resources'), force_package_xml=False,
+            default_resources=registry.default_source_package_resources(), strict=strict,
+        )
+
+        src_meta = {k: {'enabled': False} for k in registry.default_repo_metadata()}
+        raw_meta = raw.get('source_repo_metadata', {})
+        if isinstance(raw_meta, (list, tuple, set)):
+            raw_meta = {k: True for k in raw_meta}
+        for k, v in (raw_meta or {}).items():
+            clean_key = k[1:] if k.startswith('_') else k
+            src_meta[clean_key] = _normalize_metadata_entry(clean_key, v)
+
+        self['source_repo_metadata'] = src_meta
+        self['fallback_src_to_doc'] = bool(raw.get('fallback_src_to_doc', self.DEFAULT_FALLBACK_SRC_TO_DOC))
+        self['min_update_delta'] = _parse_non_negative_int(
+            'min_update_delta', raw.get('min_update_delta', self.DEFAULT_MIN_UPDATE_DELTA), strict=strict
+        )
+        self['failure_retry_delta'] = _parse_non_negative_int(
+            'failure_retry_delta', raw.get('failure_retry_delta', None), allow_none=True, strict=strict
+        )
+        perm_raw = raw.get('permanent_failure_retry_delta')
+        self['permanent_failure_retry_delta'] = (
+            self.DEFAULT_PERMANENT_FAILURE_RETRY_DELTA if perm_raw is None
+            else _parse_non_negative_int('permanent_failure_retry_delta', perm_raw, strict=strict)
+        )
+        limit_val = raw.get('limit', None)
+        self['limit'] = int(limit_val) if limit_val is not None else None
+        self['rosdep'] = _normalize_rosdep_config(raw.get('rosdep'), strict=strict)
+
+    @property
+    def release_package_resources(self):
+        return self['release_package_resources']
+
+    @property
+    def source_package_resources(self):
+        return self['source_package_resources']
+
+    @property
+    def source_repo_metadata(self):
+        return self['source_repo_metadata']
+
+    @property
+    def fallback_src_to_doc(self):
+        return self['fallback_src_to_doc']
+
+    @property
+    def min_update_delta(self):
+        return self['min_update_delta']
+
+    @property
+    def failure_retry_delta(self):
+        if self['failure_retry_delta'] is not None:
+            return self['failure_retry_delta']
+        return self['min_update_delta']
+
+    @property
+    def permanent_failure_retry_delta(self):
+        if self['permanent_failure_retry_delta'] is not None:
+            return self['permanent_failure_retry_delta']
+        return self.DEFAULT_PERMANENT_FAILURE_RETRY_DELTA
+
+    def get_failure_retry_delta(self, permanent=False):
+        """Return the retry TTL in seconds for a cached failure entry."""
+        if permanent:
+            return self.permanent_failure_retry_delta
+        return self.failure_retry_delta
+
+    @property
+    def limit(self):
+        return self['limit']
+
+    @property
+    def rosdep(self):
+        return self['rosdep']
+
+    def to_dict(self):
+        return copy.deepcopy(dict(self))
+
+    def is_release_resource_enabled(self, filepath):
+        return bool(self['release_package_resources'].get(filepath, {}).get('enabled', False))
+
+    def _get_resource_max_lines(self, section, filepath, default):
+        entry = self[section].get(filepath)
+        default_unreg = entry is None or (isinstance(entry, dict) and 'max_lines' in entry)
+        if not get_resource_registry().resource_supports_max_lines(filepath, default_for_unregistered=default_unreg):
+            return None
+        return entry.get('max_lines', default) if isinstance(entry, dict) else default
+
+    def get_release_resource_max_lines(self, filepath, default=DEFAULT_DOC_MAX_LINES):
+        return self._get_resource_max_lines('release_package_resources', filepath, default)
+
+    def enabled_release_resources(self):
+        enabled = [k for k, v in self['release_package_resources'].items() if v.get('enabled')]
+        if 'package.xml' in enabled:
+            enabled.remove('package.xml')
+        return ['package.xml'] + enabled
+
+    def is_source_resource_enabled(self, filepath):
+        return bool(self['source_package_resources'].get(filepath, {}).get('enabled', False))
+
+    def get_source_resource_max_lines(self, filepath, default=DEFAULT_DOC_MAX_LINES):
+        return self._get_resource_max_lines('source_package_resources', filepath, default)
+
+    def enabled_source_resources(self):
+        enabled = [k for k, v in self['source_package_resources'].items() if v.get('enabled')]
+        if 'package.xml' in enabled:
+            enabled.remove('package.xml')
+            return ['package.xml'] + enabled
+        return enabled
+
+    def is_source_metadata_enabled(self, key):
+        clean_key = key[1:] if key.startswith('_') else key
+        clean_key = get_resource_registry().companion_to_primary_metadata_key(clean_key)
+        return bool(self['source_repo_metadata'].get(clean_key, {}).get('enabled', False))
+
+    def get_source_metadata_max_lines(self, key, default=DEFAULT_DOC_MAX_LINES):
+        clean_key = key[1:] if key.startswith('_') else key
+        entry = self['source_repo_metadata'].get(clean_key, {})
+        return entry.get('max_lines', default)
+
+    def enabled_source_metadata(self):
+        return [k for k, v in self['source_repo_metadata'].items() if v.get('enabled')]
+
+    def has_any_source_enabled(self):
+        return bool(self.enabled_source_resources() or self.enabled_source_metadata())
+
+    @classmethod
+    def minimal(cls):
+        return cls()
+
+    @classmethod
+    def extended(cls):
+        registry = get_resource_registry()
+        return cls({
+            'release_package_resources': {k: True for k in cls.DEFAULT_PACKAGE_RESOURCES},
+            'source_package_resources': {
+                k: True for k in registry.extended_source_package_resources()
+            },
+            'source_repo_metadata': {
+                k: True for k in registry.extended_repo_metadata()
+            },
+            'rosdep': True,
+        })
+
+    @classmethod
+    def from_file(cls, path):
+        with open(path, 'r', encoding='utf-8') as f:
+            data = yaml.safe_load(f.read()) or {}
+        return cls(data)
+
+    @classmethod
+    def from_input(
+        cls,
+        config=None,
+        include_source=False,
+        limit=None,
+        min_update_delta=None,
+        failure_retry_delta=None,
+        permanent_failure_retry_delta=None,
+    ):
+        if config is None:
+            cfg = cls.minimal()
+        elif isinstance(config, cls):
+            cfg = cls(config.to_dict(), strict=False)
+        elif isinstance(config, dict):
+            cfg = cls(config)
+        elif isinstance(config, str):
+            if config == 'minimal':
+                cfg = cls.minimal()
+            elif config == 'extended':
+                cfg = cls.extended()
+            else:
+                cfg = cls.from_file(config)
+        else:
+            raise TypeError("Unsupported cache config type: %r" % (type(config),))
+
+        if include_source and not cfg.is_source_resource_enabled('package.xml'):
+            cfg['source_package_resources']['package.xml'] = {'enabled': True}
+        if limit is not None:
+            cfg['limit'] = int(limit)
+        for key, raw_val in (
+            ('min_update_delta', min_update_delta),
+            ('failure_retry_delta', failure_retry_delta),
+            ('permanent_failure_retry_delta', permanent_failure_retry_delta),
+        ):
+            if raw_val is not None:
+                cfg[key] = _parse_non_negative_int(key, raw_val)
+        return cfg
+
+    @classmethod
+    def from_cache_data(cls, data, inbound_version=3):
+        if data and 'config' in data and isinstance(data['config'], dict):
+            return cls(data['config'], strict=False)
+        cfg = cls.minimal()
+        if not data:
+            return cfg
+        if inbound_version == 2:
+            if data.get('source_repo_package_xmls'):
+                cfg['source_package_resources']['package.xml'] = {'enabled': True}
+            return cfg
+        return cfg
+
+
+yaml.SafeDumper.add_representer(CacheConfig, yaml.SafeDumper.represent_dict)
+
+MINIMAL_CACHE_CONFIG = CacheConfig.minimal()
+DEFAULT_EXTENDED_CONFIG = CacheConfig.extended()
+
 
 
 class DistributionCache(object):
