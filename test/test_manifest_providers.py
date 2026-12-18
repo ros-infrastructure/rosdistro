@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import os
+import re
 import subprocess
 from unittest.mock import patch
 
@@ -88,45 +89,27 @@ def test_git_source():
     assert '<version>0.5.11</version>' in repo_cache['genmsg']['package.xml']
 
 
-# mock_get_url_contents is used to mock out the '_get_url_contents' method in
-# the rosdistro.manifest_provider.github module.  Instead of going out to github
-# to get data (which can get rate-limited in Travis), it instead pulls a canned
-# example from some local files.
 def mock_get_url_contents(req):
-    import re
-
-    # The urlopen() function from urllib takes either a string or a
-    # urllib.request.Request object in; determine the URL in either case.
-    if isinstance(req, str):
-        haystack = req
-    else:
-        haystack = req.get_full_url()
-
-    # Now see if the URL ends with 'package.xml'.  If it does, open up the file
-    # that has the canned package.xml data we have for genmsg.  Otherwise,
-    # return the canned JSON tree data that github would have returned.
-    # In both cases, store the file-like object as a module property so that we
-    # can properly close it during 'unmock_urlopen'.
+    haystack = req if isinstance(req, str) else req.get_full_url()
     if re.search('.*package.xml$', haystack) is not None:
         fname = 'test/github-genmsg-package.xml'
+    elif '/commits/' in haystack:
+        return 'a189fc78558e7276df59d2961cfe4f8b4de08a8b'
+    elif re.search(r'.*/repos/[^/]+/[^/]+$', haystack) is not None:
+        return '{"stargazers_count": 42}'
     else:
         fname = 'test/github-tree-data.json'
-
     with open(fname, 'r') as infp:
-        data = infp.read()
-
-    return data
+        return infp.read()
 
 
 @patch('rosdistro.manifest_provider.github._get_url_contents', mock_get_url_contents)
 def test_github_source():
     repo_cache = rosdistro.manifest_provider.github.github_source_manifest_provider(_genmsg_source_repo())
-
-    # This hash corresponds to the 0.5.7 tag.
-    assert repo_cache.ref() == '81b66fe5eb00043c43894ddeee07e738d9b9712f'
-
+    assert repo_cache.ref() == 'a189fc78558e7276df59d2961cfe4f8b4de08a8b'
     assert repo_cache['genmsg']['package_path'] == ''
     assert '<version>0.5.11</version>' in repo_cache['genmsg']['package.xml']
+    assert repo_cache.get_metadata('stars') == 42
 
 
 @pytest.mark.network

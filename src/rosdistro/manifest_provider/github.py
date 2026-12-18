@@ -34,88 +34,523 @@
 import base64
 import json
 import os
-from urllib.request import urlopen, Request
-from urllib.error import URLError
+import socket
+import ssl
+import threading
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote as urlquote
+from urllib.request import Request, urlopen
 
-from catkin_pkg.package import parse_package_string
-
-from rosdistro.source_repository_cache import SourceRepositoryCache
 from rosdistro import logger
+from rosdistro.fetch_reporter import report_sub_fetch
+from rosdistro.manifest_provider import (
+    PermanentManifestError,
+    SkipManifestProvider,
+    get_http_header,
+    get_http_timeout,
+    is_permanent_network_error,
+    is_unauthenticated_http_url,
+    normalize_prefetch_paths,
+    read_http_error_body,
+    resolve_env_int,
+)
+from rosdistro.manifest_provider.engine import (
+    ManifestProvider,
+    ManifestSession,
+    fetch_release_file,
+    fetch_source_cache,
+)
+from rosdistro.rate_limiter import (
+    HostRateLimitError,
+    _run_parallel,
+    open_url_with_backoff,
+    parse_retry_after,
+)
+from rosdistro.repository_specification import RepositorySpecification
+from rosdistro.vcs import is_permanent_git_error, ref_is_hash
 
 GITHUB_USER = os.getenv('GITHUB_USER', None)
 GITHUB_PASSWORD = os.getenv('GITHUB_PASSWORD', None)
+GITHUB_TOKEN = os.getenv('GITHUB_TOKEN', None)
+
+ROSDISTRO_RETRY_MAX = int(os.getenv('ROSDISTRO_RETRY_MAX', '30'))
+
+GITHUB_GRAPHQL_URL = 'https://api.github.com/graphql'
+# Max repositories queried per GraphQL ref-validation request in resolve_github_remote_refs()
+# (small payloads: only 40-char commit SHAs). Overridden by ROSDISTRO_GITHUB_GRAPHQL_BATCH_SIZE.
+DEFAULT_GITHUB_GRAPHQL_BATCH_SIZE = 50
+# Reserve of remaining GraphQL rate-limit points (out of 5,000/hr) below which batching stops
+# and falls back to git ls-remote / raw.githubusercontent.com rather than exhausting the token.
+DEFAULT_GITHUB_GRAPHQL_MIN_REMAINING = 50
+# Minimum interface files in a repo before switching from raw.githubusercontent.com GETs to
+# GraphQL blob prefetching.
+DEFAULT_GITHUB_BLOB_BATCH_THRESHOLD = 10
+# Max file blobs fetched per GraphQL query in _GitHubSession.prefetch_files().
+# Overridden by ROSDISTRO_GITHUB_BLOB_BATCH_SIZE.
+DEFAULT_GITHUB_BLOB_BATCH_SIZE = 50
+_BINARY_BLOB = object()
+_GRAPHQL_TARGET_SELECTION = (
+    '{ target { ... on Commit { oid } ... on Tag { target { ... on Commit { oid } } } } }'
+)
+
+_rate_limit_warn_lock = threading.Lock()
+_rate_limit_warned = False
+
+GITHUB_REPO_METADATA_FIELDS = {
+    'stars': 'stargazers_count',
+    'description': 'description',
+    'tags': 'topics',
+    'last_commit_time': 'pushed_at',
+}
+
+
+def _is_permanent_403(err):
+    """Return True if *err* is an authoritative non-rate-limit GitHub 403."""
+    if getattr(err, 'code', None) != 403:
+        return False
+    headers = getattr(err, 'headers', None)
+    if parse_retry_after(get_http_header(headers, 'Retry-After')) is not None:
+        return False
+    remaining = get_http_header(headers, 'X-RateLimit-Remaining')
+    if remaining is None or remaining == '0':
+        return False
+    body = read_http_error_body(err)
+    lower_body = body.lower()
+    if not body or 'rate limit' in lower_body or 'abuse' in lower_body:
+        return False
+    return True
+
+
+def _is_definitive_github_failure(err, repo_url):
+    """Return True when a GitHub HTTPError means git clone will also fail."""
+    if not is_unauthenticated_http_url(repo_url):
+        return False
+    code = getattr(err, 'code', None)
+    if code in (404, 410, 451):
+        return True
+    if code == 422:
+        body = read_http_error_body(err).lower()
+        if 'no commit found' in body:
+            return True
+    return _is_permanent_403(err)
+
+
+def _warn_rate_limit_once(msg):
+    global _rate_limit_warned
+    with _rate_limit_warn_lock:
+        if not _rate_limit_warned:
+            _rate_limit_warned = True
+            logger.warning(msg)
+            return
+    logger.debug(msg)
+
+
+def _is_github_retryable(err, retry_after):
+    if _is_permanent_403(err):
+        return False
+    return err.code in (403, 429) or (err.code == 503 and retry_after is not None)
+
 
 def _get_url_contents(url):
-    return urlopen(url).read().decode('utf-8')
-
-def github_manifest_provider(_dist_name, repo, pkg_name):
-    assert repo.version
-    server, path = repo.get_url_parts()
-    if not server.endswith('github.com'):
-        logger.debug('Skip non-github url "%s"' % repo.url)
-        raise RuntimeError('can not handle non github urls')
-
-    release_tag = repo.get_release_tag(pkg_name)
-
-    if not repo.has_remote_tag(release_tag):
-        raise RuntimeError('specified tag "%s" is not a git tag' % release_tag)
-
-    url = 'https://raw.githubusercontent.com/%s/%s/package.xml' % (path, release_tag)
+    resp, slot_cm = open_url_with_backoff(
+        url,
+        urlopen_fn=urlopen,
+        fetch_type='github',
+        timeout=get_http_timeout(),
+        retry_max=ROSDISTRO_RETRY_MAX,
+        is_retryable_fn=_is_github_retryable,
+        sleep_fn=time.sleep,
+        warn_fn=_warn_rate_limit_once,
+        rate_limit_hint='Set GITHUB_TOKEN to increase the rate limit.',
+        provider_label='GitHub API',
+    )
     try:
-        logger.debug('Load package.xml file from url "%s"' % url)
-        return _get_url_contents(url)
-    except URLError as e:
-        logger.debug('- failed (%s), trying "%s"' % (e, url))
-        raise RuntimeError()
+        with resp:
+            return resp.read().decode('utf-8')
+    finally:
+        if slot_cm is not None:
+            slot_cm.__exit__(None, None, None)
 
 
-def github_source_manifest_provider(repo):
-    server, path = repo.get_url_parts()
-    if not server.endswith('github.com'):
-        logger.debug('Skip non-github url "%s"' % repo.url)
-        raise RuntimeError('can not handle non github urls')
-
-    tree_url = 'https://api.github.com/repos/%s/git/trees/%s?recursive=1' % (path, repo.version)
-    req = Request(tree_url)
+def _build_github_api_request(url):
+    req = Request(url)
+    if GITHUB_TOKEN:
+        req.add_header('Authorization', f'Bearer {GITHUB_TOKEN}')
     if GITHUB_USER and GITHUB_PASSWORD:
-        logger.debug('- using http basic auth from supplied environment variables.')
         credential_pair = '%s:%s' % (GITHUB_USER, GITHUB_PASSWORD)
         authheader = 'Basic %s' % base64.b64encode(credential_pair.encode()).decode()
         req.add_header('Authorization', authheader)
+    return req
+
+
+def _github_graphql_enabled():
+    return os.getenv('ROSDISTRO_GITHUB_GRAPHQL', '').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def _execute_github_graphql(query, token, batch_detail, label='batch', stop_event=None):
+    """Execute one GitHub GraphQL query with backoff, error path parsing, and rate-limit cutoff.
+
+    Returns ``(data, errored_roots, errored_fields, stop_remaining, had_error)``.
+    """
+    req = Request(
+        GITHUB_GRAPHQL_URL,
+        data=json.dumps({'query': query}).encode('utf-8'),
+        method='POST',
+    )
+    req.add_header('Authorization', 'Bearer %s' % token)
+    req.add_header('Content-Type', 'application/json')
+    req.add_header('Accept', 'application/json')
     try:
-        tree_json = json.loads(_get_url_contents(req))
-        logger.debug('- load repo tree from %s' % tree_url)
-    except URLError as e:
-        raise RuntimeError('Unable to fetch JSON tree from %s: %s' % (tree_url, e))
+        resp, slot_cm = open_url_with_backoff(
+            req,
+            urlopen_fn=urlopen,
+            fetch_type='github_graphql',
+            timeout=get_http_timeout(),
+            retry_max=ROSDISTRO_RETRY_MAX,
+            is_retryable_fn=_is_github_retryable,
+            sleep_fn=time.sleep,
+            warn_fn=_warn_rate_limit_once,
+            rate_limit_hint='Set GITHUB_TOKEN to increase the rate limit.',
+            provider_label='GitHub GraphQL API',
+            protocol='http_graphql',
+            operation='http:post',
+            detail=batch_detail,
+        )
+        try:
+            with resp:
+                payload = json.loads(resp.read().decode('utf-8'))
+        finally:
+            if slot_cm is not None:
+                slot_cm.__exit__(None, None, None)
+    except HostRateLimitError as e:
+        if stop_event is not None:
+            stop_event.set()
+        logger.debug('GitHub GraphQL %s stopped due to rate limit: %s' % (label, e))
+        return None, set(), set(), True, True
+    except HTTPError as e:
+        stop = e.code in (401, 403, 429)
+        if stop and stop_event is not None:
+            stop_event.set()
+        logger.debug('GitHub GraphQL %s failed with HTTP %s: %s' % (label, e.code, e))
+        return None, set(), set(), stop, True
+    except (URLError, TimeoutError, socket.timeout, OSError, ValueError, TypeError) as e:
+        logger.debug('GitHub GraphQL %s failed: %s' % (label, e))
+        return None, set(), set(), False, True
 
-    if tree_json['truncated']:
-        raise RuntimeError('JSON tree is truncated, must perform full clone.')
+    if not isinstance(payload, dict):
+        return None, set(), set(), False, True
 
-    package_xml_paths = set()
-    for obj in tree_json['tree']:
-        if obj['path'].split('/')[-1] == 'package.xml':
-            package_xml_paths.add(os.path.dirname(obj['path']))
+    stop_remaining = False
+    errored_roots = set()
+    errored_fields = set()
+    raw_errors = payload.get('errors')
+    if isinstance(raw_errors, list):
+        for err in raw_errors:
+            if not isinstance(err, dict):
+                continue
+            if str(err.get('type') or '').upper() == 'RATE_LIMITED':
+                stop_remaining = True
+            err_path = err.get('path')
+            if isinstance(err_path, list) and err_path:
+                if len(err_path) == 1:
+                    errored_roots.add(err_path[0])
+                else:
+                    errored_fields.add((err_path[0], err_path[1]))
 
-    # Filter out ones that are inside other packages (eg, part of tests)
-    def package_xml_in_parent(path):
-        if path == '':
-            return True
-        parent = path
-        while True:
-            parent = os.path.dirname(parent)
-            if parent in package_xml_paths:
-                return False
-            if parent == '':
-                return True
-    package_xml_paths = list(filter(package_xml_in_parent, package_xml_paths))
+    data = payload.get('data')
+    if isinstance(data, dict):
+        rate_limit = data.get('rateLimit')
+        if isinstance(rate_limit, dict):
+            remaining = rate_limit.get('remaining')
+            if (
+                isinstance(remaining, (int, float))
+                and not isinstance(remaining, bool)
+                and remaining < DEFAULT_GITHUB_GRAPHQL_MIN_REMAINING
+            ):
+                stop_remaining = True
+                logger.debug(
+                    'GitHub GraphQL rate limit low (remaining=%s); stopping remaining %s.'
+                    % (remaining, label)
+                )
+    else:
+        data = None
 
-    cache = SourceRepositoryCache.from_ref(tree_json['sha'])
-    for package_xml_path in package_xml_paths:
-        url = 'https://raw.githubusercontent.com/%s/%s/%s' % \
-            (path, cache.ref(), package_xml_path + '/package.xml' if package_xml_path else 'package.xml')
-        logger.debug('- load package.xml from %s' % url)
-        package_xml = _get_url_contents(url)
-        name = parse_package_string(package_xml).name
-        cache.add(name, package_xml_path, package_xml)
+    if stop_remaining and stop_event is not None:
+        stop_event.set()
+    return data, errored_roots, errored_fields, stop_remaining, False
 
-    return cache
+
+def _build_graphql_blobs_query(owner, name, commit_sha, indexed_paths):
+    lines = [
+        'query {',
+        '  repository(owner: %s, name: %s) {' % (json.dumps(owner), json.dumps(name)),
+    ]
+    for idx, path in indexed_paths:
+        expr = '%s:%s' % (commit_sha, path)
+        lines.append(
+            '    f%d: object(expression: %s) { ... on Blob { text isBinary } }'
+            % (idx, json.dumps(expr))
+        )
+    lines.append('  }')
+    lines.append('  rateLimit { remaining resetAt cost }')
+    lines.append('}')
+    return '\n'.join(lines)
+
+
+class _GitHubSession(ManifestSession):
+
+    def __init__(self, query):
+        self._query = query
+        self._server, self._path = query.repo.get_url_parts()
+        self.ref = None
+        self._prefetched_files = {}
+        if query.ref_is_tag:
+            try:
+                has_tag = query.repo.has_remote_tag(query.ref)
+            except RuntimeError as e:
+                if is_permanent_git_error(str(e)):
+                    raise PermanentManifestError(str(e), repo_level=True) from e
+                raise
+            if not has_tag:
+                raise PermanentManifestError('specified tag "%s" is not a git tag' % query.ref)
+
+    def _resolve_commit_sha(self):
+        ref_str = str(self._query.ref)
+        if ref_is_hash(ref_str):
+            return ref_str
+        quoted_version = urlquote(ref_str, safe='/')
+        commit_url = 'https://api.github.com/repos/%s/commits/%s' % (self._path, quoted_version)
+        req = _build_github_api_request(commit_url)
+        req.add_header('Accept', 'application/vnd.github.sha')
+        try:
+            body = _get_url_contents(req).strip()
+        except HTTPError as e:
+            if _is_definitive_github_failure(e, self._query.repo.url):
+                raise PermanentManifestError(
+                    'Unable to resolve commit SHA from %s: %s' % (commit_url, e),
+                    repo_level=(getattr(e, 'code', None) != 422),
+                ) from e
+            raise RuntimeError('Unable to resolve commit SHA from %s: %s' % (commit_url, e)) from e
+        except (URLError, TimeoutError, socket.timeout, ssl.SSLError, socket.gaierror) as e:
+            if is_permanent_network_error(e):
+                raise PermanentManifestError(
+                    'Unable to resolve commit SHA from %s: %s' % (commit_url, e),
+                    repo_level=True,
+                ) from e
+            raise RuntimeError('Unable to resolve commit SHA from %s: %s' % (commit_url, e)) from e
+
+        if body.startswith('{'):
+            commit_json = json.loads(body)
+            body = str(commit_json['sha']).strip()
+        if not body:
+            raise RuntimeError('Empty commit SHA returned from %s' % commit_url)
+        return body
+
+    def list_files(self):
+        commit_sha = self._resolve_commit_sha()
+        quoted_sha = urlquote(commit_sha, safe='/')
+        tree_url = 'https://api.github.com/repos/%s/git/trees/%s?recursive=1' % (
+            self._path, quoted_sha
+        )
+        req = _build_github_api_request(tree_url)
+        try:
+            tree_json = json.loads(_get_url_contents(req))
+        except HTTPError as e:
+            if _is_definitive_github_failure(e, self._query.repo.url):
+                raise PermanentManifestError(
+                    'Unable to fetch JSON tree from %s: %s' % (tree_url, e),
+                    repo_level=(getattr(e, 'code', None) != 422),
+                ) from e
+            raise RuntimeError('Unable to fetch JSON tree from %s: %s' % (tree_url, e)) from e
+        except (URLError, TimeoutError, socket.timeout, ssl.SSLError, socket.gaierror) as e:
+            if is_permanent_network_error(e):
+                raise PermanentManifestError(
+                    'Unable to fetch JSON tree from %s: %s' % (tree_url, e),
+                    repo_level=True,
+                ) from e
+            raise RuntimeError('Unable to fetch JSON tree from %s: %s' % (tree_url, e)) from e
+
+        if tree_json['truncated']:
+            raise RuntimeError('JSON tree is truncated, must perform full clone.')
+
+        self.ref = commit_sha
+        return [
+            obj['path']
+            for obj in tree_json['tree']
+            if obj.get('type', 'blob') not in ('tree', 'commit')
+        ]
+
+    def prefetch_files(self, paths):
+        """Batch-prefetch text blobs via GitHub GraphQL when authenticated and above threshold."""
+        if not _github_graphql_enabled():
+            return
+        token = _get_github_token()
+        if not token or not self.ref:
+            return
+        parts = self._path.strip('/').split('/')
+        if len(parts) != 2:
+            return
+        owner, name = parts
+        if not owner or not name or _has_control_chars(owner) or _has_control_chars(name):
+            return
+
+        eligible = normalize_prefetch_paths(paths, self._prefetched_files, reject_control_chars=True)
+        if len(eligible) < DEFAULT_GITHUB_BLOB_BATCH_THRESHOLD:
+            return
+
+        batch_size = resolve_env_int('ROSDISTRO_GITHUB_BLOB_BATCH_SIZE', DEFAULT_GITHUB_BLOB_BATCH_SIZE)
+        batches = [
+            list(enumerate(eligible[start:start + batch_size]))
+            for start in range(0, len(eligible), batch_size)
+        ]
+        total_batches = len(batches)
+        resolved_count = 0
+        had_error = False
+
+        with report_sub_fetch(
+            '%s:interface_prefetch' % self._query.label,
+            self._query.repo.name,
+            'github_graphql',
+            detail='requested=%d' % len(eligible),
+        ) as ctx:
+            for batch_idx, indexed_chunk in enumerate(batches):
+                gql_query = _build_graphql_blobs_query(owner, name, self.ref, indexed_chunk)
+                batch_detail = 'batch=%d/%d, files=%d' % (
+                    batch_idx + 1, total_batches, len(indexed_chunk)
+                )
+                data, errored_roots, errored_fields, stop_remaining, batch_err = (
+                    _execute_github_graphql(gql_query, token, batch_detail, label='blob prefetch')
+                )
+                if batch_err:
+                    had_error = True
+                if isinstance(data, dict) and 'repository' not in errored_roots:
+                    repo_data = data.get('repository')
+                    if isinstance(repo_data, dict):
+                        for idx, path in indexed_chunk:
+                            field_name = 'f%d' % idx
+                            if ('repository', field_name) in errored_fields or field_name not in repo_data:
+                                continue
+                            obj = repo_data[field_name]
+                            if obj is None:
+                                self._prefetched_files[path] = None
+                                resolved_count += 1
+                            elif isinstance(obj, dict):
+                                if obj.get('isBinary') is True:
+                                    self._prefetched_files[path] = _BINARY_BLOB
+                                    resolved_count += 1
+                                elif isinstance(obj.get('text'), str):
+                                    self._prefetched_files[path] = obj['text']
+                                    resolved_count += 1
+                if stop_remaining:
+                    break
+
+            ctx.detail = 'requested=%d, resolved=%d, batches=%d' % (
+                len(eligible), resolved_count, total_batches
+            )
+            if resolved_count == 0 and had_error:
+                ctx.status = 'failed'
+
+    def read_file(self, path):
+        norm_path = path.replace('\\', '/').strip('/') if isinstance(path, str) else path
+        if norm_path in self._prefetched_files:
+            cached = self._prefetched_files[norm_path]
+            if cached is _BINARY_BLOB:
+                raise UnicodeDecodeError(
+                    'utf-8', b'', 0, 1, 'GitHub GraphQL reported binary blob for "%s"' % norm_path
+                )
+            return cached
+        if self._query.ref_is_tag:
+            tag_prefetched = getattr(self._query.repo, '_prefetched_tag_files', None)
+            if isinstance(tag_prefetched, dict):
+                tag_key = (self._query.ref, norm_path)
+                if tag_key in tag_prefetched:
+                    return tag_prefetched[tag_key]
+        ref_segment = (
+            self.ref if self.ref is not None else urlquote(str(self._query.ref), safe='/')
+        )
+        quoted_path = urlquote(path, safe='/')
+        url = 'https://raw.githubusercontent.com/%s/%s/%s' % (self._path, ref_segment, quoted_path)
+        try:
+            return _get_url_contents(url)
+        except HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+        except (URLError, TimeoutError, socket.timeout, ssl.SSLError, socket.gaierror) as e:
+            if is_permanent_network_error(e):
+                raise PermanentManifestError(
+                    'Failed to fetch "%s": %s' % (url, e),
+                    repo_level=True,
+                ) from e
+            raise RuntimeError('Failed to fetch "%s": %s' % (url, e)) from e
+
+    def fetch_metadata(self, keys):
+        result = {}
+        if keys is None or any(k in GITHUB_REPO_METADATA_FIELDS for k in keys):
+            repo_url = 'https://api.github.com/repos/%s' % self._path
+            repo_req = _build_github_api_request(repo_url)
+            with report_sub_fetch(
+                '%s:metadata:repo_info' % self._query.label,
+                self._query.repo.name,
+                'github',
+            ) as ctx:
+                try:
+                    repo_json = json.loads(_get_url_contents(repo_req))
+                    for meta_key, api_field in GITHUB_REPO_METADATA_FIELDS.items():
+                        if (keys is None or meta_key in keys) and api_field in repo_json:
+                            result[meta_key] = repo_json[api_field]
+                except (URLError, TimeoutError, socket.timeout, HostRateLimitError):
+                    ctx.status = 'failed'
+        return result
+
+
+class GitHubProvider(ManifestProvider):
+
+    name = 'github'
+
+    def accepts(self, repo):
+        if getattr(repo, 'type', 'git') != 'git':
+            raise SkipManifestProvider('Cannot handle non-git repository.')
+        server, _ = repo.get_url_parts()
+        if not server.endswith('github.com'):
+            raise SkipManifestProvider('can not handle non github urls')
+
+    def open(self, query):
+        return _GitHubSession(query)
+
+    def is_permanent_error(self, err, repo):
+        return _is_definitive_github_failure(err, repo.url) or is_permanent_network_error(err)
+
+    def missing_is_permanent(self, repo):
+        return is_unauthenticated_http_url(repo.url)
+
+
+GITHUB = GitHubProvider()
+
+
+def github_manifest_provider(_dist_name, repo, pkg_name, filepath='package.xml'):
+    assert repo.version
+    return fetch_release_file(GITHUB, repo, pkg_name, filepath)
+
+
+github_manifest_provider._unified_provider = GITHUB
+
+
+def github_source_manifest_provider(repo, filepaths=None, metadata=None):
+    return fetch_source_cache(GITHUB, repo, filepaths=filepaths, metadata=metadata)
+
+
+github_source_manifest_provider._unified_provider = GITHUB
+
+
+def _get_github_token():
+    env_token = os.getenv('GITHUB_TOKEN')
+    if env_token is not None:
+        return env_token or None
+    return GITHUB_TOKEN or None
+
+
+def _has_control_chars(value):
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
