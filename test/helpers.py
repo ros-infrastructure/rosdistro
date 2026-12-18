@@ -1,6 +1,7 @@
 """Shared fixtures, factories, and mock primitives for the rosdistro test suite."""
 
 from contextlib import contextmanager
+import gzip
 import io
 import json
 import logging
@@ -197,6 +198,18 @@ def write_index_and_distros(
     index_path = tmp_path / index_name
     index_path.write_text(yaml.safe_dump(index_data))
     return str(index_path)
+
+
+def write_extended_cache_gz(path, cache):
+    """Serialize *cache* as a Format 3 ``.json.gz`` file at *path*."""
+    with gzip.open(str(path), 'wb') as f:
+        f.write(json.dumps(cache.get_data(version=3)).encode('utf-8'))
+
+
+def write_legacy_cache_gz(path, cache):
+    """Serialize *cache* as a Format 2 ``.yaml.gz`` file at *path*."""
+    with gzip.open(str(path), 'wb') as f:
+        f.write(yaml.safe_dump(cache.get_data(version=2)).encode('utf-8'))
 
 
 class _ListLogHandler(logging.Handler):
