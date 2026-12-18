@@ -53,6 +53,17 @@ from rosdistro.resource_scanners.plugins import (
     discover_plugin_xml_paths,
     find_package_cmake_plugin_candidates,
 )
+from rosdistro.resource_scanners.registry import (
+    FALLBACK_PACKAGE_FILE_SCANNER,
+    PROVIDER_REPO_METADATA,
+    RESOURCE_SCANNER_ENTRY_POINT_GROUP,
+    ResourceRegistry,
+    discover_resource_scanners,
+    get_active_resource_registry_override,
+    get_resource_registry,
+    reset_resource_registry,
+    use_resource_registry,
+)
 from rosdistro.resource_scanners.repo_docs import (
     ROOT_DOC_CANDIDATES,
     ROOT_DOC_FILENAME_MAP,
@@ -61,15 +72,19 @@ from rosdistro.resource_scanners.repo_docs import (
 
 __all__ = (
     'ExactPackageFileScanner',
+    'FALLBACK_PACKAGE_FILE_SCANNER',
     'InterfaceResourceScanner',
     'LaunchResourceScanner',
+    'PROVIDER_REPO_METADATA',
     'PackageDocResourceScanner',
     'PatternGroup',
     'PatternPackageResourceScanner',
     'PluginResourceScanner',
+    'RESOURCE_SCANNER_ENTRY_POINT_GROUP',
     'ROOT_DOC_CANDIDATES',
     'ROOT_DOC_FILENAME_MAP',
     'RepoDocResourceScanner',
+    'ResourceRegistry',
     'ResourceSpec',
     'ScanPlan',
     'ScannedPackage',
@@ -78,6 +93,11 @@ __all__ = (
     'VALID_RESOURCE_SCOPES',
     'VALID_VALUE_KINDS',
     'discover_plugin_xml_paths',
+    'discover_resource_scanners',
     'find_package_cmake_plugin_candidates',
+    'get_active_resource_registry_override',
+    'get_resource_registry',
     'is_launch_file',
+    'reset_resource_registry',
+    'use_resource_registry',
 )

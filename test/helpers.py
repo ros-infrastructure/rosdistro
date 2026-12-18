@@ -10,10 +10,35 @@ import tarfile
 from unittest.mock import MagicMock
 from urllib.error import HTTPError
 
+from jsonschema import Draft202012Validator
 import yaml
 
 from rosdistro import logger as rosdistro_logger
+from rosdistro.resource_scanners import get_resource_registry
 from rosdistro.source_repository_specification import SourceRepositorySpecification
+
+_VALIDATOR_CACHE = {}
+
+
+def load_schema():
+    """Return the composed Format 3 JSON schema (core + all registered scanners)."""
+    return get_resource_registry().build_json_schema()
+
+
+def load_validator():
+    """Return a cached Draft202012Validator for the current registry's composed schema."""
+    schema = load_schema()
+    key = json.dumps(schema, sort_keys=True)
+    validator = _VALIDATOR_CACHE.get(key)
+    if validator is None:
+        validator = Draft202012Validator(schema)
+        _VALIDATOR_CACHE[key] = validator
+    return validator
+
+
+def validate_cache_data(data):
+    """Validate serialized Format 3 cache *data* against the composed schema."""
+    load_validator().validate(data)
 
 
 def pkg_xml(name, version='1.0.0', exports=None, description=None, fmt=3):
