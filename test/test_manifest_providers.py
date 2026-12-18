@@ -3,6 +3,8 @@
 import os
 from unittest.mock import patch
 
+import pytest
+
 import rosdistro.manifest_provider.github
 import rosdistro.vcs
 
@@ -13,11 +15,15 @@ from rosdistro.manifest_provider.gitlab import gitlab_manifest_provider, gitlab_
 from rosdistro.release_repository_specification import ReleaseRepositorySpecification
 from rosdistro.source_repository_specification import SourceRepositorySpecification
 
+from .helpers import pkg_xml
 
+
+@pytest.mark.network
 def test_bitbucket():
     assert '</package>' in bitbucket_manifest_provider('indigo', _rospeex_release_repo(), 'rospeex_msgs')
 
 
+@pytest.mark.network
 def test_gitlab():
     assert '</package>' in gitlab_manifest_provider('foxy', _tracetools_analysis_release_repo(), 'tracetools_analysis')
 
@@ -26,29 +32,42 @@ def test_cached():
     class FakeDistributionCache(object):
         def __init__(self):
             self.release_package_xmls = {}
+    calls = []
+
+    def fake_provider(_dist, _repo, pkg):
+        calls.append(pkg)
+        return pkg_xml(pkg, '0.5.11', fmt=2)
+
     dc = FakeDistributionCache()
-    cache = CachedManifestProvider(dc, [rosdistro.manifest_provider.github.github_manifest_provider])
+    cache = CachedManifestProvider(dc, [fake_provider])
     assert '</package>' in cache('melodic', _genmsg_release_repo(), 'genmsg')
+    assert '</package>' in cache('melodic', _genmsg_release_repo(), 'genmsg')
+    assert calls == ['genmsg']
 
 
+@pytest.mark.network
 def test_git():
     assert '</package>' in git_manifest_provider('melodic', _genmsg_release_repo(), 'genmsg')
 
 
+@pytest.mark.network
 def test_git_legacy():
     rosdistro.vcs.Git._client_version = '1.7.0'
     assert '</package>' in git_manifest_provider('melodic', _genmsg_release_repo(), 'genmsg')
     rosdistro.vcs.Git._client_version = None
 
 
+@pytest.mark.network
 def test_github():
     assert '</package>' in rosdistro.manifest_provider.github.github_manifest_provider('melodic', _genmsg_release_repo(), 'genmsg')
 
 
+@pytest.mark.network
 def test_tar():
     assert '</package>' in rosdistro.manifest_provider.tar.tar_manifest_provider('melodic', _genmsg_release_tarball(), 'genmsg')
 
 
+@pytest.mark.network
 def test_git_source():
     repo_cache = git_source_manifest_provider(_genmsg_source_repo())
 
@@ -102,6 +121,7 @@ def test_github_source():
     assert '<version>0.5.11</version>' in package_xml
 
 
+@pytest.mark.network
 def test_gitlab_source():
     repo_cache = gitlab_source_manifest_provider(_tracetools_analysis_source_repo())
 
@@ -113,6 +133,7 @@ def test_gitlab_source():
     assert '<version>1.0.3</version>' in package_xml
 
 
+@pytest.mark.network
 def test_git_source_multi():
     repo_cache = git_source_manifest_provider(_ros_source_repo())
     assert repo_cache.ref()
@@ -120,6 +141,7 @@ def test_git_source_multi():
     assert package_path == os.path.join('core', 'roslib')
 
 
+@pytest.mark.network
 def test_tar_source():
     repo_cache = rosdistro.manifest_provider.tar.tar_source_manifest_provider(_genmsg_source_tarball())
 
