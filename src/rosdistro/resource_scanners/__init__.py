@@ -46,6 +46,7 @@ from rosdistro.resource_scanners.base import (
     VALID_VALUE_KINDS,
 )
 from rosdistro.resource_scanners.interfaces import InterfaceResourceScanner
+from rosdistro.resource_scanners.launch import LaunchResourceScanner, is_launch_file
 from rosdistro.resource_scanners.package_docs import PackageDocResourceScanner
 from rosdistro.resource_scanners.plugins import (
     PluginResourceScanner,
@@ -61,6 +62,7 @@ from rosdistro.resource_scanners.repo_docs import (
 __all__ = (
     'ExactPackageFileScanner',
     'InterfaceResourceScanner',
+    'LaunchResourceScanner',
     'PackageDocResourceScanner',
     'PatternGroup',
     'PatternPackageResourceScanner',
@@ -77,4 +79,5 @@ __all__ = (
     'VALID_VALUE_KINDS',
     'discover_plugin_xml_paths',
     'find_package_cmake_plugin_candidates',
+    'is_launch_file',
 )
