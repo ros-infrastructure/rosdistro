@@ -1,13 +1,22 @@
+import io
 import json
+import logging
+import os
 import threading
 import time
 from unittest.mock import MagicMock, patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 import pytest
 
+from rosdistro.distribution_cache import DistributionCache, _resolve_git_remote_ref_details
+from rosdistro.distribution_cache_generator import generate_distribution_cache
+from rosdistro.index import Index
+from rosdistro.manifest_provider import git as git_mp
+from rosdistro.manifest_provider import github as github_mp
 from rosdistro.manifest_provider import gitlab as gitlab_mp
+from rosdistro.manifest_provider.cache import CachedSourceManifestProvider
 from rosdistro.rate_limiter import (
     HostRateLimitError,
     RateLimiter,
@@ -18,8 +27,14 @@ from rosdistro.rate_limiter import (
     parse_retry_after,
     use_rate_limiter,
 )
+from rosdistro.source_repository_cache import SourceRepositoryCache
 
-from .helpers import mock_http_response as _mock_http_response
+from .helpers import (
+    capture_logs,
+    mock_http_response as _mock_http_response,
+    sample_dist_file_data,
+    src_repo,
+)
 
 
 def test_rate_limiter_url_and_header_helpers():
@@ -195,6 +210,197 @@ def test_rate_limiter_coordinated_backoff_aimd_and_proactive_headers():
             pass
     assert exc_info2.value.status_code == 403
     assert exc_info2.value.retry_after >= 599.0
+
+
+def test_github_primary_rate_limit_short_circuits_parallel_workers():
+    dist_file_data = {
+        'type': 'distribution',
+        'version': 2,
+        'repositories': {
+            'repo_%d' % i: {
+                'source': {
+                    'type': 'git',
+                    'url': 'https://github.com/org/repo_%d.git' % i,
+                    'version': 'main',
+                }
+            }
+            for i in range(6)
+        },
+    }
+    index = Index({'type': 'index', 'version': 4, 'distributions': {'rolling': {'distribution': ['d.yaml']}}}, '')
+    reset_ts = str(int(time.time()) + 1800)
+    http_calls = []
+    http_lock = threading.Lock()
+    git_calls = []
+    git_lock = threading.Lock()
+
+    def rate_limited_urlopen(req, timeout=None):
+        url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
+        with http_lock:
+            http_calls.append(url)
+        raise HTTPError(
+            url, 403, 'rate limit exceeded',
+            {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': reset_ts},
+            io.BytesIO(b'{"message": "API rate limit exceeded"}'),
+        )
+
+    def fake_git_provider(repo, filepaths=None, metadata=None):
+        with git_lock:
+            git_calls.append(repo.name)
+        return SourceRepositoryCache.from_ref('deadbeef')
+
+    limiter = RateLimiter(http_host_intervals={'api.github.com': 0.0}, http_host_concurrency={'api.github.com': 1})
+    with capture_logs(level=logging.WARNING) as records, \
+            patch('rosdistro.distribution_cache_generator._get_dist_file_data', return_value=dist_file_data), \
+            patch.object(github_mp, 'ROSDISTRO_RETRY_MAX', 30), \
+            patch.object(github_mp, '_rate_limit_warned', False), \
+            patch('rosdistro.manifest_provider.github.urlopen', side_effect=rate_limited_urlopen), \
+            patch('rosdistro.distribution.Distribution.default_source_manifest_providers',
+                  [github_mp.github_source_manifest_provider, fake_git_provider]):
+        cache = generate_distribution_cache(
+            index, 'rolling', preclean=True, include_source=True, max_workers=4, rate_limiter=limiter,
+        )
+
+    # First worker trips the rate limit; the other 5 short-circuit immediately and fall back to git
+    assert len(http_calls) == 1
+    assert sorted(git_calls) == ['repo_%d' % i for i in range(6)]
+    assert len(cache.source_repo_resources) == 6
+    assert len([r for r in records if r.levelno == logging.WARNING and 'GITHUB_TOKEN' in r.getMessage()]) == 1
+
+
+def test_gitlab_rate_limit_backoff_and_short_circuit():
+    url = 'https://gitlab.com/api/v4/projects/org%2Frepo/repository/commits'
+    sleeps = []
+    attempts = [0]
+
+    def retry_then_ok(req, timeout=None):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise HTTPError(url, 429, 'Too Many Requests', {'Retry-After': '2'}, None)
+        return _mock_http_response('[{"id": "abc"}]')
+
+    limiter = RateLimiter(http_host_intervals={'gitlab.com': 0.0})
+    with use_rate_limiter(limiter), \
+            patch.object(gitlab_mp, 'ROSDISTRO_RETRY_MAX', 30), \
+            patch('rosdistro.manifest_provider.gitlab.urlopen', side_effect=retry_then_ok), \
+            patch('rosdistro.manifest_provider.gitlab.time.sleep', side_effect=sleeps.append):
+        with gitlab_mp._gitlab_urlopen(url) as res:
+            assert json.loads(res.read().decode('utf-8')) == [{'id': 'abc'}]
+    assert attempts[0] == 2
+    assert sleeps == [2.0]
+
+    # Headerless 403 on GitLab fails fast without retrying
+    sleeps.clear()
+    with patch.object(gitlab_mp, 'ROSDISTRO_RETRY_MAX', 30), \
+            patch('rosdistro.manifest_provider.gitlab.urlopen',
+                  side_effect=HTTPError(url, 403, 'Forbidden', {}, None)) as mock_open, \
+            patch('rosdistro.manifest_provider.gitlab.time.sleep', side_effect=sleeps.append):
+        with pytest.raises(HTTPError) as exc_403:
+            with gitlab_mp._gitlab_urlopen(url):
+                pass
+        assert exc_403.value.code == 403
+    assert mock_open.call_count == 1
+    assert sleeps == []
+
+    # RateLimit-Reset far in the future fails fast and short-circuits next request
+    reset_ts = str(int(time.time()) + 600)
+    limiter2 = RateLimiter(http_host_intervals={'gitlab.com': 0.0})
+    with use_rate_limiter(limiter2), \
+            patch.object(gitlab_mp, 'ROSDISTRO_RETRY_MAX', 30), \
+            patch.object(gitlab_mp, '_rate_limit_warned', False), \
+            patch('rosdistro.manifest_provider.gitlab.urlopen', side_effect=HTTPError(
+                url, 429, 'Too Many Requests',
+                {'RateLimit-Remaining': '0', 'RateLimit-Reset': reset_ts}, None,
+            )) as mock_open, \
+            patch('rosdistro.manifest_provider.gitlab.time.sleep', side_effect=sleeps.append):
+        with pytest.raises(HTTPError) as exc_429:
+            with gitlab_mp._gitlab_urlopen(url):
+                pass
+        assert exc_429.value.code == 429
+        with pytest.raises(HostRateLimitError) as exc_rl:
+            with gitlab_mp._gitlab_urlopen(url):
+                pass
+        assert exc_rl.value.host == 'gitlab.com'
+    assert mock_open.call_count == 1
+    assert sleeps == []
+
+
+def test_git_clone_and_ls_remote_backoff_and_no_negative_cache_poisoning():
+    # 1. Shallow clone retries HTTP 429 without degrading to full clone
+    clone_calls = []
+    sleeps = []
+
+    class FakeGit(object):
+        def __init__(self, cwd=None):
+            self.cwd = cwd
+
+        def version_gte(self, _v):
+            return True
+
+        def command(self, *args):
+            clone_calls.append(args)
+            if len(clone_calls) == 1:
+                return {'returncode': 128, 'output': '', 'error': 'The requested URL returned error: 429'}
+            return {'returncode': 0, 'output': '', 'error': ''}
+
+    with patch('rosdistro.manifest_provider.git.Git', FakeGit), \
+            patch('rosdistro.manifest_provider.git.time.sleep', side_effect=sleeps.append), \
+            patch.dict(os.environ, {'ROSDISTRO_RETRY_MAX': '10'}, clear=False):
+        with git_mp._temp_git_clone('https://github.com/org/repo.git', 'main') as path:
+            assert os.path.isdir(path)
+    assert len(clone_calls) == 2
+    assert all('--depth' in c for c in clone_calls)
+    assert sleeps == [1.0]
+
+    # 2. Exhausted git 429 raises HostRateLimitError and does NOT poison failed_source_repos
+    dist_file_data = sample_dist_file_data('rate_limited_repo', url='https://github.com/org/rate_limited.git')
+    cache = DistributionCache('rolling', distribution_file_data=dist_file_data)
+    repo = src_repo(url='https://github.com/org/rate_limited.git', name='rate_limited_repo')
+
+    class Always429Git(object):
+        def __init__(self, cwd=None):
+            pass
+
+        def version_gte(self, _v):
+            return True
+
+        def command(self, *args):
+            return {'returncode': 128, 'output': '', 'error': 'HTTP 429 Too Many Requests'}
+
+    provider = CachedSourceManifestProvider(cache, [git_mp.git_source_manifest_provider])
+    with patch('rosdistro.manifest_provider.git.Git', Always429Git), \
+            patch.dict(os.environ, {'ROSDISTRO_RETRY_MAX': '0'}, clear=False):
+        assert provider(repo) is None
+    assert 'rate_limited_repo' not in cache.failed_source_repos
+    assert not cache.is_source_repo_failed('rate_limited_repo', repo.url, repo.version)
+
+    # 3. ls-remote retries HTTP 429, and when exhausted does not record failed_source_repos
+    ls_calls = [0]
+    ls_sleeps = []
+
+    class FlakyLsRemoteGit(object):
+        def command(self, *args):
+            ls_calls[0] += 1
+            if ls_calls[0] == 1:
+                return {'returncode': 128, 'output': '', 'error': 'The requested URL returned error: 429'}
+            return {'returncode': 0, 'output': 'deadbeef\trefs/heads/main\n', 'error': ''}
+
+    with patch('rosdistro.distribution_cache.Git', FlakyLsRemoteGit), \
+            patch('rosdistro.distribution_cache.time.sleep', side_effect=ls_sleeps.append), \
+            patch.dict(os.environ, {'ROSDISTRO_RETRY_MAX': '10'}, clear=False):
+        ref_hash, err_msg, res = _resolve_git_remote_ref_details('https://github.com/org/repo.git', 'main')
+    assert ref_hash == 'deadbeef'
+    assert err_msg is None
+    assert ls_calls[0] == 2
+    assert ls_sleeps == [1.0]
+
+    # Exhausted ls-remote 429 marks rate_limited=True so _should_record_ls_remote_failure returns False
+    with patch('rosdistro.distribution_cache.Git', Always429Git), \
+            patch.dict(os.environ, {'ROSDISTRO_RETRY_MAX': '0'}, clear=False):
+        ref_hash, err_msg, res = _resolve_git_remote_ref_details('https://github.com/org/repo.git', 'main')
+    assert ref_hash is None
+    assert res.get('rate_limited') is True
+    assert not DistributionCache._should_record_ls_remote_failure(repo, res)
 
 
 def test_http_timeout_brief_retry_and_host_circuit_breaker():
