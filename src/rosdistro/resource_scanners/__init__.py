@@ -45,6 +45,7 @@ from rosdistro.resource_scanners.base import (
     VALID_RESOURCE_SCOPES,
     VALID_VALUE_KINDS,
 )
+from rosdistro.resource_scanners.interfaces import InterfaceResourceScanner
 from rosdistro.resource_scanners.package_docs import PackageDocResourceScanner
 from rosdistro.resource_scanners.repo_docs import (
     ROOT_DOC_CANDIDATES,
@@ -54,6 +55,7 @@ from rosdistro.resource_scanners.repo_docs import (
 
 __all__ = (
     'ExactPackageFileScanner',
+    'InterfaceResourceScanner',
     'PackageDocResourceScanner',
     'PatternGroup',
     'PatternPackageResourceScanner',
