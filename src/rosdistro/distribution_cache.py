@@ -38,7 +38,6 @@ import json
 import os
 import threading
 import time
-import sys
 
 import yaml
 
@@ -159,6 +158,18 @@ def _ensure_str_keys(obj):
         return out if out is not None else obj
     return obj
 
+
+
+def _is_release_entry_complete(rel_entry, target_config):
+    if not isinstance(rel_entry, dict):
+        return False
+    for res_key in target_config.enabled_release_resources():
+        if res_key == 'package.xml':
+            if not (isinstance(rel_entry.get('package.xml'), str) and rel_entry['package.xml']):
+                return False
+        elif res_key not in rel_entry:
+            return False
+    return True
 
 
 def _max_lines_decreased(old_max, new_max):
@@ -562,127 +573,720 @@ MINIMAL_CACHE_CONFIG = CacheConfig.minimal()
 DEFAULT_EXTENDED_CONFIG = CacheConfig.extended()
 
 
+class _ReleasePackageXmlsView(dict):
+    """Live dict view over DistributionCache.release_resources[pkg]['package.xml']
+    preserving backwards compatibility for callers accessing cache.release_package_xmls.
+    """
+
+    def __init__(self, release_resources):
+        self._release_resources = release_resources
+        super(_ReleasePackageXmlsView, self).__init__(
+            (pkg_name, pkg_data['package.xml'])
+            for pkg_name, pkg_data in release_resources.items()
+            if isinstance(pkg_data, dict) and pkg_data.get('package.xml') is not None
+        )
+
+    def __setitem__(self, pkg_name, xml_str):
+        super(_ReleasePackageXmlsView, self).__setitem__(pkg_name, xml_str)
+        if pkg_name not in self._release_resources or not isinstance(self._release_resources[pkg_name], dict):
+            self._release_resources[pkg_name] = {}
+        self._release_resources[pkg_name]['package.xml'] = xml_str
+
+    def __delitem__(self, pkg_name):
+        super(_ReleasePackageXmlsView, self).__delitem__(pkg_name)
+        if pkg_name in self._release_resources and 'package.xml' in self._release_resources[pkg_name]:
+            del self._release_resources[pkg_name]['package.xml']
+            if not self._release_resources[pkg_name]:
+                del self._release_resources[pkg_name]
+
+    def update(self, *args, **kwargs):
+        for k, v in dict(*args, **kwargs).items():
+            self[k] = v
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def pop(self, key, *args):
+        if key in self:
+            val = self[key]
+            del self[key]
+            return val
+        if args:
+            return args[0]
+        raise KeyError(key)
+
+    def popitem(self):
+        key, val = super(_ReleasePackageXmlsView, self).popitem()
+        if key in self._release_resources and 'package.xml' in self._release_resources[key]:
+            del self._release_resources[key]['package.xml']
+            if not self._release_resources[key]:
+                del self._release_resources[key]
+        return key, val
+
+    def clear(self):
+        for key in list(self.keys()):
+            del self[key]
+
+
+yaml.SafeDumper.add_representer(_ReleasePackageXmlsView, yaml.SafeDumper.represent_dict)
+
+
+_UNSET = object()
+
+
+def _build_package_condition_context(dist_name, distribution_type=None, python_version=None):
+    """Build a REP-149 ``package.xml`` condition context dict from distribution metadata."""
+    condition_context = {
+        'ROS_DISTRO': dist_name,
+    }
+    if python_version and not isinstance(python_version, bool):
+        condition_context['ROS_PYTHON_VERSION'] = str(python_version)
+    ros_version = {
+        'ros1': '1',
+        'ros2': '2',
+    }.get(distribution_type)
+    if ros_version:
+        condition_context['ROS_VERSION'] = ros_version
+    return condition_context
+
+
+def _export_package_resources(pkg_dict):
+    """Export an internal release or source package dict to Format 3 JSON (``truncation`` key)."""
+    out = {}
+    for k, v in pkg_dict.items():
+        if k == TRUNCATION_KEY:
+            if isinstance(v, dict) and v:
+                out['truncation'] = copy.deepcopy(v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _hydrate_package_resources(pkg_dict):
+    """Hydrate a Format 3 release or source package dict into internal representation."""
+    out = {}
+    for k, v in pkg_dict.items():
+        if k == 'truncation':
+            if isinstance(v, dict) and v:
+                out[TRUNCATION_KEY] = copy.deepcopy(v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _export_repo_metadata(repo_cache):
+    """Export ``SourceRepositoryCache`` underscore metadata into Format 3 ``metadata`` dict."""
+    raw = repo_cache.get_data(version=3)
+    meta = {}
+    for k, v in raw.items():
+        if not k.startswith('_'):
+            continue
+        if k == TRUNCATION_KEY:
+            if isinstance(v, dict) and v:
+                meta['truncation'] = {
+                    (tk[1:] if tk.startswith('_') else tk): copy.deepcopy(tv)
+                    for tk, tv in v.items()
+                }
+        else:
+            meta[k[1:]] = copy.deepcopy(v)
+    if 'ref' not in meta:
+        meta['ref'] = repo_cache.ref()
+    return meta
+
+
+def _hydrate_source_repo_cache(repo_entry):
+    """Hydrate a Format 3 ``repositories[repo]`` entry into ``SourceRepositoryCache``, or None."""
+    meta = repo_entry.get('metadata')
+    packages = repo_entry.get('packages')
+    has_source_pkgs = isinstance(packages, dict) and any(
+        isinstance(p, dict) and isinstance(p.get('source'), dict)
+        for p in packages.values()
+    )
+    if not isinstance(meta, dict) and not has_source_pkgs:
+        return None
+    raw = {}
+    if isinstance(meta, dict):
+        for k, v in meta.items():
+            if k == 'truncation':
+                if isinstance(v, dict) and v:
+                    raw[TRUNCATION_KEY] = {
+                        (tk if tk.startswith('_') else '_' + tk): copy.deepcopy(tv)
+                        for tk, tv in v.items()
+                    }
+            else:
+                raw['_' + k] = copy.deepcopy(v)
+    raw.setdefault('_ref', None)
+    if isinstance(packages, dict):
+        for pkg_name, pkg_entry in packages.items():
+            if isinstance(pkg_entry, dict) and isinstance(pkg_entry.get('source'), dict):
+                raw[pkg_name] = _hydrate_package_resources(pkg_entry['source'])
+    return SourceRepositoryCache(raw)
+
+
+def _export_rosdep_resources(rosdep_resources):
+    """Normalize ``rosdep_resources`` for Format 3 JSON (string keys + ``last_update_time``)."""
+    out = _ensure_str_keys(copy.deepcopy(rosdep_resources))
+    ts = out.get('last_update_time')
+    if isinstance(ts, str) and parse_iso_timestamp(ts) is not None:
+        out['last_update_time'] = format_utc_timestamp(ts, strip_microseconds=True)
+    return out
+
+
 
 class DistributionCache(object):
 
     _type = 'cache'
 
-    def __init__(self, name, data=None, distribution_file_data=None):
+    def __init__(
+        self,
+        name,
+        data=None,
+        distribution_file_data=None,
+        config=None,
+        distribution_type=None,
+        distribution_status=None,
+        python_version=None,
+        generated_at=None,
+    ):
         assert data or distribution_file_data
+
+        inbound_version = 0
         if data:
             assert 'type' in data, "Expected file type is '%s'" % DistributionCache._type
             assert data['type'] == DistributionCache._type, "Expected file type is '%s', not '%s'" % (DistributionCache._type, data['type'])
 
             assert 'version' in data, "Distribution cache file for '%s' lacks required version information" % name
-            self.version = int(data['version'])
-            assert self.version > 1, "Unable to handle '%s' format version '%d' anymore, please update your '%s' file to version '2'" % (DistributionCache._type, self.version, DistributionCache._type)
-            if self.version != 2:
+            inbound_version = int(data['version'])
+            assert inbound_version > 1, "Unable to handle '%s' format version '%d' anymore, please update your '%s' file to version '2'" % (DistributionCache._type, inbound_version, DistributionCache._type)
+            if inbound_version not in [2, 3]:
                 from . import FormatVersionError
-                raise FormatVersionError(DistributionCache._type, self.version, [2], name)
+                raise FormatVersionError(DistributionCache._type, inbound_version, [2, 3], name)
 
             assert 'name' in data, "Distribution cache file for '%s' lacks required name information" % name
             assert data['name'] == name, "Distribution cache file for '%s' does not match the name '%s'" % (name, data['name'])
-        else:
-            self.version = 2
 
-        self._distribution_file_data = data['distribution_file'] if data else distribution_file_data
-        self.distribution_file = create_distribution_file(name, self._distribution_file_data)
-        self.release_package_xmls = data['release_package_xmls'] if data else {}
-        self.source_repo_package_xmls = {}
-        if data and 'source_repo_package_xmls' in data:
-            for repo_name, repo_data in data['source_repo_package_xmls'].items():
-                self.source_repo_package_xmls[repo_name] = SourceRepositoryCache(repo_data)
+        # All data will be migrated forward on import, any re-export defaults to version 3
+        self.version = 3
+
+        raw_dist_type = data.get('distribution_type') if data and inbound_version >= 3 else None
+        raw_dist_status = data.get('distribution_status') if data and inbound_version >= 3 else None
+        raw_py_version = data.get('python_version') if data and inbound_version >= 3 else None
+        raw_generated_at = data.get('generated_at') if data and inbound_version >= 3 else None
+        self.distribution_type = (
+            distribution_type if distribution_type is not None else raw_dist_type
+        )
+        self.distribution_status = (
+            distribution_status if distribution_status is not None else raw_dist_status
+        )
+        self.python_version = (
+            python_version if python_version is not None else raw_py_version
+        )
+        eff_generated_at = generated_at if generated_at is not None else raw_generated_at
+        self.generated_at = (
+            format_utc_timestamp(eff_generated_at, strip_microseconds=True)
+            if eff_generated_at is not None else None
+        )
+
+        self.release_resources = {}
+        raw_source_repos = {}
+        self.failed_release_packages = {}
+        self.failed_source_repos = {}
+
+        if data and inbound_version == 3:
+            raw_repos = data.get('repositories') or {}
+            dist_repos = {}
+            for repo_name, repo_entry in raw_repos.items():
+                if not isinstance(repo_entry, dict):
+                    continue
+                if isinstance(repo_entry.get('distribution'), dict):
+                    dist_repos[repo_name] = copy.deepcopy(repo_entry['distribution'])
+                packages = repo_entry.get('packages')
+                if isinstance(packages, dict):
+                    for pkg_name, pkg_entry in packages.items():
+                        if isinstance(pkg_entry, dict) and isinstance(pkg_entry.get('release'), dict):
+                            self.release_resources[pkg_name] = _hydrate_package_resources(pkg_entry['release'])
+                hydrated_src = _hydrate_source_repo_cache(repo_entry)
+                if hydrated_src is not None:
+                    raw_source_repos[repo_name] = hydrated_src
+                if isinstance(repo_entry.get('source_failure'), dict):
+                    self.failed_source_repos[repo_name] = copy.deepcopy(repo_entry['source_failure'])
+                rel_failures = repo_entry.get('release_failures')
+                if isinstance(rel_failures, dict):
+                    for pkg_name, fail_entry in rel_failures.items():
+                        if isinstance(fail_entry, dict):
+                            self.failed_release_packages[pkg_name] = copy.deepcopy(fail_entry)
+            reconstructed_dist = {
+                'type': 'distribution',
+                'version': 2,
+                'repositories': dist_repos,
+            }
+            if data.get('release_platforms') is not None:
+                reconstructed_dist['release_platforms'] = copy.deepcopy(data['release_platforms'])
+            if data.get('tags') is not None:
+                reconstructed_dist['tags'] = copy.deepcopy(data['tags'])
+            self._distribution_file_data = [reconstructed_dist]
+            self.distribution_file = create_distribution_file(name, self._distribution_file_data)
+        else:
+            self._distribution_file_data = data['distribution_file'] if data else distribution_file_data
+            self.distribution_file = create_distribution_file(name, self._distribution_file_data)
+
+            # Format 2 backwards compatibility without mutating caller's input data dict
+            if inbound_version == 2 and data:
+                for pkg_name, pkg_xml in (data.get('release_package_xmls') or {}).items():
+                    if pkg_name not in self.release_resources:
+                        self.release_resources[pkg_name] = {}
+                    self.release_resources[pkg_name]['package.xml'] = pkg_xml
+                    if 'version' not in self.release_resources[pkg_name] and pkg_name in self.distribution_file.release_packages:
+                        pkg = self.distribution_file.release_packages[pkg_name]
+                        rel_repo = self.distribution_file.repositories[pkg.repository_name].release_repository
+                        if rel_repo and rel_repo.version:
+                            self.release_resources[pkg_name]['version'] = rel_repo.version
+                for repo_name, repo_data in (data.get('source_repo_package_xmls') or {}).items():
+                    if repo_name not in raw_source_repos:
+                        raw_source_repos[repo_name] = copy.deepcopy(repo_data)
+
+        self.source_repo_resources = {}
+        for repo_name, repo_data in raw_source_repos.items():
+            self.source_repo_resources[repo_name] = (
+                repo_data if isinstance(repo_data, SourceRepositoryCache)
+                else SourceRepositoryCache(repo_data)
+            )
+        self.rosdep_resources = (
+            copy.deepcopy(data['rosdep_resources'])
+            if data and isinstance(data.get('rosdep_resources'), dict) else {}
+        )
+        self._rosdep_merge_candidates = None
+        self._session_failed_release_packages = set()
+        self._session_failed_source_repos = set()
+        self._lock = threading.RLock()
         self.distribution_file.source_packages = self.get_source_packages()
 
-    def get_data(self):
+        if config is not None:
+            self.config = CacheConfig.from_input(config)
+        elif data is not None:
+            self.config = CacheConfig.from_cache_data(data, inbound_version=inbound_version)
+        else:
+            self.config = CacheConfig.minimal()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop('_lock', None)
+        state.pop('_rosdep_merge_candidates', None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._rosdep_merge_candidates = None
+        self._lock = threading.RLock()
+
+    def set_distribution_metadata(
+        self,
+        distribution_type=_UNSET,
+        distribution_status=_UNSET,
+        python_version=_UNSET,
+    ):
+        """Update REP-153 distribution metadata stored on this cache.
+
+        Only arguments that are explicitly passed (including ``None`` to clear a
+        field) are modified.
+        """
+        if distribution_type is not _UNSET:
+            self.distribution_type = distribution_type
+        if distribution_status is not _UNSET:
+            self.distribution_status = distribution_status
+        if python_version is not _UNSET:
+            self.python_version = python_version
+
+    def get_package_condition_context(self):
+        """Return REP-149 ``package.xml`` condition context derived from this cache's metadata."""
+        return _build_package_condition_context(
+            self.distribution_file.name,
+            distribution_type=self.distribution_type,
+            python_version=self.python_version,
+        )
+
+    @staticmethod
+    def _source_repo_needs_recrawl(repo_cache, increased_res, increased_meta):
+        for m in increased_meta:
+            meta_key = '_' + m
+            val = repo_cache._data.get(meta_key)
+            if isinstance(val, str) and get_truncation_entry(repo_cache._data, meta_key) is not None:
+                return True
+        for pkg_name, pkg_entry in repo_cache._data.items():
+            if pkg_name.startswith('_') or not isinstance(pkg_entry, dict):
+                continue
+            for r in increased_res:
+                val = pkg_entry.get(r)
+                if isinstance(val, str) and get_truncation_entry(pkg_entry, r) is not None:
+                    return True
+        return False
+
+    def apply_config(self, new_config):
+        """Apply a new CacheConfig to an existing (warm) cache, invalidating or stripping
+        entries whose configuration changed so subsequent generation fetches newly enabled
+        or resized resources cleanly.
+        """
+        new_cfg = CacheConfig.from_input(new_config)
+        old_cfg = self.config
+        registry = get_resource_registry()
+
+        # Reconcile release_resources
+        enabled_rel = set(new_cfg.enabled_release_resources())
+        for pkg_data in self.release_resources.values():
+            if not isinstance(pkg_data, dict):
+                continue
+            for key in list(pkg_data.keys()):
+                if key in ('version', TRUNCATION_KEY):
+                    continue
+                if key not in enabled_rel:
+                    del pkg_data[key]
+                    set_truncation_entry(pkg_data, key, None)
+                    continue
+                if not registry.resource_supports_max_lines(key):
+                    continue
+                if not old_cfg.is_release_resource_enabled(key):
+                    del pkg_data[key]
+                    set_truncation_entry(pkg_data, key, None)
+                    continue
+                old_max = old_cfg.get_release_resource_max_lines(key)
+                new_max = new_cfg.get_release_resource_max_lines(key)
+                if _max_lines_decreased(old_max, new_max):
+                    _downsize_doc_entry(pkg_data, key, new_max)
+                elif _max_lines_increased(old_max, new_max):
+                    if isinstance(pkg_data[key], str) and get_truncation_entry(pkg_data, key) is not None:
+                        del pkg_data[key]
+                        set_truncation_entry(pkg_data, key, None)
+            _prune_truncation_map(pkg_data)
+        if 'package.xml' not in enabled_rel:
+            self.failed_release_packages = {}
+        else:
+            for pkg_name in list(self.failed_release_packages.keys()):
+                if _is_release_entry_complete(self.release_resources.get(pkg_name), new_cfg):
+                    del self.failed_release_packages[pkg_name]
+
+        # Reconcile source_repo_resources
+        if not new_cfg.has_any_source_enabled():
+            self.source_repo_resources = {}
+            self.failed_source_repos = {}
+        else:
+            enabled_src_res = set(new_cfg.enabled_source_resources())
+            enabled_src_meta = set(new_cfg.enabled_source_metadata())
+            has_newly_enabled = any(
+                not old_cfg.is_source_resource_enabled(r) for r in enabled_src_res
+            ) or any(
+                not old_cfg.is_source_metadata_enabled(m) for m in enabled_src_meta
+            )
+            if not new_cfg.fallback_src_to_doc:
+                for repo_name in list(self.failed_source_repos.keys()):
+                    repo_entry = self.distribution_file.repositories.get(repo_name)
+                    if repo_entry is None or repo_entry.source_repository is None:
+                        del self.failed_source_repos[repo_name]
+            if has_newly_enabled:
+                self.source_repo_resources = {}
+            else:
+                if not new_cfg.fallback_src_to_doc:
+                    for repo_name in list(self.source_repo_resources.keys()):
+                        repo_entry = self.distribution_file.repositories.get(repo_name)
+                        if repo_entry is None or repo_entry.source_repository is None:
+                            del self.source_repo_resources[repo_name]
+
+                decreased_res = {}
+                increased_res = set()
+                for r in enabled_src_res:
+                    if not registry.resource_supports_max_lines(r):
+                        continue
+                    old_max = old_cfg.get_source_resource_max_lines(r)
+                    new_max = new_cfg.get_source_resource_max_lines(r)
+                    if _max_lines_decreased(old_max, new_max):
+                        decreased_res[r] = new_max
+                    elif _max_lines_increased(old_max, new_max):
+                        increased_res.add(r)
+
+                decreased_meta = {}
+                increased_meta = set()
+                for m in enabled_src_meta:
+                    if not registry.metadata_supports_max_lines(m):
+                        continue
+                    old_max = old_cfg.get_source_metadata_max_lines(m)
+                    new_max = new_cfg.get_source_metadata_max_lines(m)
+                    if _max_lines_decreased(old_max, new_max):
+                        decreased_meta[m] = new_max
+                    elif _max_lines_increased(old_max, new_max):
+                        increased_meta.add(m)
+
+                for repo_name in list(self.source_repo_resources.keys()):
+                    repo_cache = self.source_repo_resources[repo_name]
+                    if self._source_repo_needs_recrawl(repo_cache, increased_res, increased_meta):
+                        del self.source_repo_resources[repo_name]
+                        continue
+
+                    for m, new_max in decreased_meta.items():
+                        _downsize_doc_entry(repo_cache._data, '_' + m, new_max)
+
+                    for key in list(repo_cache._data.keys()):
+                        if key.startswith('_'):
+                            meta_name = key[1:]
+                            effective_meta = registry.companion_to_primary_metadata_key(meta_name)
+                            if key not in ('_ref', '_last_update_time', TRUNCATION_KEY) and effective_meta not in enabled_src_meta:
+                                del repo_cache._data[key]
+                                set_truncation_entry(repo_cache._data, key, None)
+                        elif isinstance(repo_cache._data[key], dict):
+                            pkg_entry = repo_cache._data[key]
+                            for res_key in list(pkg_entry.keys()):
+                                if res_key in ('package_path', TRUNCATION_KEY):
+                                    continue
+                                if res_key not in enabled_src_res:
+                                    del pkg_entry[res_key]
+                                    set_truncation_entry(pkg_entry, res_key, None)
+                                elif res_key in decreased_res:
+                                    _downsize_doc_entry(pkg_entry, res_key, decreased_res[res_key])
+                            _prune_truncation_map(pkg_entry)
+                    _prune_truncation_map(repo_cache._data)
+
+        if not new_cfg['rosdep']['enabled'] or (
+            old_cfg['rosdep'].get('sources') != new_cfg['rosdep'].get('sources')
+        ):
+            self.rosdep_resources = {}
+
+        self.distribution_file.source_packages = self.get_source_packages()
+        self.config = new_cfg
+
+    @property
+    def release_package_xmls(self):
+        return _ReleasePackageXmlsView(self.release_resources)
+
+    @release_package_xmls.setter
+    def release_package_xmls(self, mapping):
+        for pkg_name in list(self.release_resources.keys()):
+            if 'package.xml' in self.release_resources[pkg_name]:
+                del self.release_resources[pkg_name]['package.xml']
+                if not self.release_resources[pkg_name]:
+                    del self.release_resources[pkg_name]
+        for pkg_name, xml_str in (mapping or {}).items():
+            if pkg_name not in self.release_resources:
+                self.release_resources[pkg_name] = {}
+            self.release_resources[pkg_name]['package.xml'] = xml_str
+
+    @property
+    def source_repo_package_xmls(self):
+        return self.source_repo_resources
+
+    @source_repo_package_xmls.setter
+    def source_repo_package_xmls(self, value):
+        converted = {}
+        for repo_name, repo_data in (value or {}).items():
+            converted[repo_name] = (
+                repo_data if isinstance(repo_data, SourceRepositoryCache)
+                else SourceRepositoryCache(repo_data)
+            )
+        self.source_repo_resources = converted
+        self.distribution_file.source_packages = self.get_source_packages()
+
+    def is_release_resource_crawled(self, filepath, pkg_name=None):
+        if pkg_name is not None:
+            pkg_data = self.release_resources.get(pkg_name)
+            if isinstance(pkg_data, dict):
+                return filepath in pkg_data
+            if pkg_name in self.distribution_file.release_packages:
+                pkg = self.distribution_file.release_packages[pkg_name]
+                rel_repo = self.distribution_file.repositories[pkg.repository_name].release_repository
+                if rel_repo is not None and rel_repo.version is not None:
+                    return False
+        if self.config.is_release_resource_enabled(filepath):
+            return True
+        return any(
+            isinstance(pkg_data, dict) and filepath in pkg_data
+            for pkg_data in self.release_resources.values()
+        )
+
+    def is_source_resource_crawled(self, filepath, pkg_name=None):
+        if pkg_name is not None:
+            for repo_cache in self.source_repo_resources.values():
+                if pkg_name in repo_cache:
+                    return filepath in repo_cache[pkg_name] or self.config.is_source_resource_enabled(filepath)
+            repo_name = None
+            if pkg_name in self.distribution_file.source_packages:
+                repo_name = self.distribution_file.source_packages[pkg_name].repository_name
+            elif pkg_name in self.distribution_file.release_packages:
+                repo_name = self.distribution_file.release_packages[pkg_name].repository_name
+            elif pkg_name in self.distribution_file.repositories:
+                repo_name = pkg_name
+            if repo_name is not None:
+                if repo_name in self.source_repo_resources:
+                    return self.config.is_source_resource_enabled(filepath)
+                repo = self.distribution_file.repositories.get(repo_name)
+                if repo is not None and (
+                    repo.source_repository is not None or
+                    (self.config.fallback_src_to_doc and repo.doc_repository is not None)
+                ):
+                    return False
+        if self.config.is_source_resource_enabled(filepath):
+            return True
+        for repo_cache in self.source_repo_resources.values():
+            for _, pkg_data in repo_cache.items():
+                if filepath in pkg_data:
+                    return True
+        return False
+
+    def is_source_metadata_crawled(self, key, repo_name=None):
+        clean_key = key[1:] if key.startswith('_') else key
+        meta_key = '_' + clean_key
+        if repo_name is not None:
+            if repo_name not in self.distribution_file.repositories:
+                if repo_name in self.distribution_file.source_packages:
+                    repo_name = self.distribution_file.source_packages[repo_name].repository_name
+                elif repo_name in self.distribution_file.release_packages:
+                    repo_name = self.distribution_file.release_packages[repo_name].repository_name
+            repo_cache = self.source_repo_resources.get(repo_name)
+            if repo_cache is not None:
+                return meta_key in repo_cache._data or self.config.is_source_metadata_enabled(clean_key)
+            repo = self.distribution_file.repositories.get(repo_name)
+            if repo is not None and (
+                repo.source_repository is not None or
+                (self.config.fallback_src_to_doc and repo.doc_repository is not None)
+            ):
+                return False
+        if self.config.is_source_metadata_enabled(clean_key):
+            return True
+        return any(meta_key in repo_cache._data for repo_cache in self.source_repo_resources.values())
+
+    def get_legacy_data(self, include_source=False):
         data = {}
         data['type'] = 'cache'
         data['version'] = 2
         data['name'] = self.distribution_file.name
         data['distribution_file'] = self._distribution_file_data
-        data['release_package_xmls'] = self.release_package_xmls
-        data['source_repo_package_xmls'] = dict([(repo_name, repo_cache.get_data())
-            for repo_name, repo_cache in self.source_repo_package_xmls.items()])
+        data['release_package_xmls'] = dict([
+            (pkg_name, pkg_data['package.xml'])
+            for pkg_name, pkg_data in self.release_resources.items()
+            if isinstance(pkg_data, dict) and pkg_data.get('package.xml') is not None
+        ])
+        if include_source:
+            data['source_repo_package_xmls'] = dict([
+                (repo_name, repo_cache.get_data(version=2))
+                for repo_name, repo_cache in self.source_repo_resources.items()
+            ])
+        else:
+            data['source_repo_package_xmls'] = {}
+        return data
+
+    def get_data(self, version=3, include_source=False):
+        if version == 2:
+            return self.get_legacy_data(include_source=include_source)
+        data = {}
+        data['type'] = 'cache'
+        data['version'] = 3
+        data['name'] = self.distribution_file.name
+        data['generated_at'] = (
+            format_utc_timestamp(self.generated_at, strip_microseconds=True)
+            if self.generated_at is not None else format_utc_timestamp(strip_microseconds=True)
+        )
+        if self.distribution_type is not None:
+            data['distribution_type'] = self.distribution_type
+        if self.distribution_status is not None:
+            data['distribution_status'] = self.distribution_status
+        if self.python_version is not None:
+            data['python_version'] = self.python_version
+        if self.distribution_file.release_platforms:
+            data['release_platforms'] = copy.deepcopy(self.distribution_file.release_platforms)
+        if self.distribution_file.tags:
+            data['tags'] = list(self.distribution_file.tags)
+        data['config'] = self.config.to_dict()
+
+        raw_dist_list = (
+            self._distribution_file_data
+            if isinstance(self._distribution_file_data, list)
+            else [self._distribution_file_data]
+        )
+        dist_repos_map = {}
+        for d in raw_dist_list:
+            if isinstance(d, dict) and isinstance(d.get('repositories'), dict):
+                for rname, rspec in d['repositories'].items():
+                    dist_repos_map[rname] = copy.deepcopy(rspec)
+
+        # Map each release package to its owning repository (falling back to source repo or pkg name)
+        source_pkg_to_repo = {}
+        for rname, repo_cache in self.source_repo_resources.items():
+            for pkg_name in repo_cache:
+                source_pkg_to_repo.setdefault(pkg_name, rname)
+
+        def _owner_repo(pkg_name):
+            rel_pkg = self.distribution_file.release_packages.get(pkg_name)
+            if rel_pkg is not None:
+                return rel_pkg.repository_name
+            return source_pkg_to_repo.get(pkg_name, pkg_name)
+
+        release_pkgs_by_repo = {}
+        for pkg_name, pkg_data in self.release_resources.items():
+            if not isinstance(pkg_data, dict):
+                continue
+            if isinstance(pkg_data.get(TRUNCATION_KEY), dict) and not pkg_data[TRUNCATION_KEY]:
+                del pkg_data[TRUNCATION_KEY]
+            release_pkgs_by_repo.setdefault(_owner_repo(pkg_name), {})[pkg_name] = pkg_data
+
+        failed_release_pkgs_by_repo = {}
+        for pkg_name, fail_entry in self.failed_release_packages.items():
+            if isinstance(fail_entry, dict):
+                failed_release_pkgs_by_repo.setdefault(_owner_repo(pkg_name), {})[pkg_name] = fail_entry
+
+        all_repo_names = sorted(
+            set(dist_repos_map.keys())
+            | set(self.source_repo_resources.keys())
+            | set(self.failed_source_repos.keys())
+            | set(release_pkgs_by_repo.keys())
+            | set(failed_release_pkgs_by_repo.keys())
+        )
+        repositories = {}
+        for repo_name in all_repo_names:
+            repo_entry = {}
+            if repo_name in dist_repos_map:
+                repo_entry['distribution'] = dist_repos_map[repo_name]
+            if repo_name in self.source_repo_resources:
+                repo_entry['metadata'] = _export_repo_metadata(self.source_repo_resources[repo_name])
+
+            packages = {}
+            for pkg_name, pkg_data in sorted(release_pkgs_by_repo.get(repo_name, {}).items()):
+                packages.setdefault(pkg_name, {})['release'] = _export_package_resources(pkg_data)
+            if repo_name in self.source_repo_resources:
+                repo_cache = self.source_repo_resources[repo_name]
+                for pkg_name in sorted(repo_cache):
+                    packages.setdefault(pkg_name, {})['source'] = _export_package_resources(repo_cache[pkg_name])
+            repo_entry['packages'] = packages
+
+            if repo_name in self.failed_source_repos:
+                repo_entry['source_failure'] = copy.deepcopy(self.failed_source_repos[repo_name])
+            if repo_name in failed_release_pkgs_by_repo:
+                repo_entry['release_failures'] = {
+                    pkg_name: copy.deepcopy(fail_entry)
+                    for pkg_name, fail_entry in sorted(failed_release_pkgs_by_repo[repo_name].items())
+                }
+            repositories[repo_name] = repo_entry
+
+        data['repositories'] = repositories
+        if self.rosdep_resources:
+            data['rosdep_resources'] = _export_rosdep_resources(self.rosdep_resources)
         return data
 
     def update_distribution(self, distribution_file_data):
-        # remove packages which are not in the old distribution file
         self._remove_obsolete_entries()
-
-        # determine differences in doc and source entries
-        if len(distribution_file_data) == len(self._distribution_file_data):
-            for old_data, new_data in zip(self._distribution_file_data, distribution_file_data):
-                if not new_data['repositories']:
-                    continue
-                for repo_name in sorted(new_data['repositories'].keys()):
-                    repo = new_data['repositories'][repo_name]
-                    for section in ['doc', 'source']:
-                        if section not in repo:
-                            continue
-                        if repo_name in (old_data['repositories'] or []) and \
-                                section in old_data['repositories'][repo_name] and \
-                                old_data['repositories'][repo_name][section] == repo[section]:
-                            continue
-                        # section is either different or does't exist before
-                        print("  - updated '%s' entry for repository '%s'" % (section, repo_name))
-
         self._distribution_file_data = distribution_file_data
         dist_file = create_distribution_file(self.distribution_file.name, self._distribution_file_data)
-
-        # remove all release package xmls where the package version has changed.
-        print("- removing invalid release package cache entries.")
         for pkg_name in sorted(dist_file.release_packages.keys()):
             if pkg_name not in self.distribution_file.release_packages:
+                self.release_resources.pop(pkg_name, None)
                 continue
-            if pkg_name in self.release_package_xmls and self._get_repo_info(dist_file, pkg_name) != self._get_repo_info(self.distribution_file, pkg_name):
-                logger.debug("Dropping release package XML cache for %s" % pkg_name)
-                del self.release_package_xmls[pkg_name]
-
-        # Remove all source package xmls where the devel branch is pointing to a different commit than
-        # the one we have associated with our cache. This requires calling git ls-remote on all affected repos.
-        if self.source_repo_package_xmls:
-            print("- checking invalid source repo cache entries.")
-            for repo in sorted(self.source_repo_package_xmls.keys()):
-                sys.stdout.write('.')
-                sys.stdout.flush()
-                try:
-                    source_repository = dist_file.repositories[repo].source_repository
-                except (KeyError, AttributeError):
-                    # The repo entry has been dropped, or the source stanza from it has been dropped,
-                    # either way, remove the cache entries associated with this repository.
-                    logger.debug('Unable to find source repository info for repo "%s".' % repo)
-                    del self.source_repo_package_xmls[repo]
-                    continue
-
-                if ref_is_hash(source_repository.version):
-                    source_hash = source_repository.version
-                else:
-                    result = Git().command('ls-remote', source_repository.url, source_repository.version)
-                    if result['returncode'] != 0 or not result['output']:
-                        # Error checking remote, or unable to find remote reference. Drop the cache entry.
-                        logger.debug("Unable to check hash for branch %s of %s, dropping cache entry." % (source_repository.version, source_repository.url))
-                        del self.source_repo_package_xmls[repo]
-                        continue
-                    # Split by line first and take the last line, to squelch any preamble output, for example
-                    # a known host key validation notice.
-                    source_hash = result['output'].split('\n')[-1].split('\t')[0]
-
-                cached_hash = self.source_repo_package_xmls[repo].ref()
-                if source_hash != cached_hash:
-                    logger.debug('Repo "%s" has moved from %s to %s, dropping cache.' % (repo, cached_hash, source_hash))
-                    del self.source_repo_package_xmls[repo]
-            sys.stdout.write('\n')
-
+            if pkg_name in self.release_resources and self._get_repo_info(dist_file, pkg_name) != self._get_repo_info(self.distribution_file, pkg_name):
+                del self.release_resources[pkg_name]
         self.distribution_file = dist_file
         self.distribution_file.source_packages = self.get_source_packages()
-
-        # remove packages which are not in the new distribution file
         self._remove_obsolete_entries()
 
     def get_source_packages(self):
         """ Returns dictionary mapping source package names to Package() objects. """
         package_dict = {}
-        for source_repo_name, source_repo in self.source_repo_package_xmls.items():
+        for source_repo_name, source_repo in self.source_repo_resources.items():
             for pkg_name in source_repo:
                 package_dict[pkg_name] = Package(pkg_name, source_repo_name)
         return package_dict
@@ -693,7 +1297,11 @@ class DistributionCache(object):
         return (repo.version, repo.url)
 
     def _remove_obsolete_entries(self):
-        for pkg_name in list(self.release_package_xmls.keys()):
+        for pkg_name in list(self.release_resources.keys()):
             if pkg_name not in self.distribution_file.release_packages:
-                print('- REMOVE', pkg_name)
-                del self.release_package_xmls[pkg_name]
+                logger.debug('Removing obsolete release resources for "%s"' % pkg_name)
+                del self.release_resources[pkg_name]
+        for pkg_name in list(self.failed_release_packages.keys()):
+            if pkg_name not in self.distribution_file.release_packages:
+                logger.debug('Removing obsolete release failure for "%s"' % pkg_name)
+                del self.failed_release_packages[pkg_name]

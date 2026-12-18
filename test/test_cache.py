@@ -10,19 +10,35 @@ from rosdistro import (
     MINIMAL_CACHE_CONFIG,
     get_distribution_cache,
     get_index,
+    get_release_cache,
     load_cache_yaml,
 )
+from rosdistro.loader import load_url
+from rosdistro.release_cache import ReleaseCache
 from rosdistro.source_repository_cache import SourceRepositoryCache
 
 from . import path_to_url
+from .helpers import make_source_repo_cache
 
 FILES_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'files'))
 
 
+def _load_foo_distribution_data():
+    url = path_to_url(os.path.join(FILES_DIR, 'foo', 'distribution.yaml'))
+    return yaml.safe_load(load_url(url))
+
+
 def test_get_release_cache():
-    url = path_to_url(os.path.join(FILES_DIR, 'index_v2.yaml'))
-    i = get_index(url)
-    get_distribution_cache(i, 'foo')
+    i = get_index(path_to_url(os.path.join(FILES_DIR, 'index_v2.yaml')))
+    dist_cache = get_distribution_cache(i, 'foo')
+    assert isinstance(dist_cache, DistributionCache)
+    assert 'catkin' in dist_cache.release_package_xmls
+    assert 'catkin' in dist_cache.release_resources
+
+    rel_cache = get_release_cache(i, 'foo')
+    assert isinstance(rel_cache, ReleaseCache)
+    assert 'catkin' in rel_cache.package_xmls
+    assert 'catkin' in rel_cache.release_package_xmls
 
 
 def test_cache_config_normalization_and_presets(tmp_path):
@@ -133,6 +149,76 @@ def test_cache_config_normalization_and_presets(tmp_path):
     ):
         with pytest.raises(ValueError, match='permanent_failure_retry_delta must be >= 0'):
             bad()
+
+
+def test_distribution_cache_dual_v2_and_v3_export():
+    dist_data = _load_foo_distribution_data()
+    bar_xml = '<package><name>bar_repo</name><version>0.1.2</version></package>'
+    cache = DistributionCache('foo', distribution_file_data=dist_data, config=CacheConfig.extended())
+    cache.release_resources['bar_repo'] = {
+        'version': '0.1.2-0', 'package.xml': bar_xml, 'README.md': '# bar_repo', 'CHANGELOG.rst': None,
+    }
+    repo_cache = make_source_repo_cache(
+        ref='deadbeef', stars=12, description='Bar repository', tags=['ros', 'bar'],
+        last_commit_time='2026-03-01T12:00:00Z', contributing='# Contributing', readme='# Repo Root README',
+    )
+    for res_name, val in (
+        ('package.xml', bar_xml),
+        ('README.md', '# bar_repo source'),
+        ('launch_files', ['launch/demo.launch.py']),
+        ('msg_files', ['msg/Bar.msg']),
+        ('srv_files', ['srv/GetBar.srv']),
+        ('action_files', ['action/DoBar.action']),
+        ('msg_definitions', {r'msg\sub\Zed.msg': 'int32 z', 'msg/Bar.msg': 'int32 bar'}),
+        ('srv_definitions', {'srv/GetBar.srv': '---\nint32 bar'}),
+        ('action_definitions', {'action/DoBar.action': 'int32 goal\n---\nbool ok\n---\nfloat32 pct'}),
+    ):
+        repo_cache.add('bar_repo', 'src/bar_repo', val, res_name)
+    cache.source_repo_resources['bar_repo'] = repo_cache
+
+    assert isinstance(cache.release_package_xmls, dict)
+    assert cache.release_package_xmls == {'bar_repo': bar_xml}
+    assert yaml.safe_load(yaml.safe_dump(cache.release_package_xmls)) == {'bar_repo': bar_xml}
+    view = cache.release_package_xmls
+    view.update({'baz_pkg1': '<package><name>baz_pkg1</name></package>'})
+    assert cache.release_resources['baz_pkg1']['package.xml'] == '<package><name>baz_pkg1</name></package>'
+    assert view.pop('baz_pkg1') == '<package><name>baz_pkg1</name></package>'
+    assert 'baz_pkg1' not in cache.release_resources
+    assert repo_cache['bar_repo'][0] == 'src/bar_repo' and repo_cache['bar_repo'][1] == bar_xml
+
+    rc_view = cache.source_repo_package_xmls['bar_repo']
+    assert rc_view.get_metadata('stars') == 12
+    assert rc_view.get_metadata('description') == 'Bar repository'
+    assert rc_view.get_metadata('tags') == ['ros', 'bar']
+    assert rc_view.get_metadata('last_commit_time') == '2026-03-01T12:00:00Z'
+    assert rc_view.get_metadata('contributing') == '# Contributing'
+    assert rc_view.get_metadata('readme') == '# Repo Root README'
+    assert list(rc_view['bar_repo']['msg_definitions'].items()) == [
+        ('msg/Bar.msg', 'int32 bar'), ('msg/sub/Zed.msg', 'int32 z'),
+    ]
+
+    v3_data = cache.get_data(version=3)
+    assert v3_data['version'] == 3 and v3_data['config'] == CacheConfig.extended().to_dict()
+    bar_entry = v3_data['repositories']['bar_repo']
+    assert bar_entry['packages']['bar_repo']['release']['README.md'] == '# bar_repo'
+    assert bar_entry['packages']['bar_repo']['release']['CHANGELOG.rst'] is None
+    assert bar_entry['metadata']['stars'] == 12
+    assert bar_entry['metadata']['contributing'] == '# Contributing'
+    assert bar_entry['metadata']['readme'] == '# Repo Root README'
+    bar_src = bar_entry['packages']['bar_repo']['source']
+    assert bar_src['package_path'] == 'src/bar_repo'
+    assert bar_src['launch_files'] == ['launch/demo.launch.py']
+    assert bar_src['msg_definitions'] == {'msg/Bar.msg': 'int32 bar', 'msg/sub/Zed.msg': 'int32 z'}
+    assert bar_src['srv_definitions'] == {'srv/GetBar.srv': '---\nint32 bar'}
+    assert bar_src['action_definitions'] == {'action/DoBar.action': 'int32 goal\n---\nbool ok\n---\nfloat32 pct'}
+
+    v2_data = cache.get_legacy_data()
+    assert v2_data['version'] == 2 and 'config' not in v2_data and 'release_resources' not in v2_data
+    assert v2_data['release_package_xmls'] == {'bar_repo': bar_xml}
+    assert v2_data['source_repo_package_xmls'] == {}
+    v2_with_src = cache.get_legacy_data(include_source=True)
+    assert v2_with_src['source_repo_package_xmls']['bar_repo'] == {'_ref': 'deadbeef', 'bar_repo': ['src/bar_repo', bar_xml]}
+
 
 
 def test_load_cache_yaml_legacy_python2_string_tags():
