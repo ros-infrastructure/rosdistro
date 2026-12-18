@@ -160,6 +160,90 @@ def _ensure_str_keys(obj):
 
 
 
+def _utc_now():
+    """Return the current timezone-aware UTC datetime."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _to_utc_datetime(timestamp):
+    """Convert a naive (assumed local timezone) or aware datetime to UTC."""
+    if timestamp is None:
+        return None
+    if timestamp.tzinfo is not None:
+        return timestamp.astimezone(datetime.timezone.utc)
+    try:
+        return timestamp.astimezone(datetime.timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return timestamp.replace(tzinfo=datetime.timezone.utc)
+
+
+def _age_seconds(timestamp, now=None):
+    """Return elapsed seconds since *timestamp*, handling naive and timezone-aware datetimes."""
+    if now is None:
+        current = (
+            datetime.datetime.now(timestamp.tzinfo)
+            if timestamp.tzinfo is not None
+            else datetime.datetime.now()
+        )
+    elif (now.tzinfo is None) == (timestamp.tzinfo is None):
+        current = now
+    elif timestamp.tzinfo is not None:
+        current = now.astimezone(timestamp.tzinfo)
+    else:
+        current = now.astimezone().replace(tzinfo=None)
+    return (current - timestamp).total_seconds()
+
+
+def _make_failure_entry(url, version, error=None, permanent=False, failed_at=None, tag=None):
+    entry = {
+        'url': str(url),
+        'version': version,
+        'failed_at': format_utc_timestamp(failed_at),
+        'permanent': bool(permanent),
+    }
+    if tag is not None:
+        entry['tag'] = str(tag)
+    if error is not None:
+        error_str = str(error)
+        entry['error'] = (error_str[:497] + '...') if len(error_str) > 500 else error_str
+    return entry
+
+
+def _entry_matches_failure(entry, url, version, tag=None):
+    if not isinstance(entry, dict):
+        return False
+    if entry.get('url') != url or entry.get('version') != version:
+        return False
+    if tag is not None and entry.get('tag') is not None and entry.get('tag') != tag:
+        return False
+    return True
+
+
+def _select_newest_failure(failure_maps, name, url, version, tag=None, max_age=None, now=None):
+    """Pick the newest matching failure record for *name* across ``(priority, fmap)`` pairs."""
+    best_key = None
+    best_entry = None
+    for priority, fmap in failure_maps:
+        if not isinstance(fmap, dict):
+            continue
+        entry = fmap.get(name)
+        if not _entry_matches_failure(entry, url, version, tag=tag):
+            continue
+        failed_at = parse_iso_timestamp(entry.get('failed_at'))
+        if max_age is not None:
+            entry_max_age = max_age(entry) if callable(max_age) else max_age
+            if entry_max_age <= 0 or failed_at is None or _age_seconds(failed_at, now=now) >= entry_max_age:
+                continue
+            key = (_to_utc_datetime(failed_at).timestamp(), -priority)
+        else:
+            ts = _to_utc_datetime(failed_at)
+            key = (1 if ts is not None else 0, ts.timestamp() if ts is not None else float('-inf'), -priority)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_entry = entry
+    return copy.deepcopy(best_entry) if best_entry is not None else None
+
+
 def _is_release_entry_complete(rel_entry, target_config):
     if not isinstance(rel_entry, dict):
         return False
@@ -908,6 +992,104 @@ class DistributionCache(object):
         )
 
     @staticmethod
+    def _parse_timestamp(value):
+        return parse_iso_timestamp(value)
+
+    @staticmethod
+    def _release_failure_session_key(pkg_name, url, version=None, tag=None):
+        if tag is not None:
+            return (url, version, tag)
+        return (pkg_name, url, version, None)
+
+    def record_release_package_failure(
+        self, pkg_name, url, version=None, tag=None, error=None, permanent=False, failed_at=None
+    ):
+        """Record a failed release package fetch for within-run and cross-run negative caching."""
+        entry = _make_failure_entry(url, version, error=error, permanent=permanent, failed_at=failed_at, tag=tag)
+        session_key = self._release_failure_session_key(pkg_name, url, version, tag)
+        with self._lock:
+            self._session_failed_release_packages.add(session_key)
+            self.failed_release_packages[pkg_name] = entry
+
+    def clear_release_package_failure(self, pkg_name, url=None, version=None, tag=None):
+        """Clear any cached release failure record for *pkg_name*."""
+        with self._lock:
+            self.failed_release_packages.pop(pkg_name, None)
+            if url is not None:
+                self._session_failed_release_packages.discard(
+                    self._release_failure_session_key(pkg_name, url, version, tag)
+                )
+
+    def _is_entry_failed(self, session_set, session_key, failure_map, name, url, version, tag=None, now=None):
+        with self._lock:
+            if session_key in session_set:
+                return True
+            entry = failure_map.get(name)
+        if not _entry_matches_failure(entry, url, version, tag=tag):
+            return False
+        retry_delta = self.config.get_failure_retry_delta(permanent=bool(entry.get('permanent')))
+        if retry_delta <= 0:
+            return False
+        failed_at = self._parse_timestamp(entry.get('failed_at'))
+        return failed_at is not None and _age_seconds(failed_at, now=now) < retry_delta
+
+    def is_release_package_failed(self, pkg_name, url, version=None, tag=None, now=None):
+        """Return True if *(pkg_name, url, version, tag)* failed earlier in this run or within TTL."""
+        session_key = self._release_failure_session_key(pkg_name, url, version, tag)
+        return self._is_entry_failed(
+            self._session_failed_release_packages, session_key, self.failed_release_packages,
+            pkg_name, url, version, tag=tag, now=now,
+        )
+
+    def record_source_repo_failure(
+        self, repo_name, url, version=None, error=None, permanent=False, failed_at=None
+    ):
+        """Record a failed source repository fetch for within-run and cross-run negative caching."""
+        entry = _make_failure_entry(url, version, error=error, permanent=permanent, failed_at=failed_at)
+        with self._lock:
+            self._session_failed_source_repos.add((url, version))
+            self.failed_source_repos[repo_name] = entry
+
+    def clear_source_repo_failure(self, repo_name, url=None, version=None):
+        """Clear any cached failure record for *repo_name*."""
+        with self._lock:
+            self.failed_source_repos.pop(repo_name, None)
+            if url is not None:
+                self._session_failed_source_repos.discard((url, version))
+
+    def is_source_repo_failed(self, repo_name, url, version=None, now=None):
+        """Return True if *(repo_name, url, version)* failed earlier in this run or within TTL."""
+        return self._is_entry_failed(
+            self._session_failed_source_repos, (url, version), self.failed_source_repos,
+            repo_name, url, version, now=now,
+        )
+
+    @staticmethod
+    def _should_record_ls_remote_failure(source_repository, result):
+        """Return True when a failed git ls-remote should suppress retrying in the same run."""
+        if result.get('rate_limited'):
+            return False
+        if result.get('timed_out'):
+            return True
+        if result.get('returncode', 0) == 0 and not result.get('output'):
+            return True
+        try:
+            server, _ = source_repository.get_url_parts()
+        except RuntimeError:
+            return True
+        if server.endswith('github.com') and (
+            os.getenv('GITHUB_TOKEN') or (os.getenv('GITHUB_USER') and os.getenv('GITHUB_PASSWORD'))
+        ):
+            return False
+        gitlab_server = os.getenv('ROSDISTRO_GITLAB_SERVER')
+        if (
+            (server.endswith('gitlab.com') or (gitlab_server and server == gitlab_server))
+            and os.getenv('GITLAB_PRIVATE_TOKEN')
+        ):
+            return False
+        return True
+
+    @staticmethod
     def _source_repo_needs_recrawl(repo_cache, increased_res, increased_meta):
         for m in increased_meta:
             meta_key = '_' + m
@@ -1268,6 +1450,79 @@ class DistributionCache(object):
         if self.rosdep_resources:
             data['rosdep_resources'] = _export_rosdep_resources(self.rosdep_resources)
         return data
+
+    def _merge_and_prune_failed_release_packages(
+        self, dist_file, existing_local_failures, prepared_secondaries
+    ):
+        """Merge and prune historical release negative-cache entries after release validation."""
+        all_failure_maps = [(0, existing_local_failures)] + [
+            (idx + 1, getattr(sec_cache, 'failed_release_packages', None) or {})
+            for idx, (_, sec_cache) in enumerate(prepared_secondaries)
+        ]
+        all_pkg_names = set().union(*(fmap.keys() for _, fmap in all_failure_maps if isinstance(fmap, dict)))
+        if not all_pkg_names:
+            return
+        with trace_operation('cache:prune_failed_release', target=self.distribution_file.name):
+            if (
+                self.config.failure_retry_delta <= 0
+                and self.config.permanent_failure_retry_delta <= 0
+            ):
+                return
+            now = _utc_now()
+            max_age_fn = lambda e: self.config.get_failure_retry_delta(permanent=bool(e.get('permanent')))
+            for pkg_name in sorted(all_pkg_names):
+                rel_entry = self.release_resources.get(pkg_name)
+                if (
+                    _is_release_entry_complete(rel_entry, self.config)
+                    or pkg_name in self.failed_release_packages
+                ):
+                    continue
+                target_identity = self._get_release_identity(dist_file, pkg_name)
+                if target_identity is None or target_identity[2] is None:
+                    continue
+                _, target_url, target_version, target_tag = target_identity
+                best = _select_newest_failure(
+                    all_failure_maps, pkg_name, target_url, target_version,
+                    tag=target_tag, max_age=max_age_fn, now=now,
+                )
+                if best is not None:
+                    self.failed_release_packages[pkg_name] = best
+
+    def _merge_and_prune_failed_source_repos(
+        self, dist_file, existing_local_failures, prepared_secondaries, shared_refs
+    ):
+        """Merge and prune historical negative-cache entries after source validation."""
+        all_failure_maps = [(0, existing_local_failures)] + [
+            (idx + 1, getattr(sec_cache, 'failed_source_repos', None) or {})
+            for idx, (_, sec_cache) in enumerate(prepared_secondaries)
+        ]
+        all_repo_names = set().union(*(fmap.keys() for _, fmap in all_failure_maps if isinstance(fmap, dict)))
+        if not all_repo_names:
+            return
+        with trace_operation('cache:prune_failed_source', target=self.distribution_file.name):
+            if (
+                self.config.failure_retry_delta <= 0
+                and self.config.permanent_failure_retry_delta <= 0
+            ):
+                return
+            now = _utc_now()
+            max_age_fn = lambda e: self.config.get_failure_retry_delta(permanent=bool(e.get('permanent')))
+            for repo in sorted(all_repo_names):
+                if repo in self.source_repo_resources or repo in self.failed_source_repos:
+                    continue
+                source_repository = _effective_source_repo(dist_file, repo, self.config.fallback_src_to_doc)
+                if not source_repository:
+                    continue
+                ref_key = (source_repository.url, source_repository.version)
+                if shared_refs is not None and shared_refs.get(ref_key) is not None:
+                    logger.debug('Skipping cached failure for repo "%s" because remote ref resolved cleanly.' % repo)
+                    continue
+                best = _select_newest_failure(
+                    all_failure_maps, repo, source_repository.url, source_repository.version,
+                    max_age=max_age_fn, now=now,
+                )
+                if best is not None:
+                    self.failed_source_repos[repo] = best
 
     def update_distribution(self, distribution_file_data):
         self._remove_obsolete_entries()
