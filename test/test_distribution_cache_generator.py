@@ -644,3 +644,622 @@ def test_generate_distribution_caches_local_index_file_uri_and_utf8_cache(tmp_pa
     assert seen_urls == [path_to_url(index_path)] and seen_urls[0].startswith('file:///')
     assert 'my%20rosdistro/index-v4.yaml' in seen_urls[0] and '\\' not in seen_urls[0]
 
+
+def test_interface_definitions_schema_warm_upgrade_and_rejections():
+    validator = load_validator()
+    dist_data = _sample_dist_file_data()
+    cache = DistributionCache('rolling', distribution_file_data=dist_data, config=CacheConfig.extended())
+    rc = SourceRepositoryCache.from_ref('deadbeef')
+    rc.add('my_pkg', 'src/my_pkg', '<package format="2"><name>my_pkg</name></package>', 'package.xml')
+    rc.add('my_pkg', 'src/my_pkg', ['msg/A.msg', 'msg/Broken.msg'], 'msg_files')
+    rc.add('my_pkg', 'src/my_pkg', {'msg/A.msg': 'int32 a', 'msg/Broken.msg': None}, 'msg_definitions')
+    rc.add('my_pkg', 'src/my_pkg', {}, 'srv_definitions')
+    rc.add('my_pkg', 'src/my_pkg', None, 'action_definitions')
+    cache.source_repo_resources['my_repo'] = rc
+
+    valid_data = cache.get_data(version=3)
+    validator.validate(valid_data)
+    assert cache.get_legacy_data(include_source=True)['source_repo_package_xmls']['my_repo'] == {
+        '_ref': 'deadbeef', 'my_pkg': ['src/my_pkg', '<package format="2"><name>my_pkg</name></package>'],
+    }
+    for field in ('msg_definitions', 'srv_definitions', 'action_definitions'):
+        for bad_val in ('not-a-dict', ['msg/A.msg'], 42, {'msg/A.msg': 123}, {'msg/A.msg': ['line']}):
+            broken = copy.deepcopy(valid_data)
+            broken['repositories']['my_repo']['packages']['my_pkg']['source'][field] = bad_val
+            with pytest.raises(ValidationError):
+                validator.validate(broken)
+
+    # Warm upgrade from cache without *_definitions invalidates source, keeps release, sanitizes >100 lines, and strips cleanly
+    old_data = {
+        'type': 'cache', 'version': 3, 'name': 'rolling', 'generated_at': '2026-12-09T12:00:00Z',
+        'config': {
+            'release_package_resources': {'package.xml': {'enabled': True}},
+            'source_package_resources': {'package.xml': {'enabled': True}, 'msg_files': {'enabled': True}},
+            'source_repo_metadata': {},
+        },
+        'repositories': {
+            'my_repo': {
+                'distribution': dist_data['repositories']['my_repo'],
+                'metadata': {'ref': 'deadbeef'},
+                'packages': {
+                    'my_pkg': {
+                        'release': {'version': '1.0.0-1', 'package.xml': pkg_xml('my_pkg', fmt=2)},
+                        'source': {'package_path': 'src/my_pkg', 'package.xml': pkg_xml('my_pkg', fmt=2), 'msg_files': ['msg/Big.msg']},
+                    },
+                },
+            },
+        },
+    }
+    warm = DistributionCache('rolling', data=old_data)
+    assert warm.is_source_resource_crawled('msg_files', pkg_name='my_pkg') is True
+    assert warm.is_source_resource_crawled('msg_definitions', pkg_name='my_pkg') is False
+    warm.apply_config(CacheConfig({'source_package_resources': {'package.xml': True, 'msg_files': True, 'msg_definitions': True}}))
+    assert 'my_pkg' in warm.release_resources and warm.source_repo_resources == {}
+
+    shared_big_msg = '\n'.join(['# Header  '] + [f'float64 field_{i} {i}.0  ' for i in range(115)]) + '\r\n\r\n'
+
+    def fake_src(_repo, filepaths=None, metadata=None):
+        assert 'msg_definitions' in filepaths
+        out_rc = SourceRepositoryCache.from_ref('deadbeef')
+        for p, fname in (('pkg_one', 'msg/Big.msg'), ('pkg_two', 'msg/Copy.msg')):
+            out_rc.add(p, p, pkg_xml(p, fmt=2), 'package.xml')
+            out_rc.add(p, p, [fname], 'msg_files')
+            out_rc.add(p, p, {fname: str(shared_big_msg)}, 'msg_definitions')
+        return out_rc
+
+    fetched = CachedSourceManifestProvider(warm, [fake_src])(warm.distribution_file.repositories['my_repo'].source_repository)
+    one_str = fetched['pkg_one']['msg_definitions']['msg/Big.msg']
+    assert len(one_str.splitlines()) == 116 and '\r' not in one_str and 'Truncated content' not in one_str
+    assert one_str == fetched['pkg_two']['msg_definitions']['msg/Copy.msg']
+
+    warm.apply_config(CacheConfig({'source_package_resources': {'package.xml': True, 'msg_files': True, 'msg_definitions': False}}))
+    assert 'msg_definitions' not in warm.source_repo_resources['my_repo']['pkg_one']
+    assert warm.source_repo_resources['my_repo']['pkg_one']['msg_files'] == ['msg/Big.msg']
+
+
+def test_distribution_metadata_schema_and_refresh_lifecycle(tmp_path):
+    validator = load_validator()
+    base = DistributionCache('rolling', distribution_file_data=_sample_dist_file_data(), config=CacheConfig.extended()).get_data(version=3)
+    assert not any(k in base for k in ('distribution_type', 'distribution_status', 'python_version'))
+    validator.validate(base)
+
+    for dt in ('ros1', 'ros2'):
+        for ds in ('active', 'end-of-life', 'prerelease', 'rolling'):
+            for pv in (2, 3):
+                validator.validate(dict(base, distribution_type=dt, distribution_status=ds, python_version=pv))
+    for partial in ({'distribution_type': 'ros2'}, {'distribution_status': 'active'}, {'python_version': 3}, {'distribution_type': None, 'distribution_status': None, 'python_version': None}):
+        validator.validate(dict(base, **partial))
+    for field, bad_val in (
+        ('distribution_type', 'ros3'), ('distribution_type', ''), ('distribution_type', 2), ('distribution_type', True),
+        ('distribution_status', 'unknown'), ('distribution_status', 'eol'), ('distribution_status', 1),
+        ('python_version', '3'), ('python_version', 3.5), ('python_version', True), ('python_version', [3]),
+        ('unexpected_top_level_key', 'nope'),
+    ):
+        with pytest.raises(ValidationError):
+            validator.validate(dict(base, **{field: bad_val}))
+
+    # Lifecycle: cold build -> warm status transition -> repopulate stripped -> clear removed keys
+    dist_dir = tmp_path / 'jazzy'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution', 'version': 2,
+        'repositories': {
+            'pkg_a_repo': {
+                'source': {'type': 'git', 'url': 'https://github.com/org/pkg_a.git', 'version': 'main'},
+                'release': {'packages': ['pkg_a'], 'tags': {'release': 'release/jazzy/{package}/{version}'}, 'url': 'https://github.com/org/pkg_a-release.git', 'version': '1.0.0-1'},
+            },
+        },
+    }))
+    index_path, out_dir = tmp_path / 'index-v4.yaml', tmp_path / 'out'
+
+    def _write_v4(entry):
+        index_path.write_text(yaml.safe_dump({'type': 'index', 'version': 4, 'distributions': {'jazzy': entry}}))
+
+    _write_v4({'distribution': ['jazzy/distribution.yaml'], 'distribution_type': 'ros2', 'distribution_status': 'prerelease', 'python_version': 3})
+    with patch('rosdistro.Distribution.default_manifest_providers', [_std_rel_provider()]), \
+            patch('rosdistro.Distribution.default_source_manifest_providers', [_std_src_provider()]):
+        caches = generate_distribution_caches(str(index_path), dist_names=['jazzy'], preclean=True, config='extended', output_dir=str(out_dir))
+    assert (caches['jazzy'].distribution_type, caches['jazzy'].distribution_status, caches['jazzy'].python_version) == ('ros2', 'prerelease', 3)
+    ext = json.loads((out_dir / 'jazzy-extended-cache.json').read_text(encoding='utf-8'))
+    assert ext == json.loads(decompress_gzip((out_dir / 'jazzy-extended-cache.json.gz').read_bytes()).decode('utf-8'))
+    validator.validate(ext)
+    legacy = yaml.safe_load((out_dir / 'jazzy-cache.yaml').read_text())
+    assert not any(k in legacy for k in ('distribution_type', 'distribution_status', 'python_version'))
+
+    for next_status in ('active', 'end-of-life'):
+        _write_v4({'distribution': ['jazzy/distribution.yaml'], 'distribution_type': 'ros2', 'distribution_status': next_status, 'python_version': 3})
+        rel_calls, src_calls = [], []
+        with patch('rosdistro.Distribution.default_manifest_providers', [lambda *a, **kw: rel_calls.append(a)]), \
+                patch('rosdistro.Distribution.default_source_manifest_providers', [lambda *a, **kw: src_calls.append(a)]), \
+                patch('rosdistro.distribution_cache.Git') as mock_git:
+            warm_c = generate_distribution_caches(str(index_path), dist_names=['jazzy'], preclean=False, config='extended', output_dir=str(out_dir))
+        assert rel_calls == [] and src_calls == []
+        mock_git.return_value.command.assert_not_called()
+        assert warm_c['jazzy'].distribution_status == next_status
+
+    # Stripped V3 cache gets repopulated; removed index keys get cleared
+    stripped = json.loads((out_dir / 'jazzy-extended-cache.json').read_text(encoding='utf-8'))
+    for k in ('distribution_type', 'distribution_status', 'python_version'):
+        stripped.pop(k, None)
+    sb = json.dumps(stripped).encode('utf-8')
+    (out_dir / 'jazzy-extended-cache.json').write_bytes(sb)
+    (out_dir / 'jazzy-extended-cache.json.gz').write_bytes(compress_gzip(sb))
+    with patch('rosdistro.distribution_cache.Git'):
+        repop = generate_distribution_caches(str(index_path), dist_names=['jazzy'], preclean=False, config='extended', output_dir=str(out_dir))
+    assert (repop['jazzy'].distribution_type, repop['jazzy'].distribution_status, repop['jazzy'].python_version) == ('ros2', 'end-of-life', 3)
+
+    _write_v4({'distribution': ['jazzy/distribution.yaml'], 'distribution_type': 'ros2'})
+    with patch('rosdistro.distribution_cache.Git'):
+        cleared = generate_distribution_caches(str(index_path), dist_names=['jazzy'], preclean=False, config='extended', output_dir=str(out_dir))
+    assert (cleared['jazzy'].distribution_type, cleared['jazzy'].distribution_status, cleared['jazzy'].python_version) == ('ros2', None, None)
+    cleared_json = json.loads((out_dir / 'jazzy-extended-cache.json').read_text(encoding='utf-8'))
+    validator.validate(cleared_json)
+    assert 'distribution_status' not in cleared_json and 'python_version' not in cleared_json
+
+
+@pytest.mark.parametrize('index_version', [2, 3])
+def test_generate_distribution_cache_from_legacy_index_versions(tmp_path, index_version):
+    dist_dir = tmp_path / 'indigo'
+    dist_dir.mkdir()
+    (dist_dir / 'distribution.yaml').write_text(yaml.safe_dump({
+        'type': 'distribution', 'version': 2,
+        'repositories': {
+            'pkg_a_repo': {
+                'release': {'packages': ['pkg_a'], 'tags': {'release': 'release/indigo/{package}/{version}'}, 'url': 'https://github.com/org/pkg_a-release.git', 'version': '1.0.0-1'},
+            },
+        },
+    }))
+    index_path = tmp_path / f'index-v{index_version}.yaml'
+    index_path.write_text(yaml.safe_dump({
+        'type': 'index', 'version': index_version,
+        'distributions': {'indigo': {'distribution': 'indigo/distribution.yaml' if index_version == 2 else ['indigo/distribution.yaml']}},
+    }))
+    out_dir = tmp_path / f'out_v{index_version}'
+    with patch('rosdistro.Distribution.default_manifest_providers', [lambda _d, _r, p, fp='package.xml': pkg_xml(p, fmt=2) if fp == 'package.xml' else None]):
+        cache = generate_distribution_caches(str(index_path), dist_names=['indigo'], preclean=True, config='extended', output_dir=str(out_dir))['indigo']
+    assert (cache.distribution_type, cache.distribution_status, cache.python_version) == (None, None, None)
+    ext = json.loads((out_dir / 'indigo-extended-cache.json').read_text(encoding='utf-8'))
+    validate_cache_data(ext)
+    assert not any(k in ext for k in ('distribution_type', 'distribution_status', 'python_version'))
+
+
+def test_neighbor_cache_pool_preserves_distinct_distribution_metadata(tmp_path):
+    distro_specs = {
+        'humble': {'distribution_type': 'ros2', 'distribution_status': 'active', 'python_version': 3},
+        'rolling': {'distribution_type': 'ros2', 'distribution_status': 'rolling', 'python_version': 3},
+        'noetic': {'distribution_type': 'ros1', 'distribution_status': 'end-of-life', 'python_version': 3},
+        'melodic': {'distribution_type': 'ros1', 'distribution_status': 'end-of-life', 'python_version': 2},
+    }
+    shared_repos = {
+        'shared_repo': {
+            'source': {'type': 'git', 'url': 'https://github.com/org/shared_pkg.git', 'version': 'main'},
+            'release': {'packages': ['shared_pkg'], 'tags': {'release': 'release/shared/{package}/{version}'}, 'url': 'https://github.com/org/shared_pkg-release.git', 'version': '1.0.0-1'},
+        },
+    }
+    index_path = write_index_and_distros(tmp_path, {d: shared_repos for d in distro_specs}, extra_dist_fields=distro_specs)
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    stale_melodic = DistributionCache(
+        'melodic', distribution_file_data={'type': 'distribution', 'version': 2, 'repositories': shared_repos},
+        config='extended', distribution_type='ros1', distribution_status='active', python_version=2,
+    )
+    (out_dir / 'melodic-extended-cache.json').write_text(json.dumps(stale_melodic.get_data(version=3)), encoding='utf-8')
+
+    rel_calls, src_calls = [], []
+    with patch('rosdistro.Distribution.default_manifest_providers', [_std_rel_provider(rel_calls)]), \
+            patch('rosdistro.Distribution.default_source_manifest_providers', [_std_src_provider(src_calls, sha='c' * 40)]):
+        caches = generate_distribution_caches(index_path, dist_names=list(distro_specs), preclean=False, config='extended', output_dir=str(out_dir))
+
+    assert {c[0] for c in rel_calls} == {'humble'} and src_calls == ['shared']
+    for dist_name, expected in distro_specs.items():
+        c = caches[dist_name]
+        assert (c.distribution_type, c.distribution_status, c.python_version) == (expected['distribution_type'], expected['distribution_status'], expected['python_version'])
+        written = json.loads((out_dir / f'{dist_name}-extended-cache.json').read_text(encoding='utf-8'))
+        validate_cache_data(written)
+        for k, v in expected.items():
+            assert written[k] == v
+        legacy = yaml.safe_load((out_dir / f'{dist_name}-cache.yaml').read_text())
+        assert not any(k in legacy for k in expected)
+
+
+def test_apply_config_truncation_downsize_upsize_and_pruning():
+    def _doc_cfg(r_max, c_max):
+        r_spec = False if r_max is False else {'enabled': True, 'max_lines': r_max}
+        c_spec = False if c_max is False else {'enabled': True, 'max_lines': c_max}
+        return CacheConfig({
+            'release_package_resources': {'package.xml': True, 'README.md': r_spec, 'CHANGELOG.rst': c_spec},
+            'source_package_resources': {'package.xml': True, 'README.md': r_spec, 'CHANGELOG.rst': c_spec},
+            'source_repo_metadata': {'readme': r_spec, 'contributing': c_spec},
+        })
+
+    dist_data = _sample_dist_file_data()
+    doc_185 = '\n'.join(f'Line {i}' for i in range(1, 186))
+    doc_40 = '\n'.join(f'Short {i}' for i in range(1, 41))
+    xml = pkg_xml('my_pkg', fmt=2)
+    t_text, t_meta = truncate_doc_with_metadata(doc_185, 100)
+
+    cache = DistributionCache('rolling', distribution_file_data=dist_data, config=_doc_cfg(100, 100))
+    rel_entry = {'version': '1.0.0-1', 'package.xml': xml, 'README.md': t_text, 'CHANGELOG.rst': doc_40}
+    set_truncation_entry(rel_entry, 'README.md', t_meta)
+    cache.release_resources['my_pkg'] = rel_entry
+    rc = make_source_repo_cache(ref='deadbeef', readme=t_text, contributing=doc_40)
+    rc.set_metadata_truncation('readme', t_meta)
+    rc.add('my_pkg', 'src/my_pkg', xml, 'package.xml')
+    rc.add('my_pkg', 'src/my_pkg', t_text, 'README.md')
+    rc.set_resource_truncation('my_pkg', 'README.md', t_meta)
+    rc.add('my_pkg', 'src/my_pkg', doc_40, 'CHANGELOG.rst')
+    cache.source_repo_resources['my_repo'] = rc
+
+    # 1. Downsize 100 -> 50 preserves total_lines=185 in place
+    cache.apply_config(_doc_cfg(50, 50))
+    expected_50 = [f'Line {i}' for i in range(1, 51)]
+    assert cache.release_resources['my_pkg']['README.md'].splitlines() == expected_50
+    assert cache.release_resources['my_pkg']['_truncation'] == {'README.md': {'kept_lines': 50, 'total_lines': 185}}
+    kept_rc = cache.source_repo_resources['my_repo']
+    assert kept_rc.get_metadata('readme').splitlines() == expected_50
+    assert kept_rc.get_metadata_truncation('readme') == {'kept_lines': 50, 'total_lines': 185}
+    assert kept_rc['my_pkg']['README.md'].splitlines() == expected_50
+    assert kept_rc.get_resource_truncation('my_pkg', 'README.md') == {'kept_lines': 50, 'total_lines': 185}
+
+    # 2. Upsize ONLY untruncated CHANGELOG.rst/contributing keeps everything
+    cache.apply_config(_doc_cfg(50, 200))
+    assert cache.release_resources['my_pkg']['CHANGELOG.rst'] == doc_40
+    assert cache.source_repo_resources['my_repo'].get_metadata('contributing') == doc_40
+
+    # 3. Disabling truncated resource prunes _truncation completely
+    cache.apply_config(_doc_cfg(False, 200))
+    assert 'README.md' not in cache.release_resources['my_pkg'] and '_truncation' not in cache.release_resources['my_pkg']
+    assert '_readme' not in cache.source_repo_resources['my_repo']._data and '_truncation' not in cache.source_repo_resources['my_repo']._data
+    assert 'README.md' not in cache.source_repo_resources['my_repo']['my_pkg'] and '_truncation' not in cache.source_repo_resources['my_repo']['my_pkg']
+
+    # 4. Upsizing truncated source doc to None invalidates source_repo_resources
+    cache_up = DistributionCache('rolling', distribution_file_data=dist_data, config=_doc_cfg(100, 100))
+    rc_up = make_source_repo_cache(ref='deadbeef', readme=t_text)
+    rc_up.set_metadata_truncation('readme', t_meta)
+    rc_up.add('my_pkg', 'src/my_pkg', xml, 'package.xml')
+    cache_up.source_repo_resources['my_repo'] = rc_up
+    cache_up.apply_config(CacheConfig({'source_package_resources': {'package.xml': True}, 'source_repo_metadata': {'readme': {'enabled': True, 'max_lines': None}}}))
+    assert cache_up.source_repo_resources == {}
+
+
+def test_identical_truncated_docs_keep_distinct_total_lines():
+    shared = [f'Shared documentation line {i:03d} with padding' for i in range(1, 101)]
+    rel_doc = '\n'.join(shared + [f'Rel {i}' for i in range(101, 151)])
+    src_doc = '\n'.join(shared + [f'Src {i}' for i in range(101, 201)])
+    xml = pkg_xml('my_pkg', fmt=2)
+    dist_data = _sample_dist_file_data()
+    cache = DistributionCache('rolling', distribution_file_data=dist_data, config=CacheConfig({
+        'release_package_resources': {'package.xml': True, 'README.md': {'enabled': True, 'max_lines': 100}},
+        'source_package_resources': {'package.xml': True, 'README.md': {'enabled': True, 'max_lines': 100}},
+    }))
+    rel_repo = ReleaseRepositorySpecification('my_repo', dist_data['repositories']['my_repo']['release'])
+    src_spec = SourceRepositorySpecification('my_repo', dist_data['repositories']['my_repo']['source'])
+
+    CachedManifestProvider(cache, [lambda _d, _r, _p, fp='package.xml': {'package.xml': xml, 'README.md': rel_doc}.get(fp)]).fetch_many('rolling', rel_repo, 'my_pkg', ('package.xml', 'README.md'))
+
+    def raw_src(_repo, filepaths=None, metadata=None):
+        rc = SourceRepositoryCache.from_ref('deadbeef')
+        rc.add('my_pkg', 'src/my_pkg', xml, 'package.xml')
+        rc.add('my_pkg', 'src/my_pkg', src_doc, 'README.md')
+        return rc
+
+    CachedSourceManifestProvider(cache, [raw_src])(src_spec)
+    assert cache.release_resources['my_pkg']['README.md'] is cache.source_repo_resources['my_repo']['my_pkg']['README.md']
+    reloaded = json.loads(json.dumps(cache.get_data(version=3), separators=(',', ':'), sort_keys=True, ensure_ascii=False, allow_nan=False))
+    validate_cache_data(reloaded)
+    assert reloaded['repositories']['my_repo']['packages']['my_pkg']['release']['truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 150}
+    assert reloaded['repositories']['my_repo']['packages']['my_pkg']['source']['truncation']['README.md'] == {'kept_lines': 100, 'total_lines': 200}
+
+
+def test_format3_schema_package_keys_package_path_and_distribution_specs():
+    validator = load_validator()
+
+    def _base_doc():
+        return {
+            'type': 'cache', 'version': 3, 'name': 'rolling', 'generated_at': '2026-12-09T12:00:00Z', 'config': {},
+            'repositories': {'my_repo': {'distribution': {'release': {'url': 'https://example.org/rel.git'}}, 'packages': {}}},
+        }
+
+    valid = _base_doc()
+    valid['repositories']['my_repo']['metadata'] = {'ref': 'deadbeef', 'custom_meta': {'extra': 1}}
+    valid['repositories']['my_repo']['packages'] = {
+        'depthai-ros': {'release': {'version': '1.0.0-1', 'package.xml': '<package/>'}, 'source': {'package_path': '', 'package.xml': '<package/>'}},
+        'pkg.v2': {'release': {'package.xml': '<package/>'}, 'source': {'package_path': 'pkgs/pkg.v2', 'package.xml': '<package/>'}},
+    }
+    validator.validate(valid)
+
+    for bad_src in ({'package.xml': '<package/>'}, {'package_path': None, 'package.xml': '<package/>'}, {'package_path': 123, 'package.xml': '<package/>'}):
+        broken = copy.deepcopy(valid)
+        broken['repositories']['my_repo']['packages']['depthai-ros']['source'] = bad_src
+        with pytest.raises(ValidationError):
+            validator.validate(broken)
+
+    for bad_key in ('', 'a/b', '-bad', '.bad', '_bad'):
+        broken = copy.deepcopy(valid)
+        broken['repositories']['my_repo']['packages'] = {bad_key: {'release': {'package.xml': '<package/>'}}}
+        with pytest.raises(ValidationError):
+            validator.validate(broken)
+
+    missing_ref = copy.deepcopy(valid)
+    del missing_ref['repositories']['my_repo']['metadata']['ref']
+    with pytest.raises(ValidationError):
+        validator.validate(missing_ref)
+
+    for legacy_key in ('distribution_file', 'release_resources', 'source_repo_resources', 'failed_source_repos'):
+        with pytest.raises(ValidationError):
+            validator.validate(dict(_base_doc(), **{legacy_key: {}}))
+
+    doc = dict(_base_doc(), release_platforms={'ubuntu': ['noble']}, tags=['core'], repositories={
+        'full_repo': {
+            'distribution': {
+                'release': {'type': 'git', 'url': 'https://example.org/rel.git', 'version': '1.0.0-1', 'tags': {'release': 'release/rolling/{package}/{version}'}, 'packages': ['a', 'b'], 'x_spec_ext': True},
+                'source': {'type': 'git', 'url': 'https://example.org/src.git', 'version': 'main', 'test_commits': True, 'test_pull_requests': False, 'test_abi': None, 'x_spec_ext': True},
+                'doc': {'type': 'git', 'url': 'https://example.org/doc.git', 'version': None, 'blacklist_packages': ['ignored'], 'depends': ['other'], 'x_spec_ext': True},
+                'status': 'maintained', 'status_description': 'ok',
+                'status_per_package': {'a': {'status': 'developed', 'status_description': None}}, 'x_repo_ext': 'yes',
+            },
+            'packages': {},
+        },
+        'null_sections': {'distribution': {'doc': None, 'release': None, 'source': None}},
+    })
+    validator.validate(doc)
+
+    for bad_dist in (
+        {'release': {}}, {'release': {'url': ''}}, {'source': {'url': 'https://example.org/s.git'}},
+        {'doc': {'url': 'https://example.org/d.git'}}, {'release': {'type': 'hg', 'url': 'https://example.org/r.git'}},
+        {'status': 'unknown'}, {'status_per_package': {'p': {'status': 'bogus'}}},
+    ):
+        broken = _base_doc()
+        broken['repositories']['my_repo']['distribution'] = bad_dist
+        with pytest.raises(ValidationError):
+            validator.validate(broken)
+
+
+def test_format3_flat_json_gzip_roundtrip_and_local_discovery(tmp_path):
+    dist_data = _sample_dist_file_data()
+    dist_data['repositories']['depthai_repo'] = {'source': {'type': 'git', 'url': 'https://example.com/depthai.git', 'version': 'main'}}
+    cache = DistributionCache('rolling', distribution_file_data=dist_data, config='extended')
+    unicode_note = 'Résumé — robotique 🤖 Café'
+    repeated_doc = 'Shared reference block ' + ('x' * 400) + '\n' + unicode_note
+    cache.release_resources['my_pkg'] = {'version': '1.0.0-1', 'package.xml': '<package><name>my_pkg</name></package>', 'README.md': repeated_doc}
+    rc = SourceRepositoryCache.from_ref('deadbeef')
+    rc.add('depthai-ros', '', '<package><name>depthai-ros</name></package>', 'package.xml')
+    rc.add('depthai-ros', '', repeated_doc, 'README.md')
+    cache.source_repo_resources['depthai_repo'] = rc
+    cache.rosdep_resources = {
+        'last_update_time': '2026-12-01T00:00:00+00:00',
+        'sources': ['https://example.org/rosdep/base.yaml'],
+        'keys': {'my-dep': {'raw': {8: ['pkg-a'], True: ['pkg-b']}, 'resolved': {'rhel': {'8': {'dnf': {'packages': {'pkg-a': {}}}}}}}},
+    }
+
+    write_distribution_cache('rolling', cache, include_source=True, write_extended=True, output_dir=str(tmp_path))
+    json_path, gz_path = tmp_path / 'rolling-extended-cache.json', tmp_path / 'rolling-extended-cache.json.gz'
+    assert json_path.exists() and gz_path.exists() and (tmp_path / 'rolling-cache.yaml').exists() and (tmp_path / 'rolling-cache.yaml.gz').exists()
+    assert not any((tmp_path / n).exists() for n in ('rolling-extended-cache.json.zst', 'rolling-extended-cache.yaml', 'rolling-extended-cache.yaml.gz'))
+    assert 'depthai_repo' in load_cache_yaml((tmp_path / 'rolling-cache.yaml').read_text(encoding='utf-8'))['source_repo_package_xmls']
+
+    ext_bytes = json_path.read_bytes()
+    ext_text = ext_bytes.decode('utf-8')
+    parsed = json.loads(ext_text)
+    assert '\n' not in ext_text and unicode_note in ext_text
+    assert ext_text == json.dumps(parsed, separators=(',', ':'), sort_keys=True, ensure_ascii=False, allow_nan=False)
+    assert parsed['rosdep_resources']['last_update_time'] == '2026-12-01T00:00:00Z'
+    assert parsed['rosdep_resources']['keys']['my-dep']['raw'] == {'8': ['pkg-a'], 'true': ['pkg-b']}
+    assert 8 in cache.rosdep_resources['keys']['my-dep']['raw']
+
+    def _assert_clean_keys(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                assert isinstance(k, str) and not k.startswith('_')
+                _assert_clean_keys(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _assert_clean_keys(item)
+
+    _assert_clean_keys(parsed)
+    gz_bytes = gz_path.read_bytes()
+    assert gz_bytes[:2] == b'\x1f\x8b' and decompress_gzip(gz_bytes) == ext_bytes and gzip.decompress(gz_bytes) == ext_bytes
+    if shutil.which('gzip'):
+        assert subprocess.run([shutil.which('gzip'), '-d', '-c'], input=gz_bytes, check=True, capture_output=True).stdout == ext_bytes
+    validate_cache_data(parsed)
+
+    # Local cache discovery priority
+    disc_dir = tmp_path / 'discovery'
+    disc_dir.mkdir()
+    for ignored in ('demo-extended-cache.yaml', 'demo-extended-cache.yaml.gz', 'demo-extended-cache.json.zst'):
+        (disc_dir / ignored).write_bytes(b'ignored')
+    assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) is None
+    for fname in ('demo-cache.yaml.gz', 'demo-cache.yaml', 'demo-extended-cache.json.gz', 'demo-extended-cache.json'):
+        (disc_dir / fname).write_bytes(b'{}')
+        assert _find_local_cache_file('demo', cache_dir=str(disc_dir)) == str(disc_dir / fname)
+
+
+def test_compress_gzip_roundtrip():
+    payload = b'{"package":"demo","description":"rosdistro gzip compression test"}\n' * 20
+    out = compress_gzip(payload)
+    assert out[:2] == b'\x1f\x8b' and decompress_gzip(out) == payload
+    assert decompress_gzip(compress_gzip(payload.decode('utf-8'))) == payload
+
+
+def test_root_doc_filenames_captured_projected_and_pruned(tmp_path):
+    rst_repo = init_git_repo(tmp_path / 'rst_repo', {
+        'package.xml': pkg_xml('rst_pkg'), 'README.rst': 'Title\n=====\n\nRST body\n', 'CONTRIBUTING.rst': 'Contrib RST\n',
+    })
+    md_repo = init_git_repo(tmp_path / 'md_repo', {'package.xml': pkg_xml('md_pkg'), 'README.md': '# MD title\n'})
+    index_path = write_index_and_distros(tmp_path, {
+        'rolling': {
+            'rst_repo': {'source': {'type': 'git', 'url': path_to_url(str(rst_repo)), 'version': 'main'}},
+            'md_repo': {'source': {'type': 'git', 'url': path_to_url(str(md_repo)), 'version': 'main'}},
+        },
+    })
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    cache = generate_distribution_caches(index_path, dist_names=['rolling'], preclean=True, config='extended', output_dir=str(out_dir))['rolling']
+    rst_rc, md_rc = cache.source_repo_resources['rst_repo'], cache.source_repo_resources['md_repo']
+    assert rst_rc.get_metadata('readme_filename') == 'README.rst' and rst_rc.get_metadata('contributing_filename') == 'CONTRIBUTING.rst'
+    assert md_rc.get_metadata('readme_filename') == 'README.md' and md_rc.get_metadata('contributing_filename') is None
+
+    dist = get_cached_distribution(get_index(path_to_url(index_path)), 'rolling', cache=cache, allow_lazy_load=False)
+    assert dist.get_source_repo_metadata('rst_repo', 'readme_filename', require_crawled=True) == 'README.rst'
+    assert dist.get_source_repo_metadata('rst_repo', 'contributing_filename', require_crawled=True) == 'CONTRIBUTING.rst'
+    assert dist.get_source_repo_metadata('md_repo', 'contributing_filename', require_crawled=True) is None
+
+    raw_v3 = load_cache_data((out_dir / 'rolling-extended-cache.json.gz').read_bytes(), filename='rolling-extended-cache.json.gz')
+    validate_cache_data(raw_v3)
+
+    readme_only = CacheConfig({'source_package_resources': {'package.xml': True}, 'source_repo_metadata': {'readme': True, 'contributing': False}})
+    projected = _project_source_repo_cache(rst_rc, cache.config, readme_only)
+    assert projected.get_metadata('readme_filename') == 'README.rst' and projected.get_metadata('contributing_filename') is None
+
+    cache_copy = DistributionCache('rolling', data=raw_v3)
+    cache_copy.apply_config(readme_only)
+    assert cache_copy.source_repo_resources['rst_repo'].get_metadata('readme_filename') == 'README.rst'
+    assert cache_copy.source_repo_resources['rst_repo'].get_metadata('contributing_filename') is None
+    offline_dist = Distribution(cache_copy.distribution_file, [CachedManifestProvider(cache_copy, None)], [CachedSourceManifestProvider(cache_copy, None)])
+    assert offline_dist.get_source_repo_metadata('rst_repo', 'readme_filename', require_crawled=True) == 'README.rst'
+
+
+def test_generated_at_and_rfc3339_utc_timestamp_normalization(tmp_path):
+    cache = DistributionCache('rolling', distribution_file_data=_sample_dist_file_data(), config=CacheConfig.extended(), generated_at='2026-12-01T10:00:00+00:00')
+    assert cache.generated_at == '2026-12-01T10:00:00Z'
+
+    rc = SourceRepositoryCache.from_ref('deadbeef')
+    rc.add('my_pkg', '', '<package><name>my_pkg</name></package>', 'package.xml')
+    assert rc.get_data(version=3)['_last_update_time'].endswith('Z') and rc.last_update_time().tzinfo == datetime.timezone.utc
+    rc.set_last_update_time('2026-12-09T12:00:00')
+    assert rc.get_data(version=3)['_last_update_time'].endswith('Z') and rc.last_update_time().tzinfo == datetime.timezone.utc
+    cache.source_repo_resources['my_repo'] = rc
+    cache.record_source_repo_failure('broken_repo', 'https://example.com/broken.git', 'main', error='404')
+    assert cache.failed_source_repos['broken_repo']['failed_at'].endswith('Z')
+
+    write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(tmp_path))
+    assert cache.generated_at != '2026-12-01T10:00:00Z' and cache.generated_at.endswith('Z')
+    ext = json.loads((tmp_path / 'rolling-extended-cache.json').read_text(encoding='utf-8'))
+    assert ext['generated_at'] == cache.generated_at
+    assert ext['repositories']['my_repo']['metadata']['last_update_time'].endswith('Z')
+    assert ext['repositories']['broken_repo']['source_failure']['failed_at'].endswith('Z')
+    assert DistributionCache('rolling', data=ext).generated_at == cache.generated_at
+    assert 'generated_at' not in yaml.safe_load((tmp_path / 'rolling-cache.yaml').read_text(encoding='utf-8'))
+    assert format_utc_timestamp('2026-12-09T14:00:00+02:00', strip_microseconds=True) == '2026-12-09T12:00:00Z'
+
+
+def test_format3_shape_a_colocated_roundtrip_and_edge_cases():
+    dist_data = {
+        'type': 'distribution', 'version': 2, 'release_platforms': {'ubuntu': ['noble']}, 'tags': ['tier-1'],
+        'repositories': {
+            'dual_repo': {
+                'release': {'packages': ['dual_pkg'], 'tags': {'release': 'release/rolling/{package}/{version}'}, 'url': 'https://example.org/dual-release.git', 'version': '2.1.0-1'},
+                'source': {'type': 'git', 'url': 'https://example.org/dual.git', 'version': 'main'},
+            },
+            'release_only_repo': {
+                'release': {'packages': ['rel_only_pkg', 'split_pkg'], 'tags': {'release': 'release/rolling/{package}/{version}'}, 'url': 'https://example.org/rel-only.git', 'version': '1.0.0-1'},
+            },
+            'source_only_repo': {'source': {'type': 'git', 'url': 'https://example.org/src-only.git', 'version': 'main'}},
+            'failed_repo': {'source': {'type': 'git', 'url': 'https://example.org/failed.git', 'version': 'main'}},
+        },
+    }
+    cache = DistributionCache(
+        'rolling', distribution_file_data=dist_data, config=CacheConfig.extended(),
+        distribution_type='ros2', distribution_status='rolling', python_version=3, generated_at='2026-12-10T18:00:00Z',
+    )
+    cache.release_resources['dual_pkg'] = {'version': '2.1.0-1', 'package.xml': pkg_xml('dual_pkg', '2.1.0', fmt=2), 'README.md': '# Dual release', '_truncation': {'README.md': {'kept_lines': 1, 'total_lines': 50}}}
+    cache.release_resources['rel_only_pkg'] = {'version': '1.0.0-1', 'package.xml': pkg_xml('rel_only_pkg', fmt=2)}
+    cache.release_resources['split_pkg'] = {'version': '1.0.0-1', 'package.xml': pkg_xml('split_pkg', fmt=2)}
+
+    dual_rc = make_source_repo_cache(ref='1' * 40, stars=123, readme='Dual root RST', readme_filename='README.rst', contributing='Contrib RST', contributing_filename='CONTRIBUTING.rst')
+    dual_rc.set_metadata_truncation('readme', {'kept_lines': 1, 'total_lines': 80})
+    dual_rc.add('dual_pkg', 'dual_pkg', pkg_xml('dual_pkg', '2.1.0', fmt=2), 'package.xml')
+    dual_rc.add('dual_pkg', 'dual_pkg', '# Dual source', 'README.md')
+    dual_rc.set_resource_truncation('dual_pkg', 'README.md', {'kept_lines': 1, 'total_lines': 60})
+    cache.source_repo_resources['dual_repo'] = dual_rc
+
+    src_only_rc = SourceRepositoryCache.from_ref('2' * 40)
+    src_only_rc.add('src_only_pkg', 'src_only_pkg', pkg_xml('src_only_pkg', fmt=2), 'package.xml')
+    src_only_rc.add('split_pkg', 'split_pkg', pkg_xml('split_pkg', fmt=2), 'package.xml')
+    cache.source_repo_resources['source_only_repo'] = src_only_rc
+    cache.record_source_repo_failure('failed_repo', 'https://example.org/failed.git', 'main', error='HTTP 404', permanent=True)
+
+    exported = cache.get_data(version=3)
+    validate_cache_data(exported)
+    assert exported['release_platforms'] == {'ubuntu': ['noble']} and exported['tags'] == ['tier-1']
+    assert set(exported['repositories']) == {'dual_repo', 'release_only_repo', 'source_only_repo', 'failed_repo'}
+    assert 'metadata' not in exported['repositories']['release_only_repo']
+    assert 'source' not in exported['repositories']['release_only_repo']['packages']['split_pkg']
+    assert 'release' not in exported['repositories']['source_only_repo']['packages']['split_pkg']
+    assert exported['repositories']['failed_repo']['source_failure']['permanent'] is True
+
+    reloaded = DistributionCache('rolling', data=json.loads(json.dumps(exported)))
+    assert reloaded.get_data(version=3) == exported
+    assert reloaded.source_repo_resources['dual_repo'].get_metadata_truncation('readme') == {'kept_lines': 1, 'total_lines': 80}
+    assert reloaded.source_repo_resources['dual_repo'].get_resource_truncation('dual_pkg', 'README.md') == {'kept_lines': 1, 'total_lines': 60}
+    assert reloaded.release_resources['dual_pkg']['_truncation'] == {'README.md': {'kept_lines': 1, 'total_lines': 50}}
+    assert reloaded.failed_source_repos['failed_repo']['error'] == 'HTTP 404'
+
+    dist = Distribution(reloaded.distribution_file, [CachedManifestProvider(reloaded, None)], [CachedSourceManifestProvider(reloaded, None)])
+    assert dist.get_source_repo_metadata('dual_repo', 'readme_filename', require_crawled=True) == 'README.rst'
+    assert dist.get_source_repo_metadata('dual_repo', 'contributing_filename', require_crawled=True) == 'CONTRIBUTING.rst'
+    assert dist.get_release_package_xml('split_pkg') is not None and dist.get_source_package_xml('split_pkg') is not None
+
+
+def test_write_distribution_cache_and_warm_crawl_generated_at_skip_unchanged(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('GITHUB_TOKEN', raising=False)
+    pinned_ts = '2026-01-01T00:00:00Z'
+
+    # 1. Direct write_distribution_cache skip-unchanged & partial restore
+    cache = DistributionCache('rolling', distribution_file_data=[_sample_dist_file_data()], config=CacheConfig.extended())
+    cache.release_resources['my_pkg'] = {'version': '1.0.0-1', 'package.xml': pkg_xml('my_pkg', fmt=2)}
+    dir1 = tmp_path / 'direct'
+    dir1.mkdir()
+    write_distribution_cache('rolling', cache, write_extended=True, output_dir=str(dir1))
+    ext_json, ext_gz, leg_yaml, leg_gz = (dir1 / n for n in ('rolling-extended-cache.json', 'rolling-extended-cache.json.gz', 'rolling-cache.yaml', 'rolling-cache.yaml.gz'))
+    pinned_bytes = _pin_generated_at(ext_json, ext_gz, pinned_ts)
+    ext_mtime, leg_mtime = ext_gz.stat().st_mtime_ns, leg_gz.stat().st_mtime_ns
+
+    cache_same = DistributionCache('rolling', data=json.loads(pinned_bytes.decode('utf-8')))
+    with patch('rosdistro.distribution_cache_generator.compress_gzip', wraps=compress_gzip) as spy_gz:
+        write_distribution_cache('rolling', cache_same, write_extended=True, output_dir=str(dir1), refresh_generated_at=False)
+    assert spy_gz.call_count == 0 and cache_same.generated_at == pinned_ts
+    assert ext_gz.stat().st_mtime_ns == ext_mtime and leg_gz.stat().st_mtime_ns == leg_mtime
+
+    ext_json.unlink()
+    leg_yaml.unlink()
+    leg_gz.unlink()
+    with patch('rosdistro.distribution_cache_generator.compress_gzip', wraps=compress_gzip) as spy_gz:
+        write_distribution_cache('rolling', cache_same, write_extended=True, output_dir=str(dir1), refresh_generated_at=False)
+    assert spy_gz.call_count == 1 and ext_gz.stat().st_mtime_ns == ext_mtime and leg_gz.exists() and ext_json.exists()
+
+    cache_crawled = DistributionCache('rolling', data=json.loads(pinned_bytes.decode('utf-8')))
+    with patch('rosdistro.distribution_cache_generator.compress_gzip', wraps=compress_gzip) as spy_gz:
+        write_distribution_cache('rolling', cache_crawled, write_extended=True, output_dir=str(dir1))
+    assert spy_gz.call_count == 1 and cache_crawled.generated_at != pinned_ts
+    assert json.loads(decompress_gzip(ext_gz.read_bytes()).decode('utf-8'))['generated_at'] == cache_crawled.generated_at
+
+    # 2. End-to-end cache_only preserves generated_at while warm crawl refreshes it
+    index_path = write_index_and_distros(tmp_path / 'idx', {'rolling': _sample_dist_file_data()['repositories']})
+    out_dir = tmp_path / 'e2e_out'
+    out_dir.mkdir()
+    cfg = CacheConfig({'release_package_resources': {'package.xml': True}, 'source_package_resources': {'package.xml': True}, 'source_repo_metadata': {}, 'min_update_delta': 3600})
+
+    def fake_src(_repo, filepaths=None, metadata=None):
+        rc = SourceRepositoryCache.from_ref('a' * 40)
+        rc.add('my_pkg', '', pkg_xml('my_pkg', fmt=2), 'package.xml')
+        return rc
+
+    with patch('rosdistro.Distribution.default_manifest_providers', [_std_rel_provider()]), \
+            patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src]):
+        generate_distribution_caches(index_path, dist_names=['rolling'], preclean=True, config=cfg, output_dir=str(out_dir))
+
+    e2e_json, e2e_gz = out_dir / 'rolling-extended-cache.json', out_dir / 'rolling-extended-cache.json.gz'
+    _pin_generated_at(e2e_json, e2e_gz, pinned_ts)
+
+    with patch('rosdistro.distribution_cache_generator.compress_gzip', wraps=compress_gzip) as spy_gz:
+        c_only = generate_distribution_caches(index_path, dist_names=['rolling'], cache_only=True, config=cfg, output_dir=str(out_dir))['rolling']
+    assert c_only.generated_at == pinned_ts and spy_gz.call_count == 0
+
+    with patch('rosdistro.Distribution.default_manifest_providers', [_std_rel_provider()]), \
+            patch('rosdistro.Distribution.default_source_manifest_providers', [fake_src]), \
+            patch('rosdistro.distribution_cache_generator.compress_gzip', wraps=compress_gzip) as spy_gz:
+        c_warm = generate_distribution_caches(index_path, dist_names=['rolling'], preclean=False, config=cfg, output_dir=str(out_dir))['rolling']
+    assert c_warm.generated_at != pinned_ts and spy_gz.call_count == 1
+    assert json.loads(e2e_json.read_text(encoding='utf-8'))['generated_at'] == c_warm.generated_at
