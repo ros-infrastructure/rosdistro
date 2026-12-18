@@ -14,6 +14,7 @@ from jsonschema import Draft202012Validator
 import yaml
 
 from rosdistro import logger as rosdistro_logger
+from rosdistro.manifest_provider.engine import ManifestProvider, ManifestSession
 from rosdistro.resource_scanners import get_resource_registry
 from rosdistro.source_repository_cache import SourceRepositoryCache
 from rosdistro.source_repository_specification import SourceRepositorySpecification
@@ -99,6 +100,53 @@ def build_tar_bytes(files_dict, prefix=''):
             tar.addfile(info, io.BytesIO(data))
     buf.seek(0)
     return buf.getvalue()
+
+
+class MemorySession(ManifestSession):
+    """In-memory ``ManifestSession`` backed by a ``MemoryProvider``."""
+
+    def __init__(self, provider):
+        self._provider = provider
+        self.ref = provider.resolved_ref
+
+    def list_files(self):
+        return sorted(self._provider.files.keys())
+
+    def prefetch_files(self, paths):
+        self._provider.prefetched.append(list(paths))
+
+    def read_file(self, path):
+        self._provider.read_paths.append(path)
+        if path in self._provider.read_errors:
+            raise self._provider.read_errors[path]
+        return self._provider.files.get(path)
+
+    def fetch_metadata(self, keys):
+        self._provider.metadata_queries.append(keys)
+        if keys is None:
+            return dict(self._provider.metadata)
+        return {k: v for k, v in self._provider.metadata.items() if k in keys}
+
+
+class MemoryProvider(ManifestProvider):
+    """In-memory ``ManifestProvider`` for scanner and engine tests."""
+
+    name = 'memory'
+
+    def __init__(self, files, resolved_ref='a' * 40, metadata=None, read_errors=None):
+        self.files = dict(files)
+        self.resolved_ref = resolved_ref
+        self.metadata = dict(metadata or {})
+        self.read_errors = dict(read_errors or {})
+        self.read_paths = []
+        self.prefetched = []
+        self.metadata_queries = []
+
+    def accepts(self, repo):
+        return True
+
+    def open(self, query):
+        return MemorySession(self)
 
 
 def make_source_repo_cache(ref='a' * 40, packages=None, metadata=None, last_update_time=None, **meta_kwargs):

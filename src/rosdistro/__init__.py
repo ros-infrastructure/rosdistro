@@ -96,6 +96,7 @@ from .external.appdirs import site_config_dir, user_config_dir  # noqa
 from .index import Index, _derive_extended_cache_url  # noqa
 from .loader import load_url  # noqa
 from .manifest_provider.cache import CachedManifestProvider, CachedSourceManifestProvider  # noqa
+from .manifest_provider.engine import ManifestProvider, ManifestQuery  # noqa
 from .rate_limiter import (  # noqa
     HostRateLimitError,
     RateLimiter,
