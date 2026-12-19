@@ -34,8 +34,9 @@
 import base64
 import json
 import os
+import time
 from urllib.request import urlopen, Request
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from catkin_pkg.package import parse_package_string
 
@@ -44,6 +45,34 @@ from rosdistro import logger
 
 GITHUB_USER = os.getenv('GITHUB_USER', None)
 GITHUB_PASSWORD = os.getenv('GITHUB_PASSWORD', None)
+
+# All tree requests use the same GitHub API credentials and quota.
+_rate_limit_reset = 0
+
+
+def _get_rate_limit_reset(error):
+    if not isinstance(error, HTTPError) or error.code not in (403, 429):
+        return 0
+
+    headers = error.headers or {}
+    exhausted = headers.get('X-RateLimit-Remaining') == '0'
+    retry_after = headers.get('Retry-After')
+    if error.code == 403 and not exhausted and retry_after is None:
+        # A repository-specific permission error should not affect other repositories.
+        return 0
+
+    now = time.time()
+    reset = headers.get('X-RateLimit-Reset', '')
+    deadlines = []
+    if exhausted and reset.isdecimal():
+        deadlines.append(int(reset))
+    if retry_after and retry_after.isdecimal():
+        deadlines.append(now + int(retry_after))
+    if deadlines:
+        return max(deadlines)
+    # GitHub recommends waiting at least one minute without a usable deadline.
+    return now + 60
+
 
 def _get_url_contents(url):
     return urlopen(url).read().decode('utf-8')
@@ -70,10 +99,14 @@ def github_manifest_provider(_dist_name, repo, pkg_name):
 
 
 def github_source_manifest_provider(repo):
+    global _rate_limit_reset
     server, path = repo.get_url_parts()
     if not server.endswith('github.com'):
         logger.debug('Skip non-github url "%s"' % repo.url)
         raise RuntimeError('can not handle non github urls')
+
+    if time.time() < _rate_limit_reset:
+        raise RuntimeError('GitHub API rate limit exceeded, skipping tree request')
 
     tree_url = 'https://api.github.com/repos/%s/git/trees/%s?recursive=1' % (path, repo.version)
     req = Request(tree_url)
@@ -86,6 +119,7 @@ def github_source_manifest_provider(repo):
         tree_json = json.loads(_get_url_contents(req))
         logger.debug('- load repo tree from %s' % tree_url)
     except URLError as e:
+        _rate_limit_reset = max(_rate_limit_reset, _get_rate_limit_reset(e))
         raise RuntimeError('Unable to fetch JSON tree from %s: %s' % (tree_url, e))
 
     if tree_json['truncated']:
