@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 
 import os
+from unittest import TestCase
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import rosdistro.manifest_provider.github
 import rosdistro.vcs
@@ -100,6 +102,51 @@ def test_github_source():
     package_path, package_xml = repo_cache['genmsg']
     assert '' == package_path
     assert '<version>0.5.11</version>' in package_xml
+
+
+class TestGitHubRateLimit(TestCase):
+    def test_skip_until_reset(self):
+        github = rosdistro.manifest_provider.github
+        for code, headers, delay in [
+            (403, {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '1200'}, 200),
+            (403, {'Retry-After': '30'}, 30),
+            (429, {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '1200', 'Retry-After': '15'}, 200),
+            (429, {'Retry-After': '15'}, 15),
+            (429, {}, 60),
+            (403, {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': 'invalid'}, 60),
+        ]:
+            with self.subTest(code=code, headers=headers), \
+                    patch.object(github, '_rate_limit_reset', 0), \
+                    patch.object(github, 'time') as clock, \
+                    patch.object(github, '_get_url_contents') as fetch:
+                clock.time.return_value = 1000
+                with HTTPError('url', code, 'rate limited', headers, None) as error:
+                    fetch.side_effect = error
+                    with self.assertRaisesRegex(RuntimeError, 'Unable to fetch JSON tree'):
+                        github.github_source_manifest_provider(_ros_source_repo())
+
+                fetch.side_effect = mock_get_url_contents
+                clock.time.return_value = 1000 + delay - 1
+                with self.assertRaisesRegex(RuntimeError, 'rate limit'):
+                    github.github_source_manifest_provider(_genmsg_source_repo())
+                self.assertEqual(fetch.call_count, 1)
+
+                clock.time.return_value = 1000 + delay
+                cache = github.github_source_manifest_provider(_genmsg_source_repo())
+                self.assertIn('genmsg', cache)
+
+    def test_forbidden_does_not_block_other_repositories(self):
+        github = rosdistro.manifest_provider.github
+        with patch.object(github, '_rate_limit_reset', 0), \
+                patch.object(github, '_get_url_contents') as fetch:
+            headers = {'X-RateLimit-Remaining': '42', 'X-RateLimit-Reset': '9999999999'}
+            with HTTPError('url', 403, 'Forbidden', headers, None) as error:
+                fetch.side_effect = error
+                with self.assertRaisesRegex(RuntimeError, 'Forbidden'):
+                    github.github_source_manifest_provider(_ros_source_repo())
+            fetch.side_effect = mock_get_url_contents
+            cache = github.github_source_manifest_provider(_genmsg_source_repo())
+            self.assertIn('genmsg', cache)
 
 
 def test_gitlab_source():
