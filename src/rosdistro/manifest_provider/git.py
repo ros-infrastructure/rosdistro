@@ -47,7 +47,7 @@ from rosdistro.manifest_provider.engine import (
     fetch_release_file,
     fetch_source_cache,
 )
-from rosdistro.manifest_provider.tree import list_local_repo_files
+from rosdistro.manifest_provider.tree import list_local_repo_files, resolve_path_within_root
 from rosdistro.rate_limiter import HostRateLimitError, extract_host, run_git_with_backoff
 from rosdistro.vcs import (
     Git,
@@ -65,6 +65,7 @@ class _GitSession(ManifestSession):
         self._clone_ctx = None
         self._entered = False
         self._repo_path = None
+        self._real_repo_path = None
         self._git_client = None
         self._clone_error = None
         self.ref = None
@@ -76,6 +77,7 @@ class _GitSession(ManifestSession):
             try:
                 self._clone_ctx = _temp_git_clone(self._query.repo.url, self._query.ref)
                 self._repo_path = self._clone_ctx.__enter__()
+                self._real_repo_path = os.path.realpath(self._repo_path)
             except Exception as e:
                 self._clone_error = e
                 raise
@@ -92,10 +94,14 @@ class _GitSession(ManifestSession):
     def read_file(self, path):
         self._ensure_cloned(resolve_head=False)
         parts = [p for p in path.replace('\\', '/').split('/') if p]
-        filename = os.path.join(self._repo_path, *parts)
-        if not os.path.isfile(filename):
+        if not parts:
             return None
-        with open(filename, 'r', encoding='utf-8', errors='replace') as f:
+        real_file = resolve_path_within_root(
+            self._repo_path, *parts, real_root=self._real_repo_path
+        )
+        if real_file is None or not os.path.isfile(real_file):
+            return None
+        with open(real_file, 'r', encoding='utf-8', errors='replace') as f:
             return f.read()
 
     def fetch_metadata(self, keys):
@@ -120,6 +126,7 @@ class _GitSession(ManifestSession):
                 self._entered = False
                 self._clone_ctx = None
                 self._repo_path = None
+                self._real_repo_path = None
                 self._git_client = None
 
 

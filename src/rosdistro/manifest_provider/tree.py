@@ -132,20 +132,50 @@ def partition_package_tree(blob_paths):
     return package_xml_paths, root_files, owned_files
 
 
+def resolve_path_within_root(root, *parts, real_root=None):
+    """Resolve *parts* under *root* and return its realpath, or None if it escapes *root* or enters ``.git``."""
+    if any(not p or os.path.splitdrive(p)[0] for p in parts):
+        return None
+    try:
+        base = real_root if real_root is not None else os.path.realpath(root)
+        target = os.path.join(root, *parts) if parts else root
+        resolved = os.path.realpath(target)
+        if os.path.commonpath([base, resolved]) != base:
+            return None
+        rel = os.path.relpath(resolved, base)
+    except (ValueError, OSError):
+        return None
+    first = rel.replace('\\', '/').split('/', 1)[0]
+    if first in ('..', '') or first.lower() == '.git':
+        return None
+    return resolved
+
+
 def list_local_repo_files(repo_root):
     """Walk *repo_root* on disk (excluding hidden directories like ``.git``) and return
     a list of repository-relative POSIX file paths.
+
+    Symlinks and junctions escaping *repo_root* or pointing into ``.git`` are omitted
+    so untrusted clones cannot expose files outside the repository tree.
     """
+    real_root = os.path.realpath(repo_root)
     rel_files = []
     for root, dirs, files in os.walk(repo_root):
-        dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
+        dirs[:] = sorted(
+            d for d in dirs
+            if not d.startswith('.')
+            and not os.path.islink(os.path.join(root, d))
+            and resolve_path_within_root(os.path.join(root, d), real_root=real_root) is not None
+        )
         rel_dir = os.path.relpath(root, repo_root)
-        if rel_dir == '.':
-            rel_dir = ''
-        else:
-            rel_dir = rel_dir.replace(os.sep, '/')
+        rel_dir = '' if rel_dir == '.' else rel_dir.replace(os.sep, '/')
+        kept_files = []
         for fname in sorted(files):
+            full = os.path.join(root, fname)
+            if os.path.islink(full) and resolve_path_within_root(full, real_root=real_root) is None:
+                continue
+            kept_files.append(fname)
             rel_files.append(f'{rel_dir}/{fname}' if rel_dir else fname)
-        if IGNORE_MARKERS.intersection(files):
+        if IGNORE_MARKERS.intersection(kept_files):
             dirs[:] = []
     return rel_files
