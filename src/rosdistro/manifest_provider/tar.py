@@ -46,6 +46,7 @@ from rosdistro.manifest_provider import (
     get_http_timeout,
     is_permanent_network_error,
     is_unauthenticated_http_url,
+    normalize_tar_path,
 )
 from rosdistro.manifest_provider.engine import (
     ManifestProvider,
@@ -58,11 +59,7 @@ _TAR_USER = os.getenv('TAR_USER', None)
 _TAR_PASSWORD = os.getenv('TAR_PASSWORD', None)
 
 
-def _normalize_tar_path(name):
-    path = name.replace('\\', '/')
-    while path.startswith('./'):
-        path = path[2:]
-    return path.lstrip('/')
+_normalize_tar_path = normalize_tar_path
 
 
 def _build_tar_request(url):

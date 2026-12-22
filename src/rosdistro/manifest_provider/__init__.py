@@ -165,6 +165,14 @@ def read_http_error_body(err):
     return body
 
 
+def resolve_env_bool(env_var, default=True):
+    """Return False if *env_var* is set to a falsy token, True if truthy, else *default*."""
+    raw = os.getenv(env_var, '').strip().lower()
+    if not raw:
+        return default
+    return raw not in ('0', 'false', 'no', 'off')
+
+
 def resolve_env_int(env_var, default, minimum=1):
     """Return an integer environment variable clamped to >= *minimum*, or *default*."""
     raw = os.getenv(env_var)
@@ -174,6 +182,14 @@ def resolve_env_int(env_var, default, minimum=1):
         except ValueError:
             pass
     return default
+
+
+def normalize_tar_path(name):
+    """Normalize a tar member name to a relative POSIX path without mangling leading dots."""
+    path = name.replace('\\', '/')
+    while path.startswith('./'):
+        path = path[2:]
+    return path.lstrip('/')
 
 
 def normalize_prefetch_paths(paths, already_prefetched, reject_control_chars=False):

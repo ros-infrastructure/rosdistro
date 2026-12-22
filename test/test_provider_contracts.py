@@ -644,3 +644,76 @@ def test_gitlab_graphql_blob_batching_and_fallback(monkeypatch):
     assert len(defs) == 11 and defs['msg/M00.msg'] == '# gl pkg_a/msg/M00.msg\nint32 x\n'
     assert defs['msg/M01.msg'] is None and defs['msg/M02.msg'] == 'int32 rest_fallback\n'
     assert ('source:interface_prefetch', 'gitlab_graphql') in _extract_sub_fetch_pairs(stream.getvalue())
+
+
+def test_github_tarball_prefetch_and_fallback(monkeypatch):
+    commit_sha = 'd' * 40
+    msg_paths = [f'pkg_a/msg/M{i:02d}.msg' for i in range(6)]
+    tar_bytes = build_tar_bytes(
+        {
+            'pkg_a/package.xml': pkg_xml('pkg_a', '1.0.0', fmt=2),
+            'shared.msg': 'string linked\n',
+            **{
+                p: (b'\xff\xfe\x00\x01' if i == 1 else f'int32 t_{i}\n')
+                for i, p in enumerate(msg_paths)
+                if i not in (2, 3)
+            },
+        },
+        prefix=f'my_repo-{commit_sha}/',
+        symlinks={
+            'pkg_a/link_hop.msg': '../shared.msg',          # 2-hop in-repo chain
+            'pkg_a/msg/M02.msg': '../link_hop.msg',
+            'pkg_a/msg/M03.msg': '../../../../etc/passwd',  # out-of-repo symlink
+        },
+    )
+    raw_files = {
+        'pkg_a/package.xml': pkg_xml('pkg_a', '1.0.0', fmt=2),
+        'shared.msg': 'string linked\n',
+        **{p: f'int32 raw_{p}\n' for p in msg_paths},
+    }
+    raw_prefix = f'https://raw.githubusercontent.com/org/my_repo/{commit_sha}/'
+    tarball_url = f'https://codeload.github.com/org/my_repo/tar.gz/{commit_sha}'
+    repo = src_repo('https://github.com/org/my_repo.git')
+
+    monkeypatch.setenv('GITHUB_TOKEN', '')
+    monkeypatch.setenv('ROSDISTRO_GITHUB_TARBALL_THRESHOLD', '5')
+    monkeypatch.delenv('ROSDISTRO_GITHUB_TARBALL', raising=False)
+    monkeypatch.delenv('ROSDISTRO_GITHUB_TARBALL_MAX_BYTES', raising=False)
+
+    requested = []
+    urlopen_ok = make_github_urlopen(raw_files, sha=commit_sha, tarball_bytes=tar_bytes, requested_urls=requested)
+    stream = io.StringIO()
+    with use_reporter(FetchReporter(debug=True, console_stream=stream)), \
+            patch('rosdistro.manifest_provider.github.urlopen', side_effect=urlopen_ok):
+        cache = github_source_manifest_provider(repo, filepaths=('msg_definitions',), metadata=())
+
+    assert requested.count(tarball_url) == 1
+    assert [u[len(raw_prefix):] for u in requested if u.startswith(raw_prefix)] == ['pkg_a/package.xml']
+    defs = cache['pkg_a']['msg_definitions']
+    assert defs['msg/M00.msg'] == 'int32 t_0\n'
+    assert defs['msg/M01.msg'] is None              # binary blob -> None
+    assert defs['msg/M02.msg'] == 'string linked\n' # multi-hop in-repo symlink resolved
+    assert defs['msg/M03.msg'] is None              # escaping symlink blocked without raw fetch
+    assert ('source:tarball_prefetch', 'github_tarball') in _extract_sub_fetch_pairs(stream.getvalue())
+
+    # Fallback paths: oversized (Content-Length & chunked), corrupt gzip, and non-rate-limit 403
+    def _fail_403(url):
+        raise HTTPError(url, 403, 'Forbidden', {}, io.BytesIO(b'access denied'))
+
+    fallback_cases = [
+        (10, tar_bytes, None),                      # Content-Length > max_bytes
+        (10, tar_bytes, {}),                        # chunked (no Content-Length) > max_bytes
+        (1024 * 1024, b'\x1f\x8b\x08\x00bad', {}),  # corrupt gzip (zlib.error / EOFError)
+        (1024 * 1024, _fail_403, {}),               # permanent codeload 403 fails fast
+    ]
+    for max_bytes, tb, hdrs in fallback_cases:
+        monkeypatch.setenv('ROSDISTRO_GITHUB_TARBALL_MAX_BYTES', str(max_bytes))
+        requested.clear()
+        urlopen_fb = make_github_urlopen(
+            raw_files, sha=commit_sha, tarball_bytes=tb, tarball_headers=hdrs, requested_urls=requested,
+        )
+        with patch('rosdistro.manifest_provider.github.urlopen', side_effect=urlopen_fb):
+            cache_fb = github_source_manifest_provider(repo, filepaths=('msg_definitions',), metadata=())
+        assert requested.count(tarball_url) == 1
+        assert len([u for u in requested if u.startswith(raw_prefix)]) == 7
+        assert cache_fb['pkg_a']['msg_definitions']['msg/M00.msg'] == 'int32 raw_pkg_a/msg/M00.msg\n'

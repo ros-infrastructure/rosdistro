@@ -90,8 +90,8 @@ def mock_http_response(body, headers=None, status=200):
     return resp
 
 
-def build_tar_bytes(files_dict, prefix=''):
-    """Create an in-memory ``.tar.gz`` archive from ``{rel_path: str|bytes}``."""
+def build_tar_bytes(files_dict, prefix='', symlinks=None):
+    """Create an in-memory ``.tar.gz`` archive from ``{rel_path: str|bytes}`` and optional symlinks."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode='w:gz') as tar:
         for name, content in files_dict.items():
@@ -99,6 +99,11 @@ def build_tar_bytes(files_dict, prefix=''):
             info = tarfile.TarInfo(name=prefix + name)
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
+        for name, target in (symlinks or {}).items():
+            sym = tarfile.TarInfo(name=prefix + name)
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = target
+            tar.addfile(sym)
     buf.seek(0)
     return buf.getvalue()
 
@@ -292,9 +297,12 @@ def make_github_urlopen(
     repo_info=None,
     requested_urls=None,
     check_sha_accept=False,
+    tarball_bytes=None,
+    tarball_headers=None,
 ):
-    """Build a mock ``urlopen`` for GitHub commits/tree/repo-info/raw endpoints."""
+    """Build a mock ``urlopen`` for GitHub commits/tree/repo-info/tarball/raw endpoints."""
     raw_prefix = 'https://raw.githubusercontent.com/%s/%s/%s/' % (owner, repo, sha)
+    tarball_url = 'https://codeload.github.com/%s/%s/tar.gz/%s' % (owner, repo, sha)
 
     def _urlopen(req, timeout=None):
         url = req.get_full_url() if hasattr(req, 'get_full_url') else str(req)
@@ -310,6 +318,14 @@ def make_github_urlopen(
                 'truncated': False,
                 'tree': [{'path': p, 'type': 'blob'} for p in sorted(files)],
             })
+        if tarball_bytes is not None and url == tarball_url:
+            if callable(tarball_bytes):
+                return tarball_bytes(url)
+            hdrs = (
+                {'Content-Length': str(len(tarball_bytes))}
+                if tarball_headers is None else tarball_headers
+            )
+            return mock_http_response(tarball_bytes, headers=hdrs)
         if repo_info is not None and url.endswith('/repos/%s/%s' % (owner, repo)):
             return mock_http_response(repo_info)
         if url.startswith(raw_prefix):
