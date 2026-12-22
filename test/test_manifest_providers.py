@@ -302,16 +302,22 @@ def test_git_and_tar_nested_package_path_posix(tmp_path):
             assert c.get_data(version=3)['roslib']['package_path'] == 'core/roslib'
             assert c.get_data(version=2)['roslib'][0] == 'core/roslib'
 
+    class _FakeWinOsPath:
+        @staticmethod
+        def relpath(p, start):
+            return os.path.relpath(p, start).replace('/', '\\')
+
+        def __getattr__(self, name):
+            return getattr(os.path, name)
+
     class _FakeWinOs:
         sep = '\\'
-        walk = staticmethod(os.walk)
+        path = _FakeWinOsPath()
 
-        class path:
-            @staticmethod
-            def relpath(p, start):
-                return os.path.relpath(p, start).replace('/', '\\')
+        def __getattr__(self, name):
+            return getattr(os, name)
 
-    with patch('rosdistro.manifest_provider.tree.os', _FakeWinOs):
+    with patch('rosdistro.manifest_provider.tree.os', _FakeWinOs()):
         rel_files = list_local_repo_files(str(repo_dir))
         assert 'core/roslib/package.xml' in rel_files and all('\\' not in f for f in rel_files)
         assert partition_package_tree(rel_files)[0] == ['core/roslib']

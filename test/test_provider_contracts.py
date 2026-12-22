@@ -11,17 +11,20 @@ from urllib.error import HTTPError
 import pytest
 
 from rosdistro import CacheConfig, DistributionCache
+from rosdistro.common import path_to_url
 from rosdistro.fetch_reporter import FetchReporter, use_reporter
 from rosdistro.manifest_provider import PermanentManifestError, SkipManifestProvider
 from rosdistro.manifest_provider.bitbucket import bitbucket_manifest_provider
 from rosdistro.manifest_provider.cache import CachedSourceManifestProvider
-from rosdistro.manifest_provider.git import git_manifest_provider, git_source_manifest_provider
+from rosdistro.manifest_provider.engine import ManifestQuery
+from rosdistro.manifest_provider.git import GIT, git_manifest_provider, git_source_manifest_provider
 import rosdistro.manifest_provider.github as github_mp
 from rosdistro.manifest_provider.github import github_manifest_provider, github_source_manifest_provider
 import rosdistro.manifest_provider.gitlab as gitlab_mp
 from rosdistro.manifest_provider.gitlab import gitlab_manifest_provider, gitlab_source_manifest_provider
 from rosdistro.manifest_provider.sanitize import sanitize_interface_definition
 from rosdistro.manifest_provider.tar import tar_manifest_provider, tar_source_manifest_provider
+from rosdistro.manifest_provider.tree import list_local_repo_files
 from rosdistro.release_repository_specification import ReleaseRepositorySpecification
 
 from .helpers import (
@@ -717,3 +720,38 @@ def test_github_tarball_prefetch_and_fallback(monkeypatch):
         assert requested.count(tarball_url) == 1
         assert len([u for u in requested if u.startswith(raw_prefix)]) == 7
         assert cache_fb['pkg_a']['msg_definitions']['msg/M00.msg'] == 'int32 raw_pkg_a/msg/M00.msg\n'
+
+
+def test_git_session_blocks_symlinks_escaping_repo(tmp_path):
+    outside = tmp_path / 'secret.txt'
+    outside.write_text('TOP_SECRET')
+    repo_dir = tmp_path / 'repo'
+    (repo_dir / '.git').mkdir(parents=True)
+    (repo_dir / '.git' / 'config').write_text('[remote "origin"]\nurl = https://tok@example.com/r.git\n')
+    (repo_dir / 'pkg_a' / 'sub').mkdir(parents=True)
+    (repo_dir / 'pkg_a' / 'package.xml').write_text(pkg_xml('pkg_a', '1.0.0', fmt=2))
+    (repo_dir / 'pkg_a' / 'sub' / 'keep.txt').write_text('kept\n')
+    (repo_dir / 'shared.md').write_text('internal\n')
+    (repo_dir / 'pkg_a' / 'README.md').symlink_to(repo_dir / 'shared.md')
+    (repo_dir / 'pkg_a' / 'escaped.md').symlink_to(outside)
+    (repo_dir / 'pkg_a' / 'git_leak.md').symlink_to(repo_dir / '.git' / 'config')
+    (repo_dir / 'pkg_a' / 'CATKIN_IGNORE').symlink_to(outside)
+
+    files = list_local_repo_files(str(repo_dir))
+    assert 'pkg_a/README.md' in files
+    assert 'pkg_a/sub/keep.txt' in files   # escaping CATKIN_IGNORE must not prune subdirs
+    assert 'pkg_a/escaped.md' not in files
+    assert 'pkg_a/git_leak.md' not in files
+    assert 'pkg_a/CATKIN_IGNORE' not in files
+
+    @contextmanager
+    def fake_clone(_url, _ref):
+        yield str(repo_dir)
+
+    q = ManifestQuery.for_source(src_repo(path_to_url(str(repo_dir)), version='main'))
+    with patch('rosdistro.manifest_provider.git._temp_git_clone', fake_clone), GIT.open(q) as session:
+        assert session.read_file('pkg_a/README.md') == 'internal\n'
+        assert session.read_file('pkg_a/escaped.md') is None
+        assert session.read_file('pkg_a/git_leak.md') is None
+        assert session.read_file('.git/config') is None
+        assert session.read_file('../secret.txt') is None
