@@ -32,15 +32,22 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 import base64
+from contextlib import contextmanager
+import gzip
+import http.client
+import io
 import json
 import os
+import posixpath
 import socket
 import ssl
+import tarfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote as urlquote
 from urllib.request import Request, urlopen
+import zlib
 
 from rosdistro import logger
 from rosdistro.fetch_reporter import report_sub_fetch
@@ -52,7 +59,9 @@ from rosdistro.manifest_provider import (
     is_permanent_network_error,
     is_unauthenticated_http_url,
     normalize_prefetch_paths,
+    normalize_tar_path,
     read_http_error_body,
+    resolve_env_bool,
     resolve_env_int,
 )
 from rosdistro.manifest_provider.engine import (
@@ -89,6 +98,13 @@ DEFAULT_GITHUB_BLOB_BATCH_THRESHOLD = 10
 # Max file blobs fetched per GraphQL query in _GitHubSession.prefetch_files().
 # Overridden by ROSDISTRO_GITHUB_BLOB_BATCH_SIZE.
 DEFAULT_GITHUB_BLOB_BATCH_SIZE = 50
+# Minimum file count before _GitHubSession.prefetch_files() fetches a single commit
+# tarball from codeload.github.com instead of many per-file raw or GraphQL requests.
+DEFAULT_GITHUB_TARBALL_THRESHOLD_UNAUTH = 25
+DEFAULT_GITHUB_TARBALL_THRESHOLD_AUTH = 100
+DEFAULT_GITHUB_TARBALL_MAX_BYTES = 64 * 1024 * 1024
+_TARBALL_DECOMPRESS_MULTIPLIER = 4
+_TARBALL_MAX_SYMLINK_HOPS = 16
 _BINARY_BLOB = object()
 _GRAPHQL_TARGET_SELECTION = (
     '{ target { ... on Commit { oid } ... on Tag { target { ... on Commit { oid } } } } }'
@@ -152,25 +168,58 @@ def _is_github_retryable(err, retry_after):
     return err.code in (403, 429) or (err.code == 503 and retry_after is not None)
 
 
-def _get_url_contents(url):
+def _is_github_tarball_retryable(err, retry_after):
+    """Retry predicate for codeload.github.com, which omits X-RateLimit-Remaining headers."""
+    code = getattr(err, 'code', None)
+    if code == 429 or (code == 503 and retry_after is not None):
+        return True
+    if code == 403:
+        if retry_after is not None:
+            return True
+        lower_body = read_http_error_body(err).lower()
+        return 'rate limit' in lower_body or 'abuse' in lower_body
+    return False
+
+
+@contextmanager
+def _github_open_url(
+    url_or_req,
+    *,
+    fetch_type='github',
+    is_retryable_fn=_is_github_retryable,
+    warn_fn=_warn_rate_limit_once,
+    rate_limit_hint='Set GITHUB_TOKEN to increase the rate limit.',
+    provider_label='GitHub API',
+    protocol='http',
+    operation='http:get',
+    detail=None,
+):
     resp, slot_cm = open_url_with_backoff(
-        url,
+        url_or_req,
         urlopen_fn=urlopen,
-        fetch_type='github',
+        fetch_type=fetch_type,
         timeout=get_http_timeout(),
         retry_max=ROSDISTRO_RETRY_MAX,
-        is_retryable_fn=_is_github_retryable,
+        is_retryable_fn=is_retryable_fn,
         sleep_fn=time.sleep,
-        warn_fn=_warn_rate_limit_once,
-        rate_limit_hint='Set GITHUB_TOKEN to increase the rate limit.',
-        provider_label='GitHub API',
+        warn_fn=warn_fn,
+        rate_limit_hint=rate_limit_hint,
+        provider_label=provider_label,
+        protocol=protocol,
+        operation=operation,
+        detail=detail,
     )
     try:
         with resp:
-            return resp.read().decode('utf-8')
+            yield resp
     finally:
         if slot_cm is not None:
             slot_cm.__exit__(None, None, None)
+
+
+def _get_url_contents(url):
+    with _github_open_url(url) as resp:
+        return resp.read().decode('utf-8')
 
 
 def _build_github_api_request(url):
@@ -185,7 +234,96 @@ def _build_github_api_request(url):
 
 
 def _github_graphql_enabled():
-    return os.getenv('ROSDISTRO_GITHUB_GRAPHQL', '').strip().lower() not in ('0', 'false', 'no', 'off')
+    return resolve_env_bool('ROSDISTRO_GITHUB_GRAPHQL')
+
+
+class _TarballLimitError(ValueError):
+    """Raised when a commit tarball exceeds compressed or decompressed byte limits."""
+
+
+def _download_tarball(url, max_bytes, detail=None):
+    """Download *url* up to *max_bytes*, returning ``(raw_bytes, skip_reason)``."""
+    with _github_open_url(
+        url,
+        fetch_type='github_tarball',
+        is_retryable_fn=_is_github_tarball_retryable,
+        warn_fn=logger.debug,
+        rate_limit_hint=None,
+        provider_label='GitHub Tarball',
+        detail=detail,
+    ) as resp:
+        content_len = get_http_header(getattr(resp, 'headers', None), 'Content-Length')
+        try:
+            if content_len is not None and int(content_len) > max_bytes:
+                return None, 'too_large=%s' % content_len
+        except (TypeError, ValueError):
+            pass
+        raw = resp.read(max_bytes + 1)
+    return (None, 'too_large=>%d' % max_bytes) if len(raw) > max_bytes else (raw, None)
+
+
+def _resolve_tar_member(rel, regular_members, symlinks):
+    """Resolve *rel* through in-repo symlinks (bounded hops), returning a regular TarInfo or None."""
+    cur = rel
+    seen = set()
+    for _ in range(_TARBALL_MAX_SYMLINK_HOPS):
+        if cur in regular_members:
+            return regular_members[cur]
+        if cur not in symlinks or cur in seen:
+            return None
+        seen.add(cur)
+        link = symlinks[cur].replace('\\', '/')
+        if not link or link.startswith('/'):
+            return None
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(cur), link))
+        if target in ('', '.', '..') or target.startswith('../'):
+            return None
+        cur = target
+    return None
+
+
+def _extract_tarball_blobs(raw, eligible, max_decompressed):
+    """Decompress a commit tarball with an upper bound and decode *eligible* text blobs."""
+    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+        tar_bytes = gz.read(max_decompressed + 1)
+    if len(tar_bytes) > max_decompressed:
+        raise _TarballLimitError('decompressed>%d' % max_decompressed)
+
+    regular_members, symlinks = {}, {}
+    staged, decoded_by_member = {}, {}
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode='r:') as tf:
+        for member in tf.getmembers():
+            _, sep, tail = normalize_tar_path(member.name).partition('/')
+            if not sep or not tail:
+                continue
+            rel = posixpath.normpath(tail)
+            if rel in ('', '.', '..') or rel.startswith(('../', '/')):
+                continue
+            if member.isfile():
+                regular_members[rel] = member
+                symlinks.pop(rel, None)
+            elif member.issym():
+                symlinks[rel] = member.linkname
+                regular_members.pop(rel, None)
+
+        for rel in eligible:
+            member = _resolve_tar_member(rel, regular_members, symlinks)
+            if member is None:
+                if rel in symlinks:
+                    staged[rel] = None
+                continue
+            mid = id(member)
+            if mid not in decoded_by_member:
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    continue
+                blob = extracted.read()
+                try:
+                    decoded_by_member[mid] = blob.decode('utf-8')
+                except UnicodeDecodeError:
+                    decoded_by_member[mid] = _BINARY_BLOB
+            staged[rel] = decoded_by_member[mid]
+    return staged
 
 
 def _execute_github_graphql(query, token, batch_detail, label='batch', stop_event=None):
@@ -202,27 +340,15 @@ def _execute_github_graphql(query, token, batch_detail, label='batch', stop_even
     req.add_header('Content-Type', 'application/json')
     req.add_header('Accept', 'application/json')
     try:
-        resp, slot_cm = open_url_with_backoff(
+        with _github_open_url(
             req,
-            urlopen_fn=urlopen,
             fetch_type='github_graphql',
-            timeout=get_http_timeout(),
-            retry_max=ROSDISTRO_RETRY_MAX,
-            is_retryable_fn=_is_github_retryable,
-            sleep_fn=time.sleep,
-            warn_fn=_warn_rate_limit_once,
-            rate_limit_hint='Set GITHUB_TOKEN to increase the rate limit.',
             provider_label='GitHub GraphQL API',
             protocol='http_graphql',
             operation='http:post',
             detail=batch_detail,
-        )
-        try:
-            with resp:
-                payload = json.loads(resp.read().decode('utf-8'))
-        finally:
-            if slot_cm is not None:
-                slot_cm.__exit__(None, None, None)
+        ) as resp:
+            payload = json.loads(resp.read().decode('utf-8'))
     except HostRateLimitError as e:
         if stop_event is not None:
             stop_event.set()
@@ -305,6 +431,7 @@ class _GitHubSession(ManifestSession):
         self._server, self._path = query.repo.get_url_parts()
         self.ref = None
         self._prefetched_files = {}
+        self._tarball_attempted = False
         if query.ref_is_tag:
             try:
                 has_tag = query.repo.has_remote_tag(query.ref)
@@ -381,12 +508,62 @@ class _GitHubSession(ManifestSession):
             if obj.get('type', 'blob') not in ('tree', 'commit')
         ]
 
+    def _prefetch_via_tarball(self, owner, name, eligible):
+        """Fetch the commit tarball once and populate ``_prefetched_files`` for *eligible* paths."""
+        self._tarball_attempted = True
+        max_bytes = resolve_env_int(
+            'ROSDISTRO_GITHUB_TARBALL_MAX_BYTES', DEFAULT_GITHUB_TARBALL_MAX_BYTES
+        )
+        url = 'https://codeload.github.com/%s/%s/tar.gz/%s' % (
+            urlquote(owner, safe=''),
+            urlquote(name, safe=''),
+            urlquote(self.ref, safe=''),
+        )
+        req_detail = 'requested=%d' % len(eligible)
+        with report_sub_fetch(
+            '%s:tarball_prefetch' % self._query.label,
+            self._query.repo.name,
+            'github_tarball',
+            detail=req_detail,
+        ) as ctx:
+            try:
+                raw, skip_reason = _download_tarball(url, max_bytes, detail=req_detail)
+            except (
+                HostRateLimitError, HTTPError, URLError, http.client.HTTPException,
+                TimeoutError, socket.timeout, ssl.SSLError, OSError,
+            ) as e:
+                ctx.status = 'failed'
+                logger.debug('GitHub tarball prefetch failed for %s/%s: %s' % (owner, name, e))
+                return False
+            if skip_reason:
+                ctx.status = 'skip'
+                ctx.detail = skip_reason
+                return False
+            try:
+                staged = _extract_tarball_blobs(
+                    raw, eligible, max_bytes * _TARBALL_DECOMPRESS_MULTIPLIER
+                )
+            except _TarballLimitError as e:
+                ctx.status = 'skip'
+                ctx.detail = str(e)
+                return False
+            except (tarfile.TarError, zlib.error, EOFError, OSError) as e:
+                ctx.status = 'failed'
+                logger.debug('GitHub tarball extraction failed for %s/%s: %s' % (owner, name, e))
+                return False
+
+            self._prefetched_files.update(staged)
+            ctx.detail = 'requested=%d, resolved=%d, bytes=%d' % (
+                len(eligible), len(staged), len(raw)
+            )
+            if not staged:
+                ctx.status = 'not_found'
+                return False
+            return True
+
     def prefetch_files(self, paths):
-        """Batch-prefetch text blobs via GitHub GraphQL when authenticated and above threshold."""
-        if not _github_graphql_enabled():
-            return
-        token = _get_github_token()
-        if not token or not self.ref:
+        """Batch-prefetch text blobs via commit tarball (large sets) or GitHub GraphQL."""
+        if not self.ref:
             return
         parts = self._path.strip('/').split('/')
         if len(parts) != 2:
@@ -396,7 +573,24 @@ class _GitHubSession(ManifestSession):
             return
 
         eligible = normalize_prefetch_paths(paths, self._prefetched_files, reject_control_chars=True)
-        if len(eligible) < DEFAULT_GITHUB_BLOB_BATCH_THRESHOLD:
+        if not eligible:
+            return
+
+        token = _get_github_token()
+        use_graphql = _github_graphql_enabled() and bool(token)
+        tarball_threshold = resolve_env_int(
+            'ROSDISTRO_GITHUB_TARBALL_THRESHOLD',
+            DEFAULT_GITHUB_TARBALL_THRESHOLD_AUTH if use_graphql else DEFAULT_GITHUB_TARBALL_THRESHOLD_UNAUTH,
+        )
+        if (
+            not self._tarball_attempted
+            and resolve_env_bool('ROSDISTRO_GITHUB_TARBALL')
+            and len(eligible) >= tarball_threshold
+            and self._prefetch_via_tarball(owner, name, eligible)
+        ):
+            eligible = [p for p in eligible if p not in self._prefetched_files]
+
+        if not use_graphql or len(eligible) < DEFAULT_GITHUB_BLOB_BATCH_THRESHOLD:
             return
 
         batch_size = resolve_env_int('ROSDISTRO_GITHUB_BLOB_BATCH_SIZE', DEFAULT_GITHUB_BLOB_BATCH_SIZE)
@@ -457,7 +651,7 @@ class _GitHubSession(ManifestSession):
             cached = self._prefetched_files[norm_path]
             if cached is _BINARY_BLOB:
                 raise UnicodeDecodeError(
-                    'utf-8', b'', 0, 1, 'GitHub GraphQL reported binary blob for "%s"' % norm_path
+                    'utf-8', b'', 0, 1, 'GitHub prefetch reported binary blob for "%s"' % norm_path
                 )
             return cached
         if self._query.ref_is_tag:

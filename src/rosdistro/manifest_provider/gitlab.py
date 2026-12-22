@@ -55,6 +55,7 @@ from rosdistro.manifest_provider import (
     is_unauthenticated_http_url,
     normalize_prefetch_paths,
     read_http_error_body,
+    resolve_env_bool,
     resolve_env_int,
 )
 from rosdistro.manifest_provider.engine import (
@@ -282,7 +283,7 @@ class _GitLabSession(ManifestSession):
 
     def prefetch_files(self, paths):
         """Batch-prefetch text blobs via GitLab GraphQL when above threshold."""
-        if os.getenv('ROSDISTRO_GITLAB_GRAPHQL', '').strip().lower() in ('0', 'false', 'no', 'off'):
+        if not resolve_env_bool('ROSDISTRO_GITLAB_GRAPHQL'):
             return
         ref = self.ref if self.ref is not None else self._query.ref
         if not ref:
