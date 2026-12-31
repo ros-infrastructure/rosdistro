@@ -24,7 +24,7 @@ import rosdistro.manifest_provider.gitlab as gitlab_mp
 from rosdistro.manifest_provider.gitlab import gitlab_manifest_provider, gitlab_source_manifest_provider
 from rosdistro.manifest_provider.sanitize import sanitize_interface_definition
 from rosdistro.manifest_provider.tar import tar_manifest_provider, tar_source_manifest_provider
-from rosdistro.manifest_provider.tree import list_local_repo_files
+from rosdistro.manifest_provider.tree import list_local_repo_files, resolve_path_within_root
 from rosdistro.release_repository_specification import ReleaseRepositorySpecification
 
 from .helpers import (
@@ -729,12 +729,15 @@ def test_git_session_blocks_symlinks_escaping_repo(tmp_path):
     (repo_dir / '.git').mkdir(parents=True)
     (repo_dir / '.git' / 'config').write_text('[remote "origin"]\nurl = https://tok@example.com/r.git\n')
     (repo_dir / 'pkg_a' / 'sub').mkdir(parents=True)
+    (repo_dir / 'pkg_a' / 'vendor' / '.git').mkdir(parents=True)
+    (repo_dir / 'pkg_a' / 'vendor' / '.git' / 'config').write_text('[remote "origin"]\nurl = https://tok@example.com/sub.git\n')
     (repo_dir / 'pkg_a' / 'package.xml').write_text(pkg_xml('pkg_a', '1.0.0', fmt=2))
     (repo_dir / 'pkg_a' / 'sub' / 'keep.txt').write_text('kept\n')
     (repo_dir / 'shared.md').write_text('internal\n')
     (repo_dir / 'pkg_a' / 'README.md').symlink_to(repo_dir / 'shared.md')
     (repo_dir / 'pkg_a' / 'escaped.md').symlink_to(outside)
     (repo_dir / 'pkg_a' / 'git_leak.md').symlink_to(repo_dir / '.git' / 'config')
+    (repo_dir / 'pkg_a' / 'nested_git_leak.md').symlink_to(repo_dir / 'pkg_a' / 'vendor' / '.git' / 'config')
     (repo_dir / 'pkg_a' / 'CATKIN_IGNORE').symlink_to(outside)
 
     files = list_local_repo_files(str(repo_dir))
@@ -742,6 +745,7 @@ def test_git_session_blocks_symlinks_escaping_repo(tmp_path):
     assert 'pkg_a/sub/keep.txt' in files   # escaping CATKIN_IGNORE must not prune subdirs
     assert 'pkg_a/escaped.md' not in files
     assert 'pkg_a/git_leak.md' not in files
+    assert 'pkg_a/nested_git_leak.md' not in files
     assert 'pkg_a/CATKIN_IGNORE' not in files
 
     @contextmanager
@@ -753,5 +757,25 @@ def test_git_session_blocks_symlinks_escaping_repo(tmp_path):
         assert session.read_file('pkg_a/README.md') == 'internal\n'
         assert session.read_file('pkg_a/escaped.md') is None
         assert session.read_file('pkg_a/git_leak.md') is None
+        assert session.read_file('pkg_a/nested_git_leak.md') is None
         assert session.read_file('.git/config') is None
+        assert session.read_file('pkg_a/vendor/.git/config') is None
         assert session.read_file('../secret.txt') is None
+
+
+def test_resolve_path_within_root_blocks_nested_git(tmp_path):
+    repo_dir = tmp_path / 'repo'
+    (repo_dir / '.git').mkdir(parents=True)
+    (repo_dir / '.git' / 'config').write_text('root')
+    (repo_dir / 'pkg_a' / 'vendor' / '.git').mkdir(parents=True)
+    (repo_dir / 'pkg_a' / 'vendor' / '.git' / 'config').write_text('nested')
+    (repo_dir / 'pkg_a' / '.gitignore').write_text('*.pyc\n')
+    (repo_dir / 'pkg_a' / '.gitattributes').write_text('* text=auto\n')
+
+    root = str(repo_dir)
+    assert resolve_path_within_root(root, '.git', 'config') is None
+    assert resolve_path_within_root(root, 'pkg_a', 'vendor', '.git', 'config') is None
+    assert resolve_path_within_root(root, 'pkg_a', 'vendor', '.GIT', 'HEAD') is None
+    assert resolve_path_within_root(root, '..', 'outside') is None
+    assert resolve_path_within_root(root, 'pkg_a', '.gitignore') is not None
+    assert resolve_path_within_root(root, 'pkg_a', '.gitattributes') is not None

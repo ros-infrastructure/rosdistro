@@ -145,8 +145,8 @@ def resolve_path_within_root(root, *parts, real_root=None):
         rel = os.path.relpath(resolved, base)
     except (ValueError, OSError):
         return None
-    first = rel.replace('\\', '/').split('/', 1)[0]
-    if first in ('..', '') or first.lower() == '.git':
+    rel_parts = rel.replace('\\', '/').split('/')
+    if rel_parts[0] in ('..', '') or any(p.lower() == '.git' for p in rel_parts):
         return None
     return resolved
 
